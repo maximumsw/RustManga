@@ -50,6 +50,8 @@ pub struct Reader {
     landscape: HashSet<usize>,
     /// Whether the last pages were requested for showing two at once.
     was_double: bool,
+    /// Page of the last update.
+    was_at: usize,
 }
 
 impl Reader {
@@ -74,6 +76,7 @@ impl Reader {
             stale: HashSet::new(),
             landscape: HashSet::new(),
             was_double: false,
+            was_at: usize::MAX,
         }
     }
 
@@ -160,6 +163,11 @@ impl Reader {
             }
         }
         let p = self.page;
+        loader.look_at(p);
+        if std::mem::replace(&mut self.was_at, p) != p {
+            // Turning a page gives those that did not load another chance.
+            self.slots.retain(|_, s| !matches!(s, Slot::Failed(_)));
+        }
         let (behind, ahead) = if double { (3, 5) } else { (2, 4) };
         self.slots.retain(|i, _| *i + behind >= p && *i <= p + ahead);
         let fit = (if self.strip() { column } else { w } as usize, (!self.strip()).then_some(h as usize));

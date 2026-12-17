@@ -3,9 +3,10 @@
 use rustmanga::app::{App, Key, Touch};
 use rustmanga::bitmap::{rgb, Bitmap};
 use rustmanga::library::Root;
-use rustmanga::loader::Loader;
+use rustmanga::loader::{Loader, Places};
 use rustmanga::paint::{Fonts, Painter, Rect};
 use rustmanga::store::Store;
+use rustmanga::web::Internet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -83,7 +84,7 @@ fn main() {
     let out = PathBuf::from(std::env::args().nth(1).expect("output directory"));
     let root = out.join("library");
     build(&root);
-    let app = App::new(Some(Root::Storage(root.clone())), Store::load(None), Loader::new(Some(out.join("covers")), || ()), true);
+    let app = App::new(Some(Root::Storage(root.clone())), Store::load(None), Loader::new(Places::new(Some(&out), None), Internet::new(), || ()), true);
     let mut s = Sim { app, t: 1.0, out };
     s.app.set_view(W as f32, H as f32, 2.75, 90.0, 40.0);
     s.settle();

@@ -3,3 +3,7 @@ An independent Rust reimplementation of the local-reading features of Mihon
 (https://github.com/mihonapp/mihon), licensed under the Apache License 2.0.
 Folder layout, chapter ordering and reader behaviour follow Mihon's source.
 Not affiliated with or endorsed by the Mihon project.
+
+What to ask the online sources for (src/source.rs) was taken from the
+extensions of the Keiyoushi project, https://github.com/keiyoushi/extensions-source,
+licensed under the Apache License, Version 2.0.

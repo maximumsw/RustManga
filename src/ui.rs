@@ -2,13 +2,15 @@
 
 use crate::app::{Action, App, Touch};
 use crate::library::Root;
-use crate::loader::Loader;
+use crate::loader::{Loader, Places};
 use crate::store::Store;
+use crate::web::Internet;
 use android_activity::input::{InputEvent, KeyAction, Keycode, MotionAction};
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent, WindowManagerFlags};
 use jni::objects::{JObject, JValue};
 use jni::{JNIEnv, JavaVM};
 use ndk::hardware_buffer_format::HardwareBufferFormat;
+use std::path::PathBuf;
 use std::time::Instant;
 
 const PACKAGE: &str = "com.example.rustmanga";
@@ -114,8 +116,11 @@ fn android_main(android: AndroidApp) {
     let private = android.internal_data_path();
     let store = Store::load(private.as_ref().map(|p| p.join("state.tsv")));
     let waker = android.create_waker();
-    let loader = Loader::new(private.map(|p| p.join("covers")), move || waker.wake());
-    let mut app = App::new(Some(Root::Storage("/storage/emulated/0".into())), store, loader, has_permission(&android));
+    // Downloads survive an update or removal of the app there.
+    let storage = PathBuf::from("/storage/emulated/0");
+    let places = Places::new(private.as_deref(), Some(storage.join("RustManga")));
+    let loader = Loader::new(places, Internet::new(), move || waker.wake());
+    let mut app = App::new(Some(Root::Storage(storage)), store, loader, has_permission(&android));
     let clock = Instant::now();
 
     loop {

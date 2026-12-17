@@ -2,8 +2,9 @@
 
 use crate::app::{Action, App, Key, Touch};
 use crate::library::Root;
-use crate::loader::Loader;
+use crate::loader::{Loader, Places};
 use crate::store::Store;
+use crate::web::Internet;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -51,7 +52,7 @@ pub fn run() {
     let folder = std::env::args_os().nth(1).map(PathBuf::from).or_else(|| store.folder.clone());
     let waker = events.create_proxy();
     let wake = move || drop(waker.send_event(Wake::Loaded));
-    let loader = Loader::new(data.map(|d| d.join("covers")), wake);
+    let loader = Loader::new(Places::new(data.as_deref(), data.clone()), Internet::new(), wake);
     let mut desktop = Desktop {
         app: App::new(folder.map(Root::Folder), store, loader, true),
         proxy: events.create_proxy(),

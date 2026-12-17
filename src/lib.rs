@@ -9,6 +9,9 @@ pub mod loader;
 pub mod names;
 pub mod paint;
 pub mod reader;
+pub mod shelf;
+pub mod source;
 pub mod store;
+pub mod web;
 #[cfg(target_os = "android")]
 mod ui;

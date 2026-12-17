@@ -4,8 +4,9 @@
 use crate::archive;
 use crate::library::{self, key, Manga, Root};
 use crate::names::{chapter_number, download_hash, strip_download_hash};
+use crate::source::{self, Site, Title};
 use crate::store::{Mode, Progress, Store};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -26,6 +27,9 @@ pub struct Entry {
     source: u64,
     url: String,
     title: String,
+    cover: String,
+    /// Not in Mihon's library, just opened once.
+    visited: bool,
     viewer: u64,
     chapters: Vec<Chapter>,
     categories: Vec<u64>,
@@ -39,6 +43,7 @@ struct Chapter {
     number: f32,
     read: bool,
     page: u64,
+    order: u64,
     /// Unix seconds of the last visit.
     time: u64,
 }
@@ -171,6 +176,8 @@ impl Entry {
                 1 => e.source = v.number(),
                 2 => e.url = v.text(),
                 3 => e.title = v.text(),
+                9 => e.cover = v.text(),
+                100 => e.visited = v.number() == 0,
                 14 => viewer = v.number(),
                 103 => viewer_flags = Some(v.number()),
                 16 => e.chapters.push(Chapter::parse(v.bytes())?),
@@ -227,6 +234,7 @@ impl Chapter {
                 // Negative pages would come out huge.
                 (6, v) => c.page = Some(v.number()).filter(|p| *p < 1 << 31).unwrap_or(0),
                 (9, Value::Float(n)) => c.number = n,
+                (10, v) => c.order = v.number(),
                 _ => {}
             }
             Some(())
@@ -240,6 +248,36 @@ impl Chapter {
 }
 
 // ---- Import ------------------------------------------------------------
+
+impl Backup {
+    fn site(&self, e: &Entry) -> Option<Site> {
+        Site::by_name(self.sources.get(&e.source)?)
+    }
+
+    /// Library titles from the sites this app knows, and the names of the
+    /// other sources.
+    pub fn online(&self) -> (Vec<Title>, BTreeSet<&str>) {
+        let (mut titles, mut others) = (Vec::new(), BTreeSet::new());
+        for e in self.manga.iter().filter(|e| !e.visited && e.source != 0) {
+            let Some(site) = self.site(e) else {
+                others.insert(self.sources.get(&e.source).map_or("Unknown", |s| s));
+                continue;
+            };
+            let mut t = Title::new(site, &e.url, &e.title, &e.cover);
+            let mut chapters: Vec<&Chapter> = e.chapters.iter().collect();
+            // Mihon counts from the newest.
+            chapters.sort_by_key(|c| std::cmp::Reverse(c.order));
+            let chapters = chapters.iter().map(|c| source::Entry {
+                url: site.address(&c.url),
+                name: c.name.clone(),
+                group: c.group.clone(),
+            });
+            t.chapters = chapters.collect();
+            titles.push(t);
+        }
+        (titles, others)
+    }
+}
 
 #[derive(Default, Debug, PartialEq)]
 pub struct Report {
@@ -273,15 +311,21 @@ fn same_source(label: &str, entry: &Entry, backup: &Backup) -> bool {
 /// Finds a library chapter's counterparts among a backup entry's chapters.
 struct Index<'a> {
     entry: &'a Entry,
+    site: Option<Site>,
+    /// By address, for sites this app knows.
+    urls: HashMap<String, usize>,
     hashes: HashMap<String, usize>,
     names: HashMap<String, Vec<usize>>,
     numbers: HashMap<u64, Vec<(f64, usize)>>,
 }
 
 impl<'a> Index<'a> {
-    fn new(entry: &'a Entry) -> Index<'a> {
-        let mut x = Index { entry, hashes: HashMap::new(), names: HashMap::new(), numbers: HashMap::new() };
+    fn new(entry: &'a Entry, site: Option<Site>) -> Index<'a> {
+        let mut x = Index { entry, site, urls: HashMap::new(), hashes: HashMap::new(), names: HashMap::new(), numbers: HashMap::new() };
         for (i, c) in entry.chapters.iter().enumerate() {
+            if let Some(site) = site {
+                x.urls.insert(site.address(&c.url), i);
+            }
             x.hashes.insert(format!("{:x}", md5::compute(&c.url))[..6].to_string(), i);
             x.names.entry(plain(&format!("{} {}", c.group, c.name))).or_default().push(i);
             if entry.source == 0 {
@@ -299,6 +343,11 @@ impl<'a> Index<'a> {
     }
 
     fn find(&self, manga: &Manga, chapter: &library::Chapter) -> Vec<usize> {
+        if let Some(url) = &chapter.url {
+            if let Some(i) = self.urls.get(url).filter(|_| manga.online.as_ref().is_some_and(|o| self.site == Some(o.site))) {
+                return vec![*i];
+            }
+        }
         let file = chapter.path.file_name().unwrap_or_default().to_string_lossy();
         let stem = archive::stem(&file).unwrap_or(&file);
         if let Some(i) = download_hash(stem).and_then(|h| self.hashes.get(h)) {
@@ -337,13 +386,17 @@ pub fn import(backup: &Backup, library: &[Manga], store: &mut Store) -> Report {
         }
     }
     for manga in library {
-        let Some(found) = by_title.get(&plain(&manga.title)) else { continue };
+        let found = by_title.get(&plain(&manga.title)).map_or(&[][..], |v| v);
         // The same title may be there from several sources.
         let best = found.iter().copied().max_by_key(|i| {
             let e = &backup.manga[*i];
             (same_source(&manga.source, e, backup), e.chapters.iter().filter(|c| c.touched()).count())
         });
-        let Some(best) = best else { continue };
+        // An online title is the one with the same address, whatever its name.
+        let exact = manga.online.as_ref().and_then(|o| {
+            backup.manga.iter().position(|e| backup.site(e) == Some(o.site) && o.site.address(&e.url) == o.url)
+        });
+        let Some(best) = exact.or(best) else { continue };
         let entry = &backup.manga[best];
         let same = same_source(&manga.source, entry, backup);
         report.titles += 1;
@@ -356,7 +409,7 @@ pub fn import(backup: &Backup, library: &[Manga], store: &mut Store) -> Report {
         if let (Some(mode), false) = (entry.mode(), store.modes.contains_key(&k)) {
             store.set_mode(&k, mode);
         }
-        let index = Index::new(entry);
+        let index = Index::new(entry, backup.site(entry));
         for chapter in &manga.chapters {
             let twins = index.find(manga, chapter);
             used[best].extend(&twins);

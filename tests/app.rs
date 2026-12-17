@@ -4,11 +4,15 @@ use rustmanga::app::{Action, App, Key, Tab, Touch};
 use rustmanga::backup::{self, Backup};
 use rustmanga::bitmap::{rgb, Bitmap};
 use rustmanga::library::{self, Root};
-use rustmanga::loader::Loader;
+use rustmanga::loader::{Loader, Places};
+use rustmanga::source::Site;
 use rustmanga::store::Store;
+use rustmanga::web::{Send, Web};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const W: f32 = 540.0;
@@ -73,6 +77,39 @@ fn listing(dir: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
     out
 }
 
+/// A small Zenko. Nothing in the tests uses the real internet.
+#[derive(Clone, Default)]
+struct FakeWeb {
+    offline: Arc<AtomicBool>,
+    /// Whether the third chapter is out.
+    more: Arc<AtomicBool>,
+}
+
+impl Web for FakeWeb {
+    fn fetch(&self, url: &str, _: Send, _: &str, _: &dyn Fn() -> bool) -> Result<Vec<u8>, String> {
+        if self.offline.load(Ordering::Relaxed) {
+            return Err("No internet connection".into());
+        }
+        let title = r#"{"id":7,"name":"Гамма","coverImg":"c","description":"Про що це","category":"MANGA"}"#;
+        let chapter = |n: u32| format!(r#"{{"id":{n}0,"name":"1@#%&;№%#&**#!@{n}","publisher":{{"name":"Т"}}}}"#);
+        let path = url.strip_prefix("https://api.zenko.online").unwrap_or(url);
+        let reply = match path {
+            "/titles/7" => title.to_string(),
+            "/titles/7/chapters" if self.more.load(Ordering::Relaxed) => {
+                format!("[{},{},{}]", chapter(1), chapter(2), chapter(3))
+            }
+            "/titles/7/chapters" => format!("[{},{}]", chapter(2), chapter(1)),
+            p if p.starts_with("/titles?") => format!(r#"{{"data":[{title}],"meta":{{"hasNextPage":false}}}}"#),
+            p if p.starts_with("/chapters/") => {
+                r#"{"pages":[{"order":2,"content":"p2"},{"order":1,"content":"p1"},{"order":3,"content":"p3"}]}"#.into()
+            }
+            p if p.starts_with("https://storage.zenko.online/") => return Ok(jpeg(300, 450, 9)),
+            _ => return Err(format!("unexpected request: {url}")),
+        };
+        Ok(reply.into_bytes())
+    }
+}
+
 struct Driver {
     app: App,
     t: f64,
@@ -80,10 +117,14 @@ struct Driver {
 
 impl Driver {
     fn new(t: &Temp) -> Driver {
+        Driver::online(t, FakeWeb::default())
+    }
+
+    fn online(t: &Temp, web: FakeWeb) -> Driver {
         let private = t.0.join("private");
         fs::create_dir_all(&private).unwrap();
         let store = Store::load(Some(private.join("state.tsv")));
-        let loader = Loader::new(Some(private.join("covers")), || ());
+        let loader = Loader::new(Places::new(Some(&private), Some(t.0.join("own"))), web, || ());
         let mut app = App::new(Some(Root::Storage(t.0.clone())), store, loader, true);
         app.set_view(W, H, 1.5, 36.0, 18.0);
         let mut d = Driver { app, t: 1.0 };
@@ -162,7 +203,7 @@ fn reading_session() {
     assert!(!d.app.is_reading());
     assert!(d.app.back());
     d.settle();
-    d.tap(W / 2.0, H - 18.0 - 40.0);
+    d.tap(W * 3.0 / 8.0, H - 18.0 - 40.0);
     assert_eq!(d.app.tab, Tab::History);
     assert!(d.app.back());
     assert!(!d.app.back());
@@ -461,4 +502,146 @@ fn import_search_and_categories() {
     assert!(d.app.back() && !d.app.typing());
     assert!(!d.app.back(), "nothing left to close");
     assert_eq!(listing(&t.0.join("MANGA")), before, "the library must never be modified");
+}
+
+#[test]
+fn online_titles() {
+    let t = fixture("online");
+    let web = FakeWeb::default();
+    // Downloaded by Mihon before: the name ends with the address's hash.
+    let hash = Site::Zenko.hashes("/titles/7", "/titles/7/10").remove(0);
+    let mihon = t.0.join("MANGA/downloads/Zenko (UK)/Гамма");
+    fs::create_dir_all(&mihon).unwrap();
+    cbz(&mihon.join(format!("Т_Том 1 Розділ 1_{hash}.cbz")), 2);
+    let scan = || library::scan(&Root::Storage(t.0.clone())).manga;
+    let mut title = rustmanga::source::Title::new(Site::Zenko, "/titles/7", "Гамма", "");
+    for (url, group) in [("/a", "Інші"), ("/b", "Т"), ("/c", "Т")] {
+        let name = format!("Том 1 Розділ {}", if url == "/c" { 2 } else { 1 });
+        title.chapters.push(rustmanga::source::Entry { url: url.into(), name, group: group.into() });
+    }
+    let joined = library::join(&scan(), &[title], None, &Default::default()).0;
+    let gamma = joined.iter().find(|m| m.title == "Гамма").unwrap();
+    let files: Vec<bool> = gamma.chapters.iter().map(|c| c.file.is_some()).collect();
+    assert_eq!(files, [false, true, false], "an unknown hash leaves number and translators to go by");
+    let before = listing(&t.0.join("MANGA"));
+
+    // Left over from a download that the end of the app cut short.
+    let own = t.0.join("own/downloads/Zenko (UK)/Гамма");
+    fs::create_dir_all(&own).unwrap();
+    fs::write(own.join("x.cbz.part"), b"x").unwrap();
+
+    let mut d = Driver::online(&t, web.clone());
+    let tabs = H - 18.0 - 40.0;
+    let (browse, library, cover) = (W * 5.0 / 8.0, W / 8.0, (80.0, 36.0 + 78.0 + 60.0));
+    d.tap(browse, tabs);
+    d.tap(100.0, 36.0 + (52.0 + 4.0 + 33.0 + 2.0 * 66.0) * 1.5);
+    assert!(d.app.typing(), "a site opens with its search field");
+    d.tap(cover.0, cover.1);
+    // Below the header, one line of description and the two buttons.
+    let buttons = 36.0 + (52.0 + 238.0 + 18.0 + 5.0) * 1.5;
+    let chapter = |i: usize| 36.0 + (52.0 + 216.0 + 44.0 + 18.0 + 8.0 + 30.0 + 60.0 * i as f32) * 1.5;
+    let shelf = || fs::read_to_string(t.0.join("private/online.json")).unwrap_or_default();
+    assert!(!shelf().contains("Гамма"), "looking is not adding");
+    d.tap(100.0, buttons);
+    assert!(shelf().contains("Гамма"));
+
+    // Reading without a download.
+    d.tap(100.0, chapter(0));
+    assert!(d.app.is_reading());
+    d.app.key(Key::End);
+    d.settle();
+    assert!(d.app.back());
+    assert!(d.state(&t).contains("ch\t2\t3\t1\t"), "{}", d.state(&t));
+
+    // New chapters appear on refresh, and one is downloaded.
+    web.more.store(true, Ordering::Relaxed);
+    assert!(d.app.back() && d.app.back());
+    d.settle();
+    d.tap(W - 60.0, tabs);
+    d.tap(100.0, more_row(4));
+    assert!(shelf().contains("Розділ 3"));
+    d.tap(library, tabs);
+    d.app.key(Key::Search);
+    d.app.text("гам");
+    d.app.key(Key::Enter);
+    d.settle();
+    d.tap(cover.0, cover.1);
+    d.tap(W - 90.0, chapter(0));
+    let hash = Site::Zenko.hashes("/titles/7", "/titles/7/30").remove(0);
+    let file = own.join(format!("Т_Том 1 Розділ 3_{hash}.cbz"));
+    assert_eq!(library::pages(&file).unwrap().len(), 3);
+    assert_eq!(fs::read_dir(&own).unwrap().count(), 1, "nothing half-finished stays");
+
+    // After a restart without a connection, files still open; the rest says why not.
+    d.app.save();
+    web.offline.store(true, Ordering::Relaxed);
+    let mut d = Driver::online(&t, web.clone());
+    d.app.key(Key::Search);
+    d.app.text("гам");
+    d.app.key(Key::Enter);
+    d.settle();
+    d.tap(cover.0, cover.1);
+    for (row, opens) in [(0, true), (1, false), (2, true)] {
+        d.tap(100.0, chapter(row));
+        assert_eq!(d.app.is_reading(), opens, "row {row}");
+        if opens {
+            assert!(d.app.back());
+            d.settle();
+        }
+    }
+
+    // Deleting takes two taps, and only works for the app's own file.
+    d.tap(W - 90.0, chapter(2));
+    d.tap(W - 90.0, chapter(2));
+    d.tap(W - 90.0, chapter(0));
+    assert!(file.exists());
+    d.tap(W - 90.0, chapter(0));
+    assert!(!file.exists());
+
+    // Out of the library, the old download is a title of its own again.
+    d.tap(100.0, buttons);
+    assert!(!shelf().contains("Гамма"));
+    assert_eq!(listing(&t.0.join("MANGA")), before, "Mihon's folder must never be modified");
+}
+
+#[test]
+fn backups_bring_online_titles() {
+    let t = fixture("online-import");
+    let chapter = |url: &str, name: &str, read: u64, order: u64| {
+        [text(1, url), text(2, name), num(4, read), num(10, order)].concat()
+    };
+    let title = [
+        num(1, 42),
+        text(2, "/titles/7"),
+        text(3, "Гамма"),
+        bytes(16, &chapter("/titles/7/20", "Том 1 Розділ 2", 0, 0)),
+        bytes(16, &chapter("/titles/7/10", "Том 1 Розділ 1", 1, 1)),
+    ]
+    .concat();
+    let visited = [num(1, 42), text(2, "/titles/8"), text(3, "Visited"), num(100, 0)].concat();
+    let other = [num(1, 43), text(2, "/x"), text(3, "Other")].concat();
+    let source = |id: u64, name: &str| [text(1, name), num(2, id)].concat();
+    let data = [
+        bytes(1, &title),
+        bytes(1, &visited),
+        bytes(1, &other),
+        bytes(101, &source(42, "Zenko")),
+        bytes(101, &source(43, "Unknown Site")),
+    ]
+    .concat();
+    let path = t.0.join("b.tachibk");
+    fs::write(&path, data).unwrap();
+
+    let (titles, others) = { let b = Backup::open(&path).unwrap(); let (t, o) = b.online(); (t, o.len()) };
+    assert_eq!((titles.len(), others), (1, 1));
+    assert_eq!(titles[0].chapters[0].name, "Том 1 Розділ 1", "oldest first");
+
+    let web = FakeWeb::default();
+    web.offline.store(true, Ordering::Relaxed);
+    let mut d = Driver::online(&t, web);
+    d.app.import_backup(&path);
+    d.settle();
+    let state = d.state(&t);
+    assert!(state.contains("\t1\t") && state.contains("online:zenko.online/titles/7/10"), "{state}");
+    assert!(!state.contains("titles/7/20"), "{state}");
 }

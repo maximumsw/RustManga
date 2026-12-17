@@ -1,6 +1,7 @@
 //! Reading progress and settings, kept in one small text file inside the
 //! app's private folder.
 
+use crate::shelf::Shelf;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
@@ -104,13 +105,17 @@ pub struct Store {
     members: HashMap<String, BTreeSet<String>>,
     /// Category shown in the library; `None` shows everything.
     pub shown: Option<String>,
+    /// Online titles in the library.
+    pub shelf: Shelf,
     dirty: bool,
 }
 
 impl Store {
     pub fn load(file: Option<PathBuf>) -> Store {
+        let shelf = Shelf::load(file.as_ref().map(|f| f.with_file_name("online.json")));
         let mut s = Store {
             file,
+            shelf,
             chapters: HashMap::new(),
             modes: HashMap::new(),
             default_mode: Mode::RightToLeft,
@@ -247,6 +252,23 @@ impl Store {
     pub fn set_spread(&mut self, manga: &str, s: Spread) {
         self.spreads.insert(manga.into(), s);
         self.dirty = true;
+    }
+
+    /// Gives `to` what is known about `from`: progress, categories and
+    /// settings. Without `replace`, what `to` already has stays.
+    pub fn carry(&mut self, from: &str, to: &str, replace: bool) {
+        fn copy<T: Clone>(map: &mut HashMap<String, T>, from: &str, to: &str, replace: bool) -> bool {
+            let Some(v) = map.get(from).filter(|_| replace || !map.contains_key(to)).cloned() else { return false };
+            map.insert(to.into(), v);
+            true
+        }
+        let changed = [
+            copy(&mut self.chapters, from, to, replace),
+            copy(&mut self.modes, from, to, replace),
+            copy(&mut self.spreads, from, to, replace),
+            copy(&mut self.members, from, to, replace),
+        ];
+        self.dirty |= changed.contains(&true);
     }
 
     pub fn touch(&mut self) {

@@ -5,7 +5,11 @@ cd "$(dirname "$0")"
 T=aarch64-linux-android
 JAR=/usr/lib/android-sdk/platforms/android-23/android.jar
 KEY=android/debug.keystore
-cargo build --release --lib --target $T
+# The TLS library has some C in it.
+export CC_aarch64_linux_android=${CC_aarch64_linux_android:-/data/data/com.termux/files/usr/bin/clang}
+export AR_aarch64_linux_android=${AR_aarch64_linux_android:-/data/data/com.termux/files/usr/bin/llvm-ar}
+export CFLAGS_aarch64_linux_android=${CFLAGS_aarch64_linux_android:---target=aarch64-linux-android26}
+cargo build -j2 --release --lib --target $T
 OUT=$(mktemp -d target/apk.XXXXXX)
 mkdir -p "$OUT/stage/lib/arm64-v8a"
 cp target/$T/release/librustmanga.so "$OUT/stage/lib/arm64-v8a/"

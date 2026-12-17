@@ -1,8 +1,8 @@
 # Rust Manga
 
-A fast, offline manga reader for Linux, Windows and Android, written entirely
+A fast manga reader for Linux, Windows and Android, written entirely
 in Rust. It is a native program: no browser, web server, Java or Kotlin. It
-reimplements the local-reading part of [Mihon](https://github.com/mihonapp/mihon)
+reimplements the main parts of [Mihon](https://github.com/mihonapp/mihon)
 and is being extended in stages; it is not a full port.
 
 ![Library, chapter list, page and reader menu, shown with generated sample pages](docs/screenshots.png)
@@ -17,9 +17,13 @@ and is being extended in stages; it is not a full port.
 - Search by title and source, and categories with a fixed order
 - Imports reading progress, categories and reading modes from Mihon backups
 - Progress, history and read marks, stored only in the app's private folder
-- Opens manga files for reading only, and never uses the internet
+- Reads, searches and downloads from five sites, and finds new chapters:
+  MANGA/in/UA, HoneyManga and Zenko (Ukrainian), MangaKatana and Mangatown
+  (English)
+- Opens your manga files for reading only. The app writes only to its own
+  folders, and only deletes its own downloads
 
-Not supported: online sources and Mihon extensions, downloads, trackers,
+Not supported: Mihon extensions, other sites, trackers,
 PDF and AVIF files, and archives with a password or split into parts. Of an
 EPUB, only the images are shown.
 
@@ -38,6 +42,30 @@ On Android, the app finds an existing Mihon folder, or one named `RustManga`:
 Android 11 or newer on arm64 is required. The app asks for "All files access",
 because Android offers no read-only permission that covers CBZ files.
 
+## Online titles
+
+Browse lists the sites. A title opened there can be read at once, added to the
+library, or downloaded by chapter ("Get") or as a whole ("Download unread").
+Tapping a chapter that is loading stops it; tapping "Saved" twice deletes the
+file. More, Refresh library looks for new chapters of all online titles;
+opening one does so too, every three hours at most.
+
+Chapters that Mihon has downloaded are recognised, shown as "On device" and
+read from there. The app's own downloads are CBZ files laid out and named like
+Mihon's:
+
+    <app folder>/downloads/<site>/<title>/<translators>_<chapter>_<hash>.cbz
+
+The app folder is `RustManga` in the phone's storage, `~/.local/share/rustmanga`
+on Linux and `%LOCALAPPDATA%\rustmanga` on Windows. Downloads that are waiting
+when the app closes have to be started again.
+
+The internet is only used for these sites, when you browse, read, refresh or
+open online titles and for their covers. Requests carry the app's name and
+version, no cookies and nothing about you. Sites change and may stop working;
+`cargo run --release --example check_sources` tells which ones still do. Some
+list no chapters for titles that have an official publisher.
+
 ## Importing from Mihon
 
 Open More, Import from Mihon, and pick a `.tachibk` file. Backups in the manga
@@ -46,8 +74,9 @@ dropped into the window. Backups made by Suwayomi and Aniyomi also work.
 
 Importing only adds: chapters already read stay read, and the later page wins.
 It can be repeated at any time. Chapters are matched by the address hash in the
-names of Mihon's downloads, then by name, then by number. Only chapters whose
-files are in the library get progress. To see what an import would do:
+names of Mihon's downloads, then by name, then by number. Titles from the sites
+above are added with their chapter lists and progress; of other sources, only
+chapters whose files are in the library get progress. To see what an import would do:
 
     cargo run --release --example check_backup -- <library folder> <backup>
 
