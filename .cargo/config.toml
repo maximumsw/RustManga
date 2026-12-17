@@ -1,0 +1,7 @@
+[target.aarch64-linux-android]
+linker = "/data/data/com.termux/files/usr/bin/clang"
+rustflags = [
+  "-Clink-arg=--target=aarch64-linux-android26",
+  "-Clink-arg=-L/system/lib64",
+  "-Clink-arg=-Wl,-z,max-page-size=16384",
+]

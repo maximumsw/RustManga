@@ -1,0 +1,5 @@
+/target/
+*.apk
+# Signing keys must never be published.
+*.keystore
+*.jks
