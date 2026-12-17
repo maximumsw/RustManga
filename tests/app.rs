@@ -1,8 +1,8 @@
 //! Runs the real app logic, without Android, on a generated library.
 
-use rustmanga::app::{Action, App, Tab, Touch};
+use rustmanga::app::{Action, App, Key, Tab, Touch};
 use rustmanga::bitmap::{rgb, Bitmap};
-use rustmanga::library;
+use rustmanga::library::{self, Root};
 use rustmanga::loader::Loader;
 use rustmanga::store::Store;
 use std::fs;
@@ -83,8 +83,8 @@ impl Driver {
         fs::create_dir_all(&private).unwrap();
         let store = Store::load(Some(private.join("state.tsv")));
         let loader = Loader::new(Some(private.join("covers")), || ());
-        let mut app = App::new(t.0.clone(), store, loader, true);
-        app.set_view(W, H, 1.5, 0.0, 0.0);
+        let mut app = App::new(Some(Root::Storage(t.0.clone())), store, loader, true);
+        app.set_view(W, H, 1.5, 36.0, 18.0);
         let mut d = Driver { app, t: 1.0 };
         d.settle();
         d
@@ -121,7 +121,7 @@ impl Driver {
 #[test]
 fn scan_follows_mihon_layout() {
     let t = fixture("scan");
-    let s = library::scan(&t.0);
+    let s = library::scan(&Root::Storage(t.0.clone()));
     let titles: Vec<_> = s.manga.iter().map(|m| (m.title.as_str(), m.source.as_str())).collect();
     assert_eq!(titles, [("Alpha", "Source (EN)"), ("Бета", "Local")]);
     let names: Vec<_> = s.manga[0].chapters.iter().map(|c| c.name.as_str()).collect();
@@ -173,6 +173,58 @@ fn reading_session() {
 }
 
 #[test]
+fn desktop_folders_can_be_picked_at_any_level() {
+    let t = fixture("folders");
+    let count = |p: &str| library::scan(&Root::Folder(t.0.join(p))).manga.len();
+    assert_eq!(count(""), 2, "the parent of a Mihon folder");
+    assert_eq!(count("MANGA"), 2, "a Mihon folder");
+    assert_eq!(count("MANGA/local"), 1, "a folder of titles");
+    assert_eq!(count("MANGA/local/Бета"), 1, "one title");
+    assert_eq!(count("Pictures"), 0);
+    assert_eq!(count("missing"), 0);
+}
+
+#[test]
+fn keyboard_and_wheel() {
+    let t = fixture("keys");
+    let mut d = Driver::new(&t);
+    d.tap(80.0, 200.0);
+    d.tap(W / 2.0, 36.0 + 78.0 + 193.0 * 1.5);
+    assert!(d.app.is_reading());
+    let press = |d: &mut Driver, k| {
+        d.app.key(k);
+        d.settle();
+    };
+    // Right to left: the left arrow goes forward, Space always does.
+    press(&mut d, Key::Left);
+    press(&mut d, Key::PageDown);
+    press(&mut d, Key::Right);
+    assert!(d.state(&t).contains("ch\t1\t12\t0\t"), "{}", d.state(&t));
+    press(&mut d, Key::End);
+    assert!(d.state(&t).contains("ch\t11\t12\t1\t"), "{}", d.state(&t));
+    press(&mut d, Key::Home);
+    // One notch is a page, and so are several small touchpad steps.
+    d.app.wheel(-75.0, 100.0, 100.0, false, d.t);
+    d.app.wheel(-75.0, 100.0, 100.0, false, d.t + 0.001); // doubled event
+    d.settle();
+    for _ in 0..8 {
+        d.app.wheel(-10.0, 100.0, 100.0, false, d.t);
+    }
+    d.settle();
+    assert!(d.state(&t).contains("ch\t2\t12\t1\t"), "{}", d.state(&t));
+    // In a long strip, resizing keeps the place.
+    press(&mut d, Key::Mode);
+    press(&mut d, Key::Mode);
+    press(&mut d, Key::PageDown);
+    let before = d.state(&t);
+    d.app.set_view(900.0, 700.0, 1.0, 0.0, 0.0);
+    d.settle();
+    d.app.set_view(W, H, 1.5, 36.0, 18.0);
+    d.settle();
+    assert_eq!(d.state(&t), before);
+}
+
+#[test]
 fn rough_handling_does_not_panic() {
     let t = fixture("rough");
     let mut d = Driver::new(&t);
@@ -195,9 +247,16 @@ fn rough_handling_does_not_panic() {
         d.app.receive();
         d.app.tick(d.t);
         d.app.touch(kind, rnd(3) as i32, x, y, d.t);
+        let keys = [Key::Left, Key::Right, Key::Up, Key::Down, Key::PageUp, Key::PageDown, Key::End, Key::Menu, Key::Mode];
+        match rnd(12) {
+            0 => d.app.key(keys[rnd(9) as usize]),
+            1 => d.app.wheel(rnd(400) as f32 - 200.0, x, y, rnd(2) == 0, d.t),
+            2 => d.app.secondary(x, y),
+            _ => {}
+        }
         match i % 500 {
-            100 => d.app.set_view(H, W, 1.5, 0.0, 0.0),
-            300 => d.app.set_view(W, H, 1.5, 0.0, 0.0),
+            100 => d.app.set_view(H, W, 1.5, 36.0, 18.0),
+            300 => d.app.set_view(W, H, 1.5, 36.0, 18.0),
             400 => {
                 d.app.back();
             }

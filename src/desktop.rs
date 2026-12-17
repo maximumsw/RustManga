@@ -1,0 +1,271 @@
+//! Linux, Windows and macOS front end: a native window, mouse and keyboard.
+
+use crate::app::{Action, App, Key, Touch};
+use crate::library::Root;
+use crate::loader::Loader;
+use crate::store::Store;
+use std::num::NonZeroU32;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{Key as WinitKey, ModifiersState, NamedKey};
+use winit::window::{Fullscreen, Icon, Window, WindowId};
+
+/// Sent to the window's thread from background threads.
+enum Wake {
+    Loaded,
+    Folder(PathBuf),
+}
+
+struct Screen {
+    window: Rc<Window>,
+    surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
+}
+
+struct Desktop {
+    app: App,
+    proxy: EventLoopProxy<Wake>,
+    screen: Option<Screen>,
+    cursor: (f32, f32),
+    modifiers: ModifiersState,
+    clock: Instant,
+    choosing: bool,
+}
+
+pub fn run() {
+    let events = EventLoop::with_user_event().build().expect("no display available");
+    let data = dirs::data_local_dir().map(|d| d.join("rustmanga"));
+    if let Some(d) = &data {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let store = Store::load(data.as_ref().map(|d| d.join("state.tsv")));
+    // A folder given on the command line is used once, without saving it.
+    let folder = std::env::args_os().nth(1).map(PathBuf::from).or_else(|| store.folder.clone());
+    let waker = events.create_proxy();
+    let wake = move || drop(waker.send_event(Wake::Loaded));
+    let loader = Loader::new(data.map(|d| d.join("covers")), wake);
+    let mut desktop = Desktop {
+        app: App::new(folder.map(Root::Folder), store, loader, true),
+        proxy: events.create_proxy(),
+        screen: None,
+        cursor: (0.0, 0.0),
+        modifiers: ModifiersState::empty(),
+        clock: Instant::now(),
+        choosing: false,
+    };
+    if let Err(e) = events.run_app(&mut desktop) {
+        eprintln!("{e}");
+    }
+    desktop.app.save();
+}
+
+fn icon() -> Option<Icon> {
+    let png = include_bytes!("../android/res/mipmap-xxxhdpi/ic_launcher.png");
+    let img = image::load_from_memory(png).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    Icon::from_rgba(img.into_raw(), w, h).ok()
+}
+
+impl Desktop {
+    fn now(&self) -> f64 {
+        self.clock.elapsed().as_secs_f64()
+    }
+
+    fn redraw(&self) {
+        if let Some(s) = &self.screen {
+            s.window.request_redraw();
+        }
+    }
+
+    fn toggle_fullscreen(&self) {
+        if let Some(s) = &self.screen {
+            let on = s.window.fullscreen().is_some();
+            s.window.set_fullscreen((!on).then_some(Fullscreen::Borderless(None)));
+        }
+    }
+
+    fn choose_folder(&mut self) {
+        if std::mem::replace(&mut self.choosing, true) {
+            return;
+        }
+        let proxy = self.proxy.clone();
+        let pick = move || {
+            let folder = rfd::FileDialog::new().set_title("Choose your manga folder").pick_folder();
+            let _ = proxy.send_event(folder.map_or(Wake::Loaded, Wake::Folder));
+        };
+        // macOS only allows dialogs on the main thread; elsewhere a thread
+        // keeps the window responsive.
+        if cfg!(target_os = "macos") {
+            pick();
+            self.choosing = false;
+        } else {
+            std::thread::spawn(pick);
+        }
+    }
+
+    fn draw(&mut self) {
+        let now = self.now();
+        self.app.tick(now);
+        self.app.receive();
+        for action in std::mem::take(&mut self.app.actions) {
+            if action == Action::ChooseFolder {
+                self.choose_folder();
+            }
+        }
+        let Some(s) = &mut self.screen else { return };
+        let size = s.window.inner_size();
+        let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
+        let dp = s.window.scale_factor() as f32 * 1.1;
+        self.app.set_view(size.width as f32, size.height as f32, dp, 4.0 * dp, 4.0 * dp);
+        let frame = self.app.render();
+        if s.surface.resize(w, h).is_err() {
+            return;
+        }
+        let Ok(mut buffer) = s.surface.buffer_mut() else { return };
+        // The window wants 0RGB, frames are XBGR.
+        for (to, from) in buffer.iter_mut().zip(frame) {
+            *to = from.swap_bytes() >> 8;
+        }
+        s.window.pre_present_notify();
+        let _ = buffer.present();
+    }
+
+    fn key(&mut self, key: &WinitKey) {
+        let command = match key {
+            WinitKey::Named(n) => match n {
+                NamedKey::ArrowLeft => Key::Left,
+                NamedKey::ArrowRight => Key::Right,
+                NamedKey::ArrowUp => Key::Up,
+                NamedKey::ArrowDown => Key::Down,
+                NamedKey::PageUp => Key::PageUp,
+                NamedKey::Space if self.modifiers.shift_key() => Key::PageUp,
+                NamedKey::PageDown | NamedKey::Space | NamedKey::Enter => Key::PageDown,
+                NamedKey::Home => Key::Home,
+                NamedKey::End => Key::End,
+                NamedKey::F11 => return self.toggle_fullscreen(),
+                NamedKey::Escape | NamedKey::Backspace => {
+                    // Never closes the window: that is what its button is for.
+                    self.app.back();
+                    return;
+                }
+                _ => return,
+            },
+            WinitKey::Character(c) => match c.to_lowercase().as_str() {
+                "m" => Key::Menu,
+                "v" => Key::Mode,
+                "f" => return self.toggle_fullscreen(),
+                _ => return,
+            },
+            _ => return,
+        };
+        self.app.key(command);
+    }
+}
+
+impl ApplicationHandler<Wake> for Desktop {
+    fn resumed(&mut self, events: &ActiveEventLoop) {
+        if self.screen.is_some() {
+            return;
+        }
+        let attributes = Window::default_attributes()
+            .with_title("Rust Manga")
+            .with_window_icon(icon())
+            .with_inner_size(LogicalSize::new(1000.0, 760.0))
+            .with_min_inner_size(LogicalSize::new(360.0, 420.0));
+        let window = Rc::new(events.create_window(attributes).expect("cannot open a window"));
+        let context = softbuffer::Context::new(window.clone()).expect("cannot draw to the window");
+        let surface = softbuffer::Surface::new(&context, window.clone()).expect("cannot draw to the window");
+        self.screen = Some(Screen { window, surface });
+        self.redraw();
+    }
+
+    fn new_events(&mut self, _: &ActiveEventLoop, cause: StartCause) {
+        if matches!(cause, StartCause::ResumeTimeReached { .. }) {
+            self.redraw();
+        }
+    }
+
+    fn user_event(&mut self, _: &ActiveEventLoop, wake: Wake) {
+        if let Wake::Folder(f) = wake {
+            self.app.set_folder(f);
+            self.choosing = false;
+        }
+        self.redraw();
+    }
+
+    fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        let now = self.now();
+        let (x, y) = self.cursor;
+        match event {
+            WindowEvent::CloseRequested => {
+                self.app.save();
+                events.exit();
+                return;
+            }
+            WindowEvent::RedrawRequested => return self.draw(),
+            WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor = (position.x as f32, position.y as f32);
+                self.app.touch(Touch::Move, 0, self.cursor.0, self.cursor.1, now);
+                if !self.app.touching() {
+                    return;
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => match (button, state) {
+                (MouseButton::Left, ElementState::Pressed) => self.app.touch(Touch::Down, 0, x, y, now),
+                (MouseButton::Left, ElementState::Released) => self.app.touch(Touch::Up, 0, x, y, now),
+                (MouseButton::Right, ElementState::Pressed) => self.app.secondary(x, y),
+                (MouseButton::Back, ElementState::Pressed) => {
+                    self.app.back();
+                }
+                _ => return,
+            },
+            WindowEvent::MouseWheel { delta, .. } => {
+                let scale = self.screen.as_ref().map_or(1.0, |s| s.window.scale_factor() as f32);
+                let dy = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y * 100.0 * scale,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32,
+                };
+                self.app.wheel(dy, x, y, self.modifiers.control_key(), now);
+            }
+            WindowEvent::Touch(t) => {
+                use winit::event::TouchPhase::*;
+                let kind = match t.phase {
+                    Started => Touch::Down,
+                    Moved => Touch::Move,
+                    Ended => Touch::Up,
+                    Cancelled => Touch::Cancel,
+                };
+                self.app.touch(kind, t.id as i32 + 1, t.location.x as f32, t.location.y as f32, now);
+            }
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                self.key(&event.logical_key);
+            }
+            WindowEvent::DroppedFile(path) => {
+                let folder = if path.is_dir() { Some(path) } else { path.parent().map(Into::into) };
+                if let Some(f) = folder {
+                    self.app.set_folder(f);
+                }
+            }
+            WindowEvent::Focused(false) => self.app.touch(Touch::Cancel, 0, 0.0, 0.0, now),
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Focused(_) => {}
+            _ => return,
+        }
+        self.redraw();
+    }
+
+    fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        if self.app.next_frame().is_none() {
+            // Only writes when something changed.
+            self.app.save();
+        }
+        events.set_control_flow(match self.app.next_frame() {
+            Some(d) => ControlFlow::WaitUntil(Instant::now() + d.max(Duration::from_millis(6))),
+            None => ControlFlow::Wait,
+        });
+    }
+}

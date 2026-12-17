@@ -1,6 +1,7 @@
 //! Android front end: window, touches, the back button and the permission.
 
 use crate::app::{Action, App, Touch};
+use crate::library::Root;
 use crate::loader::Loader;
 use crate::store::Store;
 use android_activity::input::{InputEvent, KeyAction, Keycode, MotionAction};
@@ -69,6 +70,8 @@ fn perform(android: &AndroidApp, app: &mut App) {
                 let _ = open_settings(android, "android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION", true)
                     || open_settings(android, "android.settings.MANAGE_ALL_FILES_ACCESS_PERMISSION", false);
             }
+            // Android finds the library by itself.
+            Action::ChooseFolder => {}
             Action::KeepScreenOn(on) => {
                 let flag = WindowManagerFlags::KEEP_SCREEN_ON;
                 let none = WindowManagerFlags::empty();
@@ -112,7 +115,7 @@ fn android_main(android: AndroidApp) {
     let store = Store::load(private.as_ref().map(|p| p.join("state.tsv")));
     let waker = android.create_waker();
     let loader = Loader::new(private.map(|p| p.join("covers")), move || waker.wake());
-    let mut app = App::new("/storage/emulated/0".into(), store, loader, has_permission(&android));
+    let mut app = App::new(Some(Root::Storage("/storage/emulated/0".into())), store, loader, has_permission(&android));
     let clock = Instant::now();
 
     loop {

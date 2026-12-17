@@ -26,6 +26,32 @@ impl Rect {
     }
 }
 
+/// Loads those of the named files that exist in the system font folder.
+fn font_files(names: &[&str]) -> Vec<FontVec> {
+    let dir = match std::env::var_os("WINDIR") {
+        Some(w) if cfg!(windows) => std::path::PathBuf::from(w).join("Fonts"),
+        _ => "/system/fonts".into(),
+    };
+    let load = |n: &&str| FontVec::try_from_vec_and_index(std::fs::read(dir.join(n)).ok()?, 0).ok();
+    names.iter().filter_map(load).collect()
+}
+
+/// Finds installed fonts by family name, for systems without fixed paths.
+#[cfg(not(target_os = "android"))]
+fn installed_fonts(families: &[&str], or_default: bool) -> Vec<FontVec> {
+    use fontdb::{Database, Family, Query};
+    let mut db = Database::new();
+    db.load_system_fonts();
+    let query = |f| db.query(&Query { families: &[f], ..Query::default() });
+    let mut ids: Vec<_> = families.iter().filter_map(|n| query(Family::Name(n))).collect();
+    if or_default {
+        ids.extend(query(Family::SansSerif));
+        ids.extend(db.faces().map(|f| f.id).next());
+    }
+    let load = |id| db.with_face_data(id, |d, i| FontVec::try_from_vec_and_index(d.to_vec(), i).ok()).flatten();
+    ids.into_iter().filter_map(load).take(if or_default { 1 } else { 4 }).collect()
+}
+
 struct Glyph {
     x: i32,
     y: i32,
@@ -33,11 +59,12 @@ struct Glyph {
     cover: Vec<u8>,
 }
 
-/// Roboto plus a CJK fallback that is only loaded when it is needed.
+/// The system's interface font, plus fallbacks (mainly for CJK titles) that
+/// are only loaded when a character is missing from it.
 #[derive(Default)]
 pub struct Fonts {
     fonts: Vec<FontVec>,
-    tried_cjk: bool,
+    tried_fallback: bool,
     lookup: HashMap<char, (usize, GlyphId)>,
     glyphs: HashMap<(usize, GlyphId, u32), Glyph>,
 }
@@ -45,16 +72,30 @@ pub struct Fonts {
 impl Fonts {
     pub fn load() -> Fonts {
         let mut f = Fonts::default();
-        f.add(&["Roboto-Regular.ttf", "RobotoStatic-Regular.ttf", "DroidSans.ttf"]);
+        let files = ["Roboto-Regular.ttf", "RobotoStatic-Regular.ttf", "DroidSans.ttf", "segoeui.ttf", "arial.ttf"];
+        f.fonts.extend(font_files(&files).into_iter().next());
+        #[cfg(not(target_os = "android"))]
+        if f.fonts.is_empty() {
+            let names = ["Inter", "Roboto", "Noto Sans", "Ubuntu", "Cantarell", "DejaVu Sans", "Liberation Sans", "Arial"];
+            f.fonts.extend(installed_fonts(&names, true).into_iter().next());
+        }
         f
     }
 
-    fn add(&mut self, names: &[&str]) {
-        let font = names
-            .iter()
-            .filter_map(|n| std::fs::read(format!("/system/fonts/{n}")).ok())
-            .find_map(|d| FontVec::try_from_vec_and_index(d, 0).ok());
-        self.fonts.extend(font);
+    fn load_fallbacks(&mut self) {
+        let files = ["NotoSansCJK-Regular.ttc", "YuGothM.ttc", "msgothic.ttc", "msyh.ttc", "malgun.ttf", "seguisym.ttf"];
+        let found = font_files(&files);
+        #[cfg(not(target_os = "android"))]
+        let found = if found.is_empty() {
+            let names = [
+                "Noto Sans CJK JP", "Noto Sans JP", "Source Han Sans JP", "IPAGothic", "Noto Sans CJK SC",
+                "WenQuanYi Micro Hei", "Droid Sans Fallback", "Hiragino Sans", "Noto Sans CJK KR", "DejaVu Sans",
+            ];
+            installed_fonts(&names, false)
+        } else {
+            found
+        };
+        self.fonts.extend(found);
     }
 
     fn find(&mut self, c: char) -> (usize, GlyphId) {
@@ -65,9 +106,9 @@ impl Fonts {
             fonts.iter().map(|f| f.glyph_id(c)).enumerate().find(|(_, id)| id.0 != 0)
         };
         let mut hit = search(&self.fonts);
-        if hit.is_none() && !self.tried_cjk && c as u32 >= 0x2e80 {
-            self.tried_cjk = true;
-            self.add(&["NotoSansCJK-Regular.ttc", "NotoSerifCJK-Regular.ttc"]);
+        if hit.is_none() && !self.tried_fallback && c as u32 >= 0x250 {
+            self.tried_fallback = true;
+            self.load_fallbacks();
             hit = search(&self.fonts);
         }
         let hit = hit.unwrap_or((0, GlyphId(0)));

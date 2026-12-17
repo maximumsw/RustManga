@@ -56,6 +56,8 @@ pub struct Store {
     pub modes: HashMap<String, Mode>,
     pub default_mode: Mode,
     pub recent_first: bool,
+    /// Library folder picked by the user (desktop only).
+    pub folder: Option<PathBuf>,
     dirty: bool,
 }
 
@@ -67,6 +69,7 @@ impl Store {
             modes: HashMap::new(),
             default_mode: Mode::RightToLeft,
             recent_first: false,
+            folder: None,
             dirty: false,
         };
         let text = s.file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
@@ -75,6 +78,7 @@ impl Store {
             match f[..] {
                 ["default", m] => s.default_mode = Mode::parse(m).unwrap_or(s.default_mode),
                 ["recent", v] => s.recent_first = v == "1",
+                ["folder", path] => s.folder = Some(path.into()),
                 ["mode", m, key] => {
                     if let Some(m) = Mode::parse(m) {
                         s.modes.insert(key.into(), m);
@@ -124,6 +128,9 @@ impl Store {
         let Some(file) = self.file.as_ref().filter(|_| self.dirty) else { return };
         let mut out = format!("default\t{}\nrecent\t{}\n", self.default_mode.code(), self.recent_first as u8);
         let plain = |k: &str| !k.contains(['\t', '\n', '\r']);
+        if let Some(f) = self.folder.as_ref().and_then(|f| f.to_str()).filter(|f| plain(f)) {
+            out += &format!("folder\t{f}\n");
+        }
         for (k, m) in self.modes.iter().filter(|(k, _)| plain(k)) {
             out += &format!("mode\t{}\t{k}\n", m.code());
         }
@@ -152,11 +159,13 @@ mod tests {
         s.set_progress("/a/Розділ 1.cbz", p);
         s.set_mode("/a", Mode::Strip);
         s.recent_first = true;
+        s.folder = Some("/книги/манга".into());
         s.save();
         let s = Store::load(Some(file.clone()));
         assert_eq!(s.progress("/a/Розділ 1.cbz"), p);
         assert_eq!((s.mode("/a"), s.mode("/b")), (Mode::Strip, Mode::RightToLeft));
         assert!(s.recent_first);
+        assert_eq!(s.folder, Some("/книги/манга".into()));
         std::fs::remove_file(file).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }

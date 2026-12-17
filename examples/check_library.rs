@@ -7,7 +7,7 @@ use std::time::Instant;
 fn main() {
     let root = std::env::args().nth(1).expect("storage root");
     let t = Instant::now();
-    let s = library::scan(root.as_ref());
+    let s = library::scan(&library::Root::Storage(root.into()));
     let chapters: usize = s.manga.iter().map(|m| m.chapters.len()).sum();
     println!("bases {}, titles {}, chapters {chapters}, skipped {}, scan {:?}", s.bases.len(), s.manga.len(), s.skipped, t.elapsed());
     let (mut unreadable, mut pages, mut bad, mut sampled, mut widest, mut tallest) = (0, 0, 0, 0, 0, 0);

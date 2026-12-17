@@ -4,7 +4,7 @@ use crate::library::Page;
 use crate::loader::{Job, Loader, PageImage, PageJob};
 use crate::paint::{Painter, Rect, DIM};
 use crate::store::Mode;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const MAX_ZOOM: f32 = 5.0;
 
@@ -39,6 +39,10 @@ pub struct Reader {
     slots: HashMap<usize, Slot>,
     epoch: u64,
     view: (f32, f32),
+    /// Width of the long strip.
+    column: f32,
+    /// Pages decoded for a previous window size.
+    stale: HashSet<usize>,
 }
 
 impl Reader {
@@ -58,6 +62,8 @@ impl Reader {
             slots: HashMap::new(),
             epoch,
             view: (1.0, 1.0),
+            column: 1.0,
+            stale: HashSet::new(),
         }
     }
 
@@ -74,6 +80,7 @@ impl Reader {
     pub fn reset(&mut self, epoch: u64) {
         self.epoch = epoch;
         self.slots.clear();
+        self.stale.clear();
         self.rest();
     }
 
@@ -91,21 +98,33 @@ impl Reader {
     }
 
     /// Requests the pages around the current one and forgets distant ones.
-    pub fn update(&mut self, loader: &Loader, w: f32, h: f32) {
-        if self.view != (w, h) {
+    /// `column` is the widest a strip may get.
+    pub fn update(&mut self, loader: &Loader, w: f32, h: f32, column: f32) {
+        let column = column.min(w);
+        if (self.view, self.column) != ((w, h), column) {
             let first = self.view == (1.0, 1.0);
+            let before = self.height(self.page);
             self.view = (w, h);
+            self.column = column;
             if !first {
-                let epoch = loader.next_epoch();
-                self.reset(epoch);
+                // Old images stay on screen until their replacements are ready.
+                self.epoch = loader.next_epoch();
+                self.slots.retain(|_, s| !matches!(s, Slot::Loading));
+                self.stale = self.slots.keys().copied().collect();
+                let offset = self.offset * self.height(self.page) / before;
+                self.rest();
+                if self.strip() {
+                    self.offset = offset;
+                }
             }
         }
         let p = self.page;
         self.slots.retain(|i, _| *i + 2 >= p && *i <= p + 4);
-        let fit = (w as usize, (!self.strip()).then_some(h as usize));
+        let fit = (if self.strip() { column } else { w } as usize, (!self.strip()).then_some(h as usize));
         for i in [p, p + 1, p.wrapping_sub(1), p + 2, p + 3] {
-            if i < self.pages.len() && !self.slots.contains_key(&i) {
-                self.slots.insert(i, Slot::Loading);
+            let stale = self.stale.remove(&i);
+            if i < self.pages.len() && (stale || !self.slots.contains_key(&i)) {
+                self.slots.entry(i).or_insert(Slot::Loading);
                 let page = self.pages[i].clone();
                 loader.push(Job::Page(PageJob { epoch: self.epoch, index: i, page, fit }));
             }
@@ -131,7 +150,7 @@ impl Reader {
     /// Height of a page in the strip.
     fn height(&self, i: usize) -> f32 {
         match self.slots.get(&i) {
-            Some(Slot::Ready(img)) => (self.view.0 * img.h as f32 / img.w as f32).max(1.0),
+            Some(Slot::Ready(img)) => (self.column * img.h as f32 / img.w as f32).max(1.0),
             _ => self.view.1,
         }
     }
@@ -261,6 +280,12 @@ impl Reader {
         Step::Moved
     }
 
+    /// Scrolls the strip smoothly by `dy` pixels.
+    pub fn glide(&mut self, dy: f32) {
+        self.velocity = 0.0;
+        self.glide += dy;
+    }
+
     fn scroll(&mut self, dy: f32) {
         let n = self.pages.len();
         self.offset += dy;
@@ -342,7 +367,7 @@ impl Reader {
                     return Some(Rect::new(0.0, y, w, h));
                 }
                 let ph = self.height(i);
-                self.draw_page(p, i, Rect::new(0.0, y, w, ph), text);
+                self.draw_page(p, i, Rect::new((w - self.column) / 2.0, y, self.column, ph), text);
                 y += ph;
                 i += 1;
             }
@@ -379,6 +404,7 @@ mod tests {
         let pages = (0..n).map(|i| Page::File(format!("{i}").into())).collect();
         let mut r = Reader::new(0, 0, mode, pages, 0, 1);
         r.view = (100.0, 200.0);
+        r.column = 100.0;
         for i in 0..n {
             r.slots.insert(i, Slot::Ready(PageImage { w: 100, h: 300, fit: None, full: None }));
         }

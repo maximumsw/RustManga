@@ -1,7 +1,7 @@
 //! Screens, touch handling and everything that happens on a tap.
 
 use crate::bitmap::Bitmap;
-use crate::library::{self, key, Manga};
+use crate::library::{self, key, Manga, Root};
 use crate::loader::{Done, Job, Loader, THUMB};
 use crate::paint::*;
 use crate::reader::{Reader, Step};
@@ -29,6 +29,7 @@ enum Cmd {
     Sort,
     DefaultMode,
     ReaderMode,
+    Folder,
     Grant,
     Chapter(bool),
     /// Swallows taps on bars that are not buttons.
@@ -39,7 +40,23 @@ enum Cmd {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Action {
     AskPermission,
+    ChooseFolder,
     KeepScreenOn(bool),
+}
+
+/// Keyboard commands, named after what they usually do.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Key {
+    Left,
+    Right,
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    Menu,
+    Mode,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -82,7 +99,9 @@ pub struct App {
     bases: Vec<PathBuf>,
     skipped: usize,
     scanned: bool,
-    root: PathBuf,
+    /// `None` until a desktop user picks a folder.
+    root: Option<Root>,
+    desktop: bool,
     permitted: bool,
     covers: HashMap<PathBuf, Option<Bitmap>>,
     store: Store,
@@ -100,6 +119,8 @@ pub struct App {
     start: (f32, f32, f64),
     last: (f32, f32, f64),
     speed: (f32, f32),
+    /// Wheel distance towards the next page, and when one last turned.
+    wheel: (f32, f64),
     waiting_tap: Option<(f32, f32, f64)>,
     now: f64,
     // View
@@ -111,7 +132,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(root: PathBuf, store: Store, loader: Loader, permitted: bool) -> App {
+    pub fn new(root: Option<Root>, store: Store, loader: Loader, permitted: bool) -> App {
         let mut app = App {
             tab: Tab::Library,
             manga: None,
@@ -121,6 +142,7 @@ impl App {
             bases: Vec::new(),
             skipped: 0,
             scanned: false,
+            desktop: !matches!(root, Some(Root::Storage(_))),
             root,
             permitted: false,
             covers: HashMap::new(),
@@ -138,6 +160,7 @@ impl App {
             start: (0.0, 0.0, 0.0),
             last: (0.0, 0.0, 0.0),
             speed: (0.0, 0.0),
+            wheel: (0.0, 0.0),
             waiting_tap: None,
             now: 0.0,
             w: 1.0,
@@ -153,7 +176,7 @@ impl App {
     /// Sizes in pixels; `dp` is the density factor.
     pub fn set_view(&mut self, w: f32, h: f32, dp: f32, top: f32, bottom: f32) {
         (self.w, self.h, self.dp) = (w, h, dp);
-        (self.top, self.bottom) = (top.max(24.0 * dp), bottom.max(12.0 * dp));
+        (self.top, self.bottom) = (top, bottom);
     }
 
     pub fn set_permitted(&mut self, permitted: bool) {
@@ -168,8 +191,19 @@ impl App {
     }
 
     fn rescan(&mut self) {
-        self.scanned = false;
-        self.loader.push(Job::Scan(self.root.clone()));
+        self.scanned = self.root.is_none();
+        if let Some(root) = &self.root {
+            self.loader.push(Job::Scan(root.clone()));
+        }
+    }
+
+    /// Switches the library to another folder and remembers it.
+    pub fn set_folder(&mut self, folder: PathBuf) {
+        self.store.folder = Some(folder.clone());
+        self.store.touch();
+        self.store.save();
+        self.root = Some(Root::Folder(folder));
+        self.rescan();
     }
 
     pub fn save(&mut self) {
@@ -402,6 +436,7 @@ impl App {
                 self.store.set_mode(&key(&self.library[r.manga].path), mode);
                 self.say(mode.label());
             }
+            Cmd::Folder => self.actions.push(Action::ChooseFolder),
             Cmd::Grant => self.actions.push(Action::AskPermission),
             Cmd::Chapter(forward) => self.step_chapter(forward, false),
         }
@@ -421,6 +456,11 @@ impl App {
                 self.gesture = Gesture::None;
             }
         }
+    }
+
+    /// Whether a finger or mouse button is down.
+    pub fn touching(&self) -> bool {
+        !self.pointers.is_empty()
     }
 
     fn down(&mut self, id: i32, x: f32, y: f32) {
@@ -597,6 +637,83 @@ impl App {
         }
     }
 
+    /// Right click: what a long press does on a touch screen.
+    pub fn secondary(&mut self, x: f32, y: f32) {
+        if let Some((_, Some(long))) = self.hit(x, y) {
+            self.run(long);
+        }
+    }
+
+    /// Mouse wheel or touchpad; `dy` is positive towards the top.
+    pub fn wheel(&mut self, dy: f32, x: f32, y: f32, zoom: bool, now: f64) {
+        let i = self.view_index();
+        let notch = 50.0 * self.dp;
+        let Some(r) = &mut self.reader else {
+            self.scroll[i].v = 0.0;
+            return self.scroll[i].by(-dy);
+        };
+        if r.strip() {
+            r.glide(-dy);
+        } else if zoom {
+            r.zoom_at(1.15f32.powf(dy / notch), x, y);
+        } else if r.zoom > 1.0 {
+            r.drag(0.0, dy);
+        } else {
+            // Touchpads send many small steps; add them up to one page.
+            let (sum, last) = self.wheel;
+            let sum = if sum * dy < 0.0 { dy } else { sum + dy };
+            self.wheel.0 = sum;
+            // The pause drops doubled events, e.g. from remote desktops.
+            if now - last < 0.08 {
+                self.wheel.0 = 0.0;
+            } else if sum.abs() >= notch {
+                let step = r.turn(sum < 0.0);
+                self.wheel = (0.0, now);
+                self.after_step(step);
+            }
+        }
+    }
+
+    pub fn key(&mut self, key: Key) {
+        let (h, line, i) = (self.h, 90.0 * self.dp, self.view_index());
+        let Some(r) = &mut self.reader else {
+            let s = &mut self.scroll[i];
+            s.v = 0.0;
+            return match key {
+                Key::Up => s.by(-line),
+                Key::Down => s.by(line),
+                Key::PageUp => s.by(-h * 0.8),
+                Key::PageDown => s.by(h * 0.8),
+                Key::Home => s.y = 0.0,
+                Key::End => s.y = s.max,
+                _ => {}
+            };
+        };
+        let forward = match key {
+            Key::Up | Key::Down if r.strip() => {
+                return r.glide(if key == Key::Up { -line } else { line });
+            }
+            Key::Up | Key::Down if r.zoom > 1.0 => {
+                return r.drag(0.0, if key == Key::Up { line } else { -line });
+            }
+            Key::Left => r.dir() < 0.0,
+            Key::Right => r.dir() > 0.0,
+            Key::Up | Key::PageUp => false,
+            Key::Down | Key::PageDown => true,
+            Key::Home | Key::End => {
+                r.jump(if key == Key::Home { 0 } else { r.pages.len() - 1 });
+                return self.note_progress();
+            }
+            Key::Menu => {
+                r.menu = !r.menu;
+                return;
+            }
+            Key::Mode => return self.run(Cmd::ReaderMode),
+        };
+        let step = r.turn(forward);
+        self.after_step(step);
+    }
+
     fn slide(&mut self, x: f32) {
         let (Some(s), Some(r)) = (self.slider, &mut self.reader) else { return };
         let mut f = ((x - s.x) / s.w).clamp(0.0, 1.0);
@@ -769,6 +886,11 @@ impl App {
         let (top, end) = (self.top + 52.0 * dp, self.tabs_top());
         if !self.scanned && self.library.is_empty() {
             self.empty(p, &["Looking for manga…"]);
+        } else if self.library.is_empty() && self.desktop {
+            let text = if self.root.is_some() { "No manga found in this folder." } else { "Where is your manga?" };
+            self.empty(p, &[text, "Pick a folder with titles, or a Mihon folder,", "or drop it into this window."]);
+            let r = Rect::new(self.w / 2.0 - 95.0 * dp, self.h * 0.42 + 92.0 * dp, 190.0 * dp, 46.0 * dp);
+            self.button(p, r, "Choose folder", accent(), BLACK, Cmd::Folder);
         } else if self.library.is_empty() {
             self.empty(p, &[
                 "No manga found.",
@@ -918,10 +1040,11 @@ impl App {
         let chapters: usize = self.library.iter().map(|m| m.chapters.len()).sum();
         let folders = self.bases.iter().map(|b| b.display().to_string()).collect::<Vec<_>>().join(", ");
         let found = format!("{} titles, {chapters} chapters", self.library.len());
-        let rows = [
+        let folder = if self.desktop { Cmd::Folder } else { Cmd::Nothing };
+        let mut rows = vec![
             ("Default reading mode".to_string(), self.store.default_mode.label().to_string(), Cmd::DefaultMode),
             ("Refresh library".into(), if self.scanned { found } else { "Scanning…".into() }, Cmd::Rescan),
-            ("Folders".into(), if folders.is_empty() { "None found".into() } else { folders }, Cmd::Nothing),
+            ("Folders".into(), if folders.is_empty() { "None found".into() } else { folders }, folder),
             (
                 "Unsupported files".into(),
                 format!("{} skipped (RAR, 7Z, TAR, EPUB, AVIF)", self.skipped),
@@ -933,6 +1056,10 @@ impl App {
                 Cmd::Nothing,
             ),
         ];
+        if self.desktop {
+            let keys = "Arrows or Space: pages · M: menu · V: reading mode · F11: full screen · Esc: back";
+            rows.insert(3, ("Keyboard".into(), keys.into(), Cmd::Nothing));
+        }
         let row = 66.0 * dp;
         for (i, (title, detail, cmd)) in rows.into_iter().enumerate() {
             let y = self.top + 56.0 * dp + i as f32 * row;
@@ -948,7 +1075,7 @@ impl App {
     fn draw_reader(&mut self, p: &mut Painter) {
         let (dp, w, h) = (self.dp, self.w, self.h);
         let r = self.reader.as_mut().unwrap();
-        r.update(&self.loader, w, h);
+        r.update(&self.loader, w, h, 760.0 * dp);
         let end = r.draw(p, 15.0 * dp);
         let (m, c, n) = (r.manga, r.chapter, r.pages.len());
         let (shown, mode, menu) = (r.shown(), r.mode, r.menu);

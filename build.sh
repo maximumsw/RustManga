@@ -1,11 +1,11 @@
 #!/bin/bash
-# Builds and signs rustmanga.apk. Run inside the Ubuntu environment.
+# Builds and signs the Android app, target/rustmanga.apk. Run inside the Ubuntu environment.
 set -euo pipefail
 cd "$(dirname "$0")"
 T=aarch64-linux-android
 JAR=/usr/lib/android-sdk/platforms/android-23/android.jar
 KEY=android/debug.keystore
-cargo build --release --target $T
+cargo build --release --lib --target $T
 OUT=$(mktemp -d target/apk.XXXXXX)
 mkdir -p "$OUT/stage/lib/arm64-v8a"
 cp target/$T/release/librustmanga.so "$OUT/stage/lib/arm64-v8a/"

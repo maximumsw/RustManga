@@ -67,26 +67,55 @@ fn subdirs(dir: &Path) -> Vec<PathBuf> {
     entries(dir).into_iter().filter(|p| p.is_dir()).collect()
 }
 
-pub fn scan(root: &Path) -> Scan {
-    let mut scan = Scan::default();
-    for dir in subdirs(root) {
-        let n = name(&dir).to_lowercase();
-        let (local, downloads) = (dir.join("local"), dir.join("downloads"));
+/// Where to look for manga.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Root {
+    /// A phone's shared storage: only Mihon-style folders in it count.
+    Storage(PathBuf),
+    /// A folder the user picked: a Mihon folder, a folder of titles, or a
+    /// single title.
+    Folder(PathBuf),
+}
+
+/// Folders with Mihon's layout directly inside `dir`.
+fn mihon_folders(dir: &Path) -> Vec<PathBuf> {
+    let mut found = subdirs(dir);
+    found.retain(|d| {
+        let n = name(d).to_lowercase();
         let known = ["mihon", "tachiyomi", "rustmanga"].contains(&n.as_str());
-        let looks_right = local.is_dir() && downloads.is_dir();
-        if n == "android" || !(known || looks_right) {
-            continue;
-        }
-        for m in subdirs(&local) {
+        let (local, downloads) = (d.join("local").is_dir(), d.join("downloads").is_dir());
+        n != "android" && ((local && downloads) || (known && (local || downloads)))
+    });
+    found
+}
+
+pub fn scan(root: &Root) -> Scan {
+    let mut scan = Scan::default();
+    let bases = match root {
+        Root::Storage(dir) => mihon_folders(dir),
+        Root::Folder(dir) if dir.join("local").is_dir() || dir.join("downloads").is_dir() => vec![dir.clone()],
+        Root::Folder(dir) => mihon_folders(dir),
+    };
+    for base in &bases {
+        for m in subdirs(&base.join("local")) {
             add_manga(&mut scan, m, "Local", false);
         }
-        for source in subdirs(&downloads) {
+        for source in subdirs(&base.join("downloads")) {
             let label = name(&source);
             for m in subdirs(&source) {
                 add_manga(&mut scan, m, &label, true);
             }
         }
-        scan.bases.push(dir);
+    }
+    scan.bases = bases;
+    if let (Root::Folder(dir), true) = (root, scan.bases.is_empty()) {
+        for m in subdirs(dir) {
+            add_manga(&mut scan, m, "Local", false);
+        }
+        if scan.manga.is_empty() {
+            add_manga(&mut scan, dir.clone(), "Local", false);
+        }
+        scan.bases.push(dir.clone());
     }
     scan.manga.sort_by(|a, b| natural_cmp(&a.title, &b.title));
     scan

@@ -1,7 +1,7 @@
 //! Background threads for scanning and decoding, so drawing never waits.
 
 use crate::bitmap::Bitmap;
-use crate::library::{self, Manga, Page, Scan};
+use crate::library::{self, Manga, Page, Root, Scan};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,7 +19,7 @@ pub struct PageJob {
 }
 
 pub enum Job {
-    Scan(PathBuf),
+    Scan(Root),
     Cover(Box<Manga>),
     Page(PageJob),
 }

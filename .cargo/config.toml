@@ -5,3 +5,7 @@ rustflags = [
   "-Clink-arg=-L/system/lib64",
   "-Clink-arg=-Wl,-z,max-page-size=16384",
 ]
+
+# Cross-compiling for PCs from another architecture (Ubuntu's cross gcc).
+[target.x86_64-pc-windows-gnu]
+linker = "x86_64-w64-mingw32-gcc"
