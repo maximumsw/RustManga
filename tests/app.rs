@@ -49,7 +49,7 @@ fn fixture(tag: &str) -> Temp {
     fs::create_dir_all(&ch).unwrap();
     fs::write(ch.join("001.jpg"), jpeg(300, 2000, 40)).unwrap();
     fs::write(ch.join("002.jpg"), b"not an image").unwrap();
-    fs::write(base.join("local/Бета/old.cbr"), b"x").unwrap();
+    fs::write(base.join("local/Бета/old.pdf"), b"x").unwrap();
     // Must be ignored: video folders, unfinished downloads, unrelated folders.
     fs::create_dir_all(base.join("downloads/Anime/Show/Episode 1")).unwrap();
     fs::write(base.join("downloads/Anime/Show/Episode 1/a.mkv"), b"x").unwrap();
@@ -251,10 +251,10 @@ fn rough_handling_does_not_panic() {
         d.app.touch(kind, rnd(3) as i32, x, y, d.t);
         let keys = [
             Key::Left, Key::Right, Key::Up, Key::Down, Key::PageUp, Key::PageDown, Key::End, Key::Menu, Key::Mode,
-            Key::Search, Key::Enter, Key::Erase,
+            Key::Search, Key::Enter, Key::Erase, Key::Spread,
         ];
         match rnd(13) {
-            0 => d.app.key(keys[rnd(12) as usize]),
+            0 => d.app.key(keys[rnd(13) as usize]),
             3 => d.app.text(["a", "Бе", " ", "\t漢"][rnd(4) as usize]),
             1 => d.app.wheel(rnd(400) as f32 - 200.0, x, y, rnd(2) == 0, d.t),
             2 => d.app.secondary(x, y),
@@ -272,6 +272,46 @@ fn rough_handling_does_not_panic() {
             d.app.render();
         }
     }
+}
+
+#[test]
+fn two_pages_on_a_wide_window() {
+    let t = fixture("wide");
+    let mut d = Driver::new(&t);
+    d.tap(80.0, 200.0);
+    d.tap(W / 2.0, 36.0 + 78.0 + 193.0 * 1.5);
+    d.app.set_view(1400.0, 900.0, 1.0, 0.0, 0.0);
+    d.settle();
+    let press = |d: &mut Driver, k| {
+        d.app.key(k);
+        d.settle();
+    };
+    // Left and right of the middle: which pages are there.
+    let seen = |d: &mut Driver| {
+        let frame = d.app.render();
+        [frame[300 * 1400 + 600], frame[300 * 1400 + 800]]
+    };
+    let cover = seen(&mut d);
+    assert_eq!(cover[0], cover[1], "the cover is alone in the middle");
+    press(&mut d, Key::PageDown);
+    let pair = seen(&mut d);
+    assert_ne!(pair[0], pair[1]);
+    press(&mut d, Key::PageDown);
+    assert!(d.state(&t).contains("ch\t3\t12\t0\t"), "{}", d.state(&t));
+    // Without the cover, pages 3 and 4 are still together, as 2 and 3.
+    press(&mut d, Key::Spread);
+    assert!(d.state(&t).contains("spread\tpairs\t"), "{}", d.state(&t));
+    press(&mut d, Key::PageUp);
+    assert!(d.state(&t).contains("ch\t0\t12\t0\t"), "{}", d.state(&t));
+    // The last pair finishes the chapter, though its first page is not the last.
+    press(&mut d, Key::End);
+    assert!(d.state(&t).contains("ch\t10\t12\t1\t"), "{}", d.state(&t));
+    // Turning the window upright goes on with single pages.
+    d.app.set_view(W, H, 1.5, 36.0, 18.0);
+    d.settle();
+    press(&mut d, Key::PageUp);
+    let (a, b) = { let f = d.app.render(); (f[600 * W as usize + 200], f[600 * W as usize + 340]) };
+    assert_eq!(a, b);
 }
 
 // ---- Mihon backups: a tiny protobuf writer and a sample -----------------
@@ -384,7 +424,7 @@ fn import_search_and_categories() {
 
     // More, Import from Mihon, the only backup found.
     d.tap(W - 60.0, tabs);
-    d.tap(100.0, more_row(2));
+    d.tap(100.0, more_row(3));
     d.tap(100.0, panel_row(0));
     let state = d.state(&t);
     assert!(state.contains("category\tУлюблене\n") && state.contains("in\tУлюблене\t"), "{state}");
@@ -393,7 +433,7 @@ fn import_search_and_categories() {
     d.settle();
 
     // A new category, typed on the phone's keyboard: first key of row two.
-    d.tap(100.0, more_row(1));
+    d.tap(100.0, more_row(2));
     d.tap(100.0, panel_row(0));
     assert!(d.app.typing());
     let keys = H - 18.0 - (5.0 * 46.0 + 8.0) * 1.5 + 6.0;

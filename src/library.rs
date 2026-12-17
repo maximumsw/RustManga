@@ -1,14 +1,15 @@
 //! Finds manga in Mihon-style storage folders. Only ever reads.
 
+use crate::archive::{self, MAX_PAGE_BYTES};
 use crate::names::{chapter_number, natural_cmp, strip_download_hash};
 use std::fs::{self, File};
-use std::io::{BufReader, Read};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 const IMAGES: [&str; 6] = ["jpg", "jpeg", "png", "webp", "gif", "bmp"];
-const UNSUPPORTED: [&str; 8] = ["rar", "cbr", "7z", "cb7", "tar", "cbt", "epub", "avif"];
-const MAX_PAGE_BYTES: u64 = 200 << 20;
+const UNSUPPORTED: [&str; 3] = ["pdf", "mobi", "avif"];
 
 #[derive(Clone, Debug)]
 pub struct Chapter {
@@ -29,7 +30,12 @@ pub struct Manga {
 #[derive(Clone, Debug)]
 pub enum Page {
     File(PathBuf),
+    /// By its position in the ZIP.
     Zip(PathBuf, usize),
+    /// A stretch of bytes, as in TAR files.
+    Part(PathBuf, u64, u64),
+    /// In a RAR or 7Z file, by its position there.
+    Packed(PathBuf, usize),
 }
 
 #[derive(Default)]
@@ -52,7 +58,7 @@ fn extension(name: &str) -> String {
     name.rsplit_once('.').map_or(String::new(), |(_, e)| e.to_lowercase())
 }
 
-fn is_image(name: &str) -> bool {
+pub(crate) fn is_image(name: &str) -> bool {
     let base = name.rsplit('/').next().unwrap_or(name);
     !base.starts_with('.') && !name.contains("__MACOSX") && IMAGES.contains(&extension(base).as_str())
 }
@@ -134,8 +140,8 @@ fn add_manga(scan: &mut Scan, path: PathBuf, source: &str, download: bool) {
                 continue;
             }
             file.as_str()
-        } else if ext == "cbz" || ext == "zip" {
-            &file[..file.len() - 4]
+        } else if let Some(stem) = archive::stem(&file) {
+            stem
         } else {
             if is_image(&file) && file.to_lowercase().starts_with("cover.") {
                 cover = Some(p);
@@ -169,47 +175,39 @@ fn sort_chapters(title: &str, chapters: &mut [Chapter]) {
 }
 
 pub fn pages(chapter: &Path) -> Result<Vec<Page>, String> {
-    let mut found: Vec<(String, Page)> = if chapter.is_dir() {
-        entries(chapter)
-            .into_iter()
-            .filter(|p| p.is_file() && is_image(&name(p)))
-            .map(|p| (name(&p), Page::File(p)))
-            .collect()
+    let found = if chapter.is_dir() {
+        let mut files = entries(chapter);
+        files.retain(|p| is_image(&name(p)) && p.is_file());
+        files.sort_by(|a, b| natural_cmp(&name(a), &name(b)));
+        files.into_iter().map(Page::File).collect()
     } else {
-        let zip = open_zip(chapter)?;
-        (0..zip.len())
-            .filter_map(|i| zip.name_for_index(i).map(|n| (n.to_string(), i)))
-            .filter(|(n, _)| is_image(n))
-            .map(|(n, i)| (n, Page::Zip(chapter.to_path_buf(), i)))
-            .collect()
+        archive::pages(chapter)?
     };
-    if found.is_empty() {
-        return Err("No images in this chapter".into());
-    }
-    found.sort_by(|a, b| natural_cmp(&a.0, &b.0));
-    Ok(found.into_iter().map(|f| f.1).collect())
-}
-
-fn open_zip(path: &Path) -> Result<zip::ZipArchive<BufReader<File>>, String> {
-    let file = File::open(path).map_err(|e| e.to_string())?;
-    zip::ZipArchive::new(BufReader::new(file)).map_err(|e| e.to_string())
+    if found.is_empty() { Err("No images in this chapter".into()) } else { Ok(found) }
 }
 
 impl Page {
-    pub fn read(&self) -> Result<Vec<u8>, String> {
-        let mut out = Vec::new();
+    /// Reads a page of the open chapter. Gives up when `stale` says so.
+    pub fn read(&self, stale: &dyn Fn() -> bool) -> Result<Arc<Vec<u8>>, String> {
+        match self {
+            Page::Packed(p, i) => archive::read_packed(p, *i, stale),
+            _ => self.read_alone().map(Arc::new),
+        }
+    }
+
+    /// Reads one page without preparing for the others.
+    pub fn read_alone(&self) -> Result<Vec<u8>, String> {
         match self {
             Page::File(p) => {
+                let mut out = Vec::new();
                 let f = File::open(p).map_err(|e| e.to_string())?;
                 f.take(MAX_PAGE_BYTES).read_to_end(&mut out).map_err(|e| e.to_string())?;
+                Ok(out)
             }
-            Page::Zip(p, i) => {
-                let mut zip = open_zip(p)?;
-                let f = zip.by_index(*i).map_err(|e| e.to_string())?;
-                f.take(MAX_PAGE_BYTES).read_to_end(&mut out).map_err(|e| e.to_string())?;
-            }
+            Page::Zip(p, i) => archive::read_zip(p, *i),
+            Page::Part(p, start, len) => archive::read_part(p, *start, *len),
+            Page::Packed(p, i) => archive::read_packed_once(p, *i),
         }
-        Ok(out)
     }
 }
 
@@ -230,7 +228,7 @@ pub fn cover_stamp(m: &Manga) -> String {
 
 pub fn cover_bytes(m: &Manga) -> Result<Vec<u8>, String> {
     match &m.cover {
-        Some(p) => Page::File(p.clone()).read(),
-        None => pages(&m.chapters[0].path)?[0].read(),
+        Some(p) => Page::File(p.clone()).read_alone(),
+        None => pages(&m.chapters[0].path)?[0].read_alone(),
     }
 }

@@ -10,15 +10,18 @@ and is being extended in stages; it is not a full port.
 ## Features
 
 - Finds existing Mihon storage folders (`local/` and `downloads/<source>/`)
-- Chapters as image folders, CBZ or ZIP; JPEG, PNG, WebP, GIF and BMP pages
+- Chapters as image folders, CBZ/ZIP, CBR/RAR, CB7/7Z, CBT/TAR or EPUB;
+  JPEG, PNG, WebP, GIF and BMP pages
 - Right-to-left, left-to-right and long strip reading; zoom in the paged modes
+- Two pages side by side in wide windows, with wide pages and covers alone
 - Search by title and source, and categories with a fixed order
 - Imports reading progress, categories and reading modes from Mihon backups
 - Progress, history and read marks, stored only in the app's private folder
 - Opens manga files for reading only, and never uses the internet
 
 Not supported: online sources and Mihon extensions, downloads, trackers,
-and RAR, 7Z, TAR, EPUB or AVIF files.
+PDF and AVIF files, and archives with a password or split into parts. Of an
+EPUB, only the images are shown.
 
 ## Folder layout
 
@@ -26,11 +29,11 @@ On Linux and Windows, choose any folder in the app, drop one into the window, or
 pass it on the command line. It can be a Mihon folder, a folder of titles, or a
 single title:
 
-    <folder>/<title>/<chapter folder or .cbz>
+    <folder>/<title>/<chapter folder or .cbz, .cbr, ...>
 
 On Android, the app finds an existing Mihon folder, or one named `RustManga`:
 
-    RustManga/local/<title>/<chapter folder or .cbz>
+    RustManga/local/<title>/<chapter folder or .cbz, .cbr, ...>
 
 Android 11 or newer on arm64 is required. The app asks for "All files access",
 because Android offers no read-only permission that covers CBZ files.
@@ -57,6 +60,7 @@ files are in the library get progress. To see what an import would do:
 | Ctrl + wheel | Zoom |
 | M or a click in the middle | Menu |
 | V | Reading mode |
+| D | Two pages with the cover alone, two pages, or one page |
 | Ctrl + F or / | Search; Enter opens the first result |
 | F11 or F | Full screen |
 | Esc, Backspace or the mouse's back button | Back |

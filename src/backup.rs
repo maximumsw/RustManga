@@ -1,6 +1,7 @@
 //! Reads Mihon backups (`.tachibk`: gzipped protobuf) and copies reading
 //! progress, categories and reading modes from them. Backups are only read.
 
+use crate::archive;
 use crate::library::{self, key, Manga, Root};
 use crate::names::{chapter_number, download_hash, strip_download_hash};
 use crate::store::{Mode, Progress, Store};
@@ -286,8 +287,7 @@ impl<'a> Index<'a> {
             if entry.source == 0 {
                 // Local chapters: the address is "<title>/<file>".
                 let file = c.url.rsplit('/').next().unwrap_or_default();
-                let file = file.strip_suffix(".cbz").or(file.strip_suffix(".zip")).unwrap_or(file);
-                x.names.entry(plain(file)).or_default().push(i);
+                x.names.entry(plain(archive::stem(file).unwrap_or(file))).or_default().push(i);
             }
             let parsed = chapter_number(&entry.title, &c.name);
             let Some((volume, number)) = parsed.or((c.number > 0.0).then_some((0.0, c.number.into()))) else {
@@ -299,15 +299,12 @@ impl<'a> Index<'a> {
     }
 
     fn find(&self, manga: &Manga, chapter: &library::Chapter) -> Vec<usize> {
-        let stem = match chapter.path.extension().and_then(|e| e.to_str()) {
-            Some("cbz" | "zip") => chapter.path.file_stem(),
-            _ => chapter.path.file_name(),
-        };
-        let stem = stem.unwrap_or_default().to_string_lossy();
-        if let Some(i) = download_hash(&stem).and_then(|h| self.hashes.get(h)) {
+        let file = chapter.path.file_name().unwrap_or_default().to_string_lossy();
+        let stem = archive::stem(&file).unwrap_or(&file);
+        if let Some(i) = download_hash(stem).and_then(|h| self.hashes.get(h)) {
             return vec![*i];
         }
-        for name in [&stem, strip_download_hash(&stem)] {
+        for name in [stem, strip_download_hash(stem)] {
             if let Some(found) = self.names.get(&plain(name)) {
                 return found.clone();
             }

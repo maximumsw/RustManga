@@ -1,5 +1,6 @@
 //! Screens, touch handling and everything that happens on a tap.
 
+use crate::archive;
 use crate::backup::{self, Backup};
 use crate::bitmap::Bitmap;
 use crate::library::{self, key, Manga, Root};
@@ -30,6 +31,8 @@ enum Cmd {
     Sort,
     DefaultMode,
     ReaderMode,
+    DefaultSpread,
+    ReaderSpread,
     Folder,
     Grant,
     Chapter(bool),
@@ -90,6 +93,7 @@ pub enum Key {
     End,
     Menu,
     Mode,
+    Spread,
     Search,
     Enter,
     Erase,
@@ -400,7 +404,10 @@ impl App {
         if self.reader.is_none() {
             self.actions.push(Action::KeepScreenOn(true));
         }
-        self.reader = Some(Reader::new(m, c, mode, pages, page, epoch));
+        let mut reader = Reader::new(m, c, mode, pages, page, epoch);
+        reader.spread = self.store.spread(&key(&manga.path));
+        archive::keep_only(Some(&manga.chapters[c].path));
+        self.reader = Some(reader);
         self.waiting_tap = None;
     }
 
@@ -423,6 +430,7 @@ impl App {
         self.note_progress();
         self.reader = None;
         self.loader.next_epoch();
+        archive::keep_only(None);
         self.actions.push(Action::KeepScreenOn(false));
         self.store.save();
         self.sort();
@@ -523,6 +531,22 @@ impl App {
                 self.store.set_mode(&key(&self.library[r.manga].path), mode);
                 self.say(mode.label());
             }
+            Cmd::DefaultSpread => {
+                self.store.default_spread = self.store.default_spread.next();
+                self.store.touch();
+                self.store.save();
+            }
+            Cmd::ReaderSpread => {
+                let Some(r) = &mut self.reader else { return };
+                if !r.room_for_two() {
+                    return self.say("The window is too narrow for two pages");
+                }
+                r.jump(r.page);
+                r.spread = r.spread.next();
+                let spread = r.spread;
+                self.store.set_spread(&key(&self.library[r.manga].path), spread);
+                self.say(spread.label());
+            }
             Cmd::Folder => self.actions.push(Action::ChooseFolder),
             Cmd::Grant => self.actions.push(Action::AskPermission),
             Cmd::Chapter(forward) => self.step_chapter(forward, false),
@@ -605,7 +629,6 @@ impl App {
                 let r = backup::import(&b, &self.library, &mut self.store);
                 self.store.save();
                 self.sort();
-                let chapters = |n: usize| if n == 1 { "1 chapter".to_string() } else { format!("{n} chapters") };
                 vec![
                     ("Import finished".to_string(), name),
                     ("Titles found in both".into(), format!("{} of {} here", r.titles, self.library.len())),
@@ -964,6 +987,7 @@ impl App {
                 return;
             }
             Key::Mode => return self.run(Cmd::ReaderMode),
+            Key::Spread => return self.run(Cmd::ReaderSpread),
             Key::Search | Key::Erase => return,
         };
         let step = r.turn(forward);
@@ -977,7 +1001,7 @@ impl App {
             f = 1.0 - f;
         }
         let page = (f * (r.pages.len() - 1) as f32).round() as usize;
-        if page != r.page {
+        if r.together(page) != r.together(r.page) {
             r.jump(page);
             self.note_progress();
         }
@@ -1419,7 +1443,7 @@ impl App {
             y += 24.0 * dp;
         }
         let unread = self.unread(m);
-        let info = format!("{} chapters, {unread} unread", manga.chapters.len());
+        let info = format!("{}, {unread} unread", chapters(manga.chapters.len()));
         let k = key(&manga.path);
         let names: Vec<&str> =
             self.store.categories.iter().filter(|c| self.store.in_category(&k, c)).map(|c| c.as_str()).collect();
@@ -1506,12 +1530,13 @@ impl App {
 
     fn draw_more(&mut self, p: &mut Painter) {
         let dp = self.dp;
-        let chapters: usize = self.library.iter().map(|m| m.chapters.len()).sum();
+        let total: usize = self.library.iter().map(|m| m.chapters.len()).sum();
         let folders = self.bases.iter().map(|b| b.display().to_string()).collect::<Vec<_>>().join(", ");
-        let found = format!("{} titles, {chapters} chapters", self.library.len());
+        let found = format!("{} titles, {}", self.library.len(), chapters(total));
         let folder = if self.desktop { Cmd::Folder } else { Cmd::Nothing };
         let mut rows = vec![
             ("Default reading mode".to_string(), self.store.default_mode.label().to_string(), Cmd::DefaultMode),
+            ("On wide screens".into(), self.store.default_spread.label().into(), Cmd::DefaultSpread),
             (
                 "Categories".into(),
                 match self.store.categories.len() {
@@ -1525,7 +1550,7 @@ impl App {
             ("Folders".into(), if folders.is_empty() { "None found".into() } else { folders }, folder),
             (
                 "Unsupported files".into(),
-                format!("{} skipped (RAR, 7Z, TAR, EPUB, AVIF)", self.skipped),
+                format!("{} skipped (PDF, MOBI, AVIF)", self.skipped),
                 Cmd::Nothing,
             ),
             (
@@ -1535,8 +1560,8 @@ impl App {
             ),
         ];
         if self.desktop {
-            let keys = "Arrows or Space: pages · M: menu · V: reading mode · Ctrl+F: search · F11: full screen · Esc: back";
-            rows.insert(5, ("Keyboard".into(), keys.into(), Cmd::Nothing));
+            let keys = "Arrows or Space: pages · M: menu · V: reading mode · D: two pages · Ctrl+F: search · F11: full screen · Esc: back";
+            rows.insert(6, ("Keyboard".into(), keys.into(), Cmd::Nothing));
         }
         let row = 66.0 * dp;
         let s = &mut self.scroll[2];
@@ -1561,6 +1586,8 @@ impl App {
         let end = r.draw(p, 15.0 * dp);
         let (m, c, n) = (r.manga, r.chapter, r.pages.len());
         let (shown, mode, menu) = (r.shown(), r.mode, r.menu);
+        let last = r.together(shown).1;
+        let spread = r.room_for_two().then_some(r.spread);
         let manga = self.library[m].clone();
         if let Some(r) = end {
             let line = |i: f32| Rect::new(r.x + 24.0 * dp, r.y + h * 0.4 + i * 26.0 * dp, w - 48.0 * dp, 26.0 * dp);
@@ -1576,7 +1603,10 @@ impl App {
                 None => p.centered("There is no next chapter", 15.0 * dp, line(1.5), DIM),
             }
         }
-        let counter = format!("{} / {n}", (shown + 1).min(n));
+        let counter = match shown + 1 {
+            first if last > shown => format!("{first}–{} / {n}", last + 1),
+            first => format!("{} / {n}", first.min(n)),
+        };
         if !menu {
             if shown < n {
                 let size = 12.0 * dp;
@@ -1613,7 +1643,8 @@ impl App {
         self.hits.push((left, Cmd::Chapter(rtl), None));
         self.hits.push((right, Cmd::Chapter(!rtl), None));
         let track = Rect::new(68.0 * dp, y + 30.0 * dp, w - 136.0 * dp, 4.0 * dp);
-        let mut f = shown.min(n - 1) as f32 / (n.max(2) - 1) as f32;
+        // A spread counts as its last page, so that the end is reached.
+        let mut f = (if shown == 0 { 0 } else { last }).min(n - 1) as f32 / (n.max(2) - 1) as f32;
         if rtl {
             f = 1.0 - f;
         }
@@ -1634,11 +1665,19 @@ impl App {
         p.text(&counter, 15.0 * dp, 20.0 * dp, row + 24.0 * dp, TEXT);
         let b = Rect::new(w - 180.0 * dp, row, 164.0 * dp, 38.0 * dp);
         self.button(p, b, mode.label(), CARD, accent(), Cmd::ReaderMode);
+        if let Some(spread) = spread {
+            let b = Rect { x: b.x - 218.0 * dp, w: 210.0 * dp, ..b };
+            self.button(p, b, spread.label(), CARD, accent(), Cmd::ReaderSpread);
+        }
     }
 }
 
 fn unix_now() -> u64 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(1, |d| d.as_secs())
+}
+
+fn chapters(n: usize) -> String {
+    if n == 1 { "1 chapter".into() } else { format!("{n} chapters") }
 }
 
 fn ago(secs: u64) -> String {

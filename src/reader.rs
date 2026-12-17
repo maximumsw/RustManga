@@ -3,10 +3,12 @@
 use crate::library::Page;
 use crate::loader::{Job, Loader, PageImage, PageJob};
 use crate::paint::{Painter, Rect, DIM};
-use crate::store::Mode;
+use crate::store::{Mode, Spread};
 use std::collections::{HashMap, HashSet};
 
 const MAX_ZOOM: f32 = 5.0;
+/// Windows at least this much wider than high have room for two pages.
+const WIDE: f32 = 1.2;
 
 enum Slot {
     Loading,
@@ -25,8 +27,9 @@ pub struct Reader {
     pub manga: usize,
     pub chapter: usize,
     pub mode: Mode,
+    pub spread: Spread,
     pub pages: Vec<Page>,
-    /// Current page; `pages.len()` is the "end of chapter" screen.
+    /// Current page, or any page of the current spread; `pages.len()` is the "end of chapter" screen.
     pub page: usize,
     pub menu: bool,
     pub zoom: f32,
@@ -43,6 +46,10 @@ pub struct Reader {
     column: f32,
     /// Pages decoded for a previous window size.
     stale: HashSet<usize>,
+    /// Pages found to be wider than high. They are shown alone.
+    landscape: HashSet<usize>,
+    /// Whether the last pages were requested for showing two at once.
+    was_double: bool,
 }
 
 impl Reader {
@@ -51,6 +58,7 @@ impl Reader {
             manga,
             chapter,
             mode,
+            spread: Spread::Single,
             page: page.min(pages.len().saturating_sub(1)),
             pages,
             menu: false,
@@ -64,6 +72,37 @@ impl Reader {
             view: (1.0, 1.0),
             column: 1.0,
             stale: HashSet::new(),
+            landscape: HashSet::new(),
+            was_double: false,
+        }
+    }
+
+    /// Whether the window is wide enough for two pages in this mode.
+    pub fn room_for_two(&self) -> bool {
+        !self.strip() && self.view.0 >= self.view.1 * WIDE
+    }
+
+    fn double(&self) -> bool {
+        self.spread != Spread::Single && self.room_for_two()
+    }
+
+    /// First and last page of what is shown together with page `i`.
+    pub fn together(&self, i: usize) -> (usize, usize) {
+        let n = self.pages.len();
+        if !self.double() || i >= n {
+            return (i, i);
+        }
+        // Wide pages shift the pairs after them, so count from the start.
+        let mut a = 0;
+        loop {
+            let cover = a == 0 && self.spread == Spread::Cover;
+            let next = a + 1;
+            let pair = !cover && next < n && !self.landscape.contains(&a) && !self.landscape.contains(&next);
+            let b = if pair { next } else { a };
+            if i <= b {
+                return (a, b);
+            }
+            a = b + 1;
         }
     }
 
@@ -101,11 +140,13 @@ impl Reader {
     /// `column` is the widest a strip may get.
     pub fn update(&mut self, loader: &Loader, w: f32, h: f32, column: f32) {
         let column = column.min(w);
-        if (self.view, self.column) != ((w, h), column) {
+        let double = self.spread != Spread::Single && !self.strip() && w >= h * WIDE;
+        if (self.view, self.column, self.was_double) != ((w, h), column, double) {
             let first = self.view == (1.0, 1.0);
             let before = self.height(self.page);
             self.view = (w, h);
             self.column = column;
+            self.was_double = double;
             if !first {
                 // Old images stay on screen until their replacements are ready.
                 self.epoch = loader.next_epoch();
@@ -119,14 +160,16 @@ impl Reader {
             }
         }
         let p = self.page;
-        self.slots.retain(|i, _| *i + 2 >= p && *i <= p + 4);
+        let (behind, ahead) = if double { (3, 5) } else { (2, 4) };
+        self.slots.retain(|i, _| *i + behind >= p && *i <= p + ahead);
         let fit = (if self.strip() { column } else { w } as usize, (!self.strip()).then_some(h as usize));
-        for i in [p, p + 1, p.wrapping_sub(1), p + 2, p + 3] {
+        let near = [p, p + 1, p.wrapping_sub(1), p + 2, p + 3, p.wrapping_sub(2)];
+        for i in near.into_iter().take(if double { 6 } else { 5 }) {
             let stale = self.stale.remove(&i);
             if i < self.pages.len() && (stale || !self.slots.contains_key(&i)) {
                 self.slots.entry(i).or_insert(Slot::Loading);
                 let page = self.pages[i].clone();
-                loader.push(Job::Page(PageJob { epoch: self.epoch, index: i, page, fit }));
+                loader.push(Job::Page(PageJob { epoch: self.epoch, index: i, page, fit, half: double }));
             }
         }
     }
@@ -136,6 +179,9 @@ impl Reader {
             return;
         }
         let before = self.height(index);
+        if result.as_ref().is_ok_and(|img| img.w > img.h) {
+            self.landscape.insert(index);
+        }
         self.slots.insert(index, result.map_or_else(Slot::Failed, Slot::Ready));
         if self.strip() && index == self.page && self.offset > 0.0 {
             // Keep the same part of the page on screen at its real height.
@@ -144,7 +190,9 @@ impl Reader {
     }
 
     pub fn loading(&self) -> bool {
-        self.page < self.pages.len() && !matches!(self.slots.get(&self.page), Some(Slot::Ready(_) | Slot::Failed(_)))
+        let (a, b) = self.together(self.page);
+        let done = |i| matches!(self.slots.get(&i), Some(Slot::Ready(_) | Slot::Failed(_)));
+        self.page < self.pages.len() && !(a..=b).all(done)
     }
 
     /// Height of a page in the strip.
@@ -157,7 +205,7 @@ impl Reader {
 
     /// The page the reader is looking at, for the counter and progress.
     pub fn shown(&self) -> usize {
-        let mut i = self.page;
+        let mut i = self.together(self.page).0;
         if self.strip() {
             let mut bottom = self.height(i) - self.offset;
             while bottom < self.view.1 * 0.5 && i < self.pages.len() {
@@ -172,7 +220,7 @@ impl Reader {
     pub fn finished(&self) -> bool {
         let n = self.pages.len();
         if !self.strip() {
-            return self.page + 1 >= n;
+            return self.together(self.page).1 + 1 >= n;
         }
         let mut i = self.page;
         let mut bottom = self.height(i) - self.offset;
@@ -183,15 +231,24 @@ impl Reader {
         i + 1 >= n && bottom <= self.view.1 + 1.0 && !self.loading()
     }
 
-    /// Shown size of the current page before zooming.
-    fn page_size(&self, i: usize) -> Option<(f32, f32)> {
-        let Some(Slot::Ready(img)) = self.slots.get(&i) else { return None };
-        let s = (self.view.0 / img.w as f32).min(self.view.1 / img.h as f32);
-        Some((img.w as f32 * s, img.h as f32 * s))
+    /// Shown size of a page before zooming. Pages still loading take up all
+    /// the room they may get.
+    fn page_size(&self, i: usize) -> (f32, f32) {
+        let half = self.double() && !self.landscape.contains(&i);
+        let room = if half { self.view.0 / 2.0 } else { self.view.0 };
+        let Some(Slot::Ready(img)) = self.slots.get(&i) else { return (room, self.view.1) };
+        let s = (room / img.w as f32).min(self.view.1 / img.h as f32);
+        (img.w as f32 * s, img.h as f32 * s)
+    }
+
+    /// Size of everything shown together with page `i`.
+    fn spread_size(&self, i: usize) -> (f32, f32) {
+        let (a, b) = self.together(i);
+        (a..=b).map(|i| self.page_size(i)).fold((0.0, 0.0), |sum, s| (sum.0 + s.0, f32::max(sum.1, s.1)))
     }
 
     fn clamp_pan(&mut self) {
-        let (w, h) = self.page_size(self.page).unwrap_or((0.0, 0.0));
+        let (w, h) = self.spread_size(self.page);
         let mx = ((w * self.zoom - self.view.0) / 2.0).max(0.0);
         let my = ((h * self.zoom - self.view.1) / 2.0).max(0.0);
         self.pan = (self.pan.0.clamp(-mx, mx), self.pan.1.clamp(-my, my));
@@ -268,12 +325,13 @@ impl Reader {
         if forward && self.page >= n {
             return Step::PastEnd;
         }
-        if !forward && self.page == 0 {
+        let (first, last) = self.together(self.page);
+        if !forward && first == 0 {
             return Step::PastStart;
         }
         // The old page stays where it is, then everything slides to rest.
         let shift = self.view.0 * self.dir();
-        self.page = if forward { self.page + 1 } else { self.page - 1 };
+        self.page = if forward { last + 1 } else { self.together(first - 1).0 };
         self.offset += if forward { shift } else { -shift };
         self.zoom = 1.0;
         self.pan = (0.0, 0.0);
@@ -374,11 +432,12 @@ impl Reader {
             return None;
         }
         let mut end = None;
-        for i in [self.page.wrapping_sub(1), self.page, self.page + 1] {
+        let (first, last) = self.together(self.page);
+        for (i, side) in [(first.wrapping_sub(1), -1.0), (self.page, 0.0), (last + 1, 1.0)] {
             if i > n {
                 continue;
             }
-            let x = (i as f32 - self.page as f32) * w * self.dir() + self.offset;
+            let x = side * w * self.dir() + self.offset;
             if x <= -w || x >= w {
                 continue;
             }
@@ -386,11 +445,17 @@ impl Reader {
                 end = Some(Rect::new(x, 0.0, w, h));
                 continue;
             }
-            let (iw, ih) = self.page_size(i).unwrap_or((w, h));
-            let (z, pan) = if i == self.page { (self.zoom, self.pan) } else { (1.0, (0.0, 0.0)) };
-            let (iw, ih) = (iw * z, ih * z);
-            let r = Rect::new(x + (w - iw) / 2.0 + pan.0, (h - ih) / 2.0 + pan.1, iw, ih);
-            self.draw_page(p, i, r, text);
+            let (z, pan) = if side == 0.0 { (self.zoom, self.pan) } else { (1.0, (0.0, 0.0)) };
+            let (a, b) = self.together(i);
+            let mut left = x + (w - self.spread_size(i).0 * z) / 2.0 + pan.0;
+            // The earlier page is on the right when reading right to left.
+            let order = if self.mode == Mode::RightToLeft { [b, a] } else { [a, b] };
+            for &i in &order[..if a == b { 1 } else { 2 }] {
+                let (iw, ih) = self.page_size(i);
+                let r = Rect::new(left, (h - ih * z) / 2.0 + pan.1, iw * z, ih * z);
+                self.draw_page(p, i, r, text);
+                left += r.w;
+            }
         }
         end
     }
@@ -468,6 +533,37 @@ mod tests {
         r.turn(false);
         settle(&mut r);
         assert_eq!(r.page, 2);
+    }
+
+    #[test]
+    fn spreads_keep_wide_pages_and_covers_alone() {
+        let mut r = reader(Mode::RightToLeft, 8);
+        r.spread = Spread::Cover;
+        assert_eq!(r.together(1), (1, 1), "a narrow window has room for one page");
+        r.view = (400.0, 200.0);
+        r.slots.insert(4, Slot::Ready(PageImage { w: 300, h: 200, fit: None, full: None }));
+        r.landscape.insert(4);
+        let mut seen = vec![r.together(0)];
+        while r.page < 8 {
+            r.turn(true);
+            seen.push(r.together(r.page));
+        }
+        assert_eq!(seen, [(0, 0), (1, 2), (3, 3), (4, 4), (5, 6), (7, 7), (8, 8)]);
+        for want in [7, 5, 4, 3, 1, 0] {
+            r.turn(false);
+            assert_eq!(r.page, want);
+        }
+        assert_eq!(r.turn(false), Step::PastStart);
+        r.spread = Spread::Pairs;
+        assert_eq!((r.together(1), r.together(3), r.together(7)), ((0, 1), (2, 3), (7, 7)));
+        // Opened on the second page of a pair: still the same pair.
+        r.jump(6);
+        assert_eq!((r.shown(), r.finished()), (5, false));
+        // Two upright pages of 66.7 px next to each other, one wide one at 300.
+        assert!((r.spread_size(5).0 - 133.3).abs() < 0.1);
+        assert_eq!(r.spread_size(4), (300.0, 200.0));
+        r.mode = Mode::Strip;
+        assert_eq!(r.together(3), (3, 3));
     }
 
     #[test]

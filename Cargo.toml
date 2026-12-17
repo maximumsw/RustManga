@@ -1,6 +1,6 @@
 [package]
 name = "rustmanga"
-version = "0.3.0"
+version = "0.4.0"
 description = "A fast offline manga reader for Linux, Windows and Android"
 edition = "2021"
 license = "Apache-2.0"
@@ -13,6 +13,9 @@ ab_glyph = "0.2"
 flate2 = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
 md5 = "0.7"
+rars = { version = "0.13", default-features = false, features = ["encryption"] }
+sevenz-rust2 = { version = "0.28", default-features = false, features = ["aes256", "bzip2", "deflate", "ppmd"] }
+tar = { version = "0.4", default-features = false }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
@@ -26,6 +29,11 @@ winit = "0.30"
 android-activity = { version = "0.6", features = ["native-activity"] }
 ndk = "0.9"
 jni = "0.21"
+
+[dev-dependencies]
+# The tests make their own archives.
+rars = { version = "0.13", default-features = false, features = ["write"] }
+sevenz-rust2 = { version = "0.28", default-features = false, features = ["compress"] }
 
 # Image decoding dominates debug runs, so dependencies are always optimised.
 [profile.dev.package."*"]

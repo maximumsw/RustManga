@@ -41,6 +41,44 @@ impl Mode {
     }
 }
 
+/// How pages are shown when the window is wide enough for two.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Spread {
+    /// Side by side, with the first page (usually a cover) alone.
+    Cover,
+    /// Side by side from the first page on.
+    Pairs,
+    Single,
+}
+
+impl Spread {
+    const ALL: [Spread; 3] = [Spread::Cover, Spread::Pairs, Spread::Single];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Spread::Cover => "Two pages, cover alone",
+            Spread::Pairs => "Two pages",
+            Spread::Single => "One page",
+        }
+    }
+
+    pub fn next(self) -> Spread {
+        Spread::ALL[(self as usize + 1) % 3]
+    }
+
+    fn code(self) -> &'static str {
+        match self {
+            Spread::Cover => "cover",
+            Spread::Pairs => "pairs",
+            Spread::Single => "single",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Spread> {
+        Spread::ALL.into_iter().find(|m| m.code() == s)
+    }
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub struct Progress {
     pub page: usize,
@@ -55,6 +93,8 @@ pub struct Store {
     pub chapters: HashMap<String, Progress>,
     pub modes: HashMap<String, Mode>,
     pub default_mode: Mode,
+    spreads: HashMap<String, Spread>,
+    pub default_spread: Spread,
     pub recent_first: bool,
     /// Library folder picked by the user (desktop only).
     pub folder: Option<PathBuf>,
@@ -74,6 +114,8 @@ impl Store {
             chapters: HashMap::new(),
             modes: HashMap::new(),
             default_mode: Mode::RightToLeft,
+            spreads: HashMap::new(),
+            default_spread: Spread::Cover,
             recent_first: false,
             folder: None,
             categories: Vec::new(),
@@ -94,6 +136,12 @@ impl Store {
                 ["shown", name] => s.shown = Some(name.into()),
                 ["in", name, key] => {
                     s.members.entry(key.into()).or_default().insert(name.into());
+                }
+                ["spreads", v] => s.default_spread = Spread::parse(v).unwrap_or(s.default_spread),
+                ["spread", v, key] => {
+                    if let Some(v) = Spread::parse(v) {
+                        s.spreads.insert(key.into(), v);
+                    }
                 }
                 ["mode", m, key] => {
                     if let Some(m) = Mode::parse(m) {
@@ -192,13 +240,22 @@ impl Store {
         self.dirty = true;
     }
 
+    pub fn spread(&self, manga: &str) -> Spread {
+        self.spreads.get(manga).copied().unwrap_or(self.default_spread)
+    }
+
+    pub fn set_spread(&mut self, manga: &str, s: Spread) {
+        self.spreads.insert(manga.into(), s);
+        self.dirty = true;
+    }
+
     pub fn touch(&mut self) {
         self.dirty = true;
     }
 
     pub fn save(&mut self) {
         let Some(file) = self.file.as_ref().filter(|_| self.dirty) else { return };
-        let mut out = format!("default\t{}\nrecent\t{}\n", self.default_mode.code(), self.recent_first as u8);
+        let mut out = format!("default\t{}\nrecent\t{}\nspreads\t{}\n", self.default_mode.code(), self.recent_first as u8, self.default_spread.code());
         let plain = |k: &str| !k.contains(['\t', '\n', '\r']);
         if let Some(f) = self.folder.as_ref().and_then(|f| f.to_str()).filter(|f| plain(f)) {
             out += &format!("folder\t{f}\n");
@@ -214,6 +271,9 @@ impl Store {
         }
         for (k, m) in self.modes.iter().filter(|(k, _)| plain(k)) {
             out += &format!("mode\t{}\t{k}\n", m.code());
+        }
+        for (k, s) in self.spreads.iter().filter(|(k, _)| plain(k)) {
+            out += &format!("spread\t{}\t{k}\n", s.code());
         }
         for (k, p) in self.chapters.iter().filter(|(k, _)| plain(k)) {
             out += &format!("ch\t{}\t{}\t{}\t{}\t{k}\n", p.page, p.total, p.read as u8, p.time);
@@ -245,12 +305,14 @@ mod tests {
         s.set_progress("/a/Розділ 1.cbz", p);
         s.set_mode("/a", Mode::Strip);
         s.recent_first = true;
+        s.set_spread("/a", Spread::Single);
         s.folder = Some("/книги/манга".into());
         s.save();
         let s = Store::load(Some(file.clone()));
         assert_eq!(s.progress("/a/Розділ 1.cbz"), p);
         assert_eq!((s.mode("/a"), s.mode("/b")), (Mode::Strip, Mode::RightToLeft));
         assert!(s.recent_first);
+        assert_eq!((s.spread("/a"), s.spread("/b")), (Spread::Single, Spread::Cover));
         assert_eq!(s.folder, Some("/книги/манга".into()));
 
         let mut s = s;

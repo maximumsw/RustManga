@@ -16,6 +16,8 @@ pub struct PageJob {
     pub page: Page,
     /// Size the page is shown at; long strips only limit the width.
     pub fit: (usize, Option<usize>),
+    /// Upright pages only get half the width, as two are shown side by side.
+    pub half: bool,
 }
 
 pub enum Job {
@@ -108,7 +110,9 @@ fn work(shared: &Shared, tx: &Sender<Done>, wake: &dyn Fn()) {
                 if j.epoch != shared.epoch.load(Ordering::Relaxed) {
                     continue;
                 }
-                Done::Page(j.epoch, j.index, guarded(|| load_page(&j)))
+                Done::Page(j.epoch, j.index, guarded(|| {
+                    load_page(&j, &|| j.epoch != shared.epoch.load(Ordering::Relaxed))
+                }))
             }
         };
         if tx.send(done).is_err() {
@@ -123,10 +127,11 @@ fn guarded<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| Err("Damaged image".into()))
 }
 
-fn load_page(j: &PageJob) -> Result<PageImage, String> {
-    let full = Bitmap::decode(&j.page.read()?)?;
+fn load_page(j: &PageJob, stale: &dyn Fn() -> bool) -> Result<PageImage, String> {
+    let full = Bitmap::decode(&j.page.read(stale)?)?;
     let (w, h) = (full.w, full.h);
-    let mut scale = j.fit.0 as f32 / w as f32;
+    let width = if j.half && w <= h { j.fit.0 / 2 } else { j.fit.0 };
+    let mut scale = width as f32 / w as f32;
     if let Some(max_h) = j.fit.1 {
         scale = scale.min(max_h as f32 / h as f32);
     }

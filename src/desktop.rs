@@ -83,6 +83,7 @@ fn shortcut(typed: &str, physical: PhysicalKey) -> String {
         PhysicalKey::Code(KeyCode::KeyF) => "f",
         PhysicalKey::Code(KeyCode::KeyM) => "m",
         PhysicalKey::Code(KeyCode::KeyV) => "v",
+        PhysicalKey::Code(KeyCode::KeyD) => "d",
         _ => typed,
     };
     latin.to_lowercase()
@@ -202,6 +203,7 @@ impl Desktop {
                 _ if control => return,
                 "m" => Key::Menu,
                 "v" => Key::Mode,
+                "d" => Key::Spread,
                 "f" => return self.toggle_fullscreen(),
                 _ => return,
             },

@@ -1,4 +1,5 @@
 pub mod app;
+pub mod archive;
 pub mod backup;
 pub mod bitmap;
 #[cfg(not(target_os = "android"))]
