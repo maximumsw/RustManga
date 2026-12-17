@@ -22,6 +22,8 @@ const COVERS_LIMIT: u64 = 100 << 20;
 /// Pages fetched at a time. More would split a slow connection so far that
 /// the page being waited for comes last.
 const PAGES_AT_ONCE: usize = 2;
+/// Covers can be large, and must leave room for searches.
+const COVERS_AT_ONCE: usize = 3;
 /// Waiting pages further than this from the current one are forgotten, as the
 /// reader does.
 const NEAR: usize = 6;
@@ -132,6 +134,8 @@ struct Queue {
     jobs: Vec<Job>,
     /// Pages being fetched right now.
     fetching: usize,
+    /// Covers being fetched right now.
+    covering: usize,
     /// The page on the screen.
     current: usize,
 }
@@ -146,12 +150,15 @@ impl Queue {
         let may = |j: &Job| {
             j.kind() == kind
                 && !(fetched(j) && self.fetching >= PAGES_AT_ONCE)
-                && !(kind == Kind::Net && reading && matches!(j, Job::Cover(_)))
+                && !(kind == Kind::Net
+                    && matches!(j, Job::Cover(_))
+                    && (reading || self.covering >= COVERS_AT_ONCE))
         };
         let ready = self.jobs.iter().enumerate().filter(|(_, j)| may(j));
         let (i, _) = ready.min_by_key(|(_, j)| j.rank(current))?;
         let job = self.jobs.remove(i);
         self.fetching += usize::from(fetched(&job));
+        self.covering += usize::from(kind == Kind::Net && matches!(job, Job::Cover(_)));
         Some(job)
     }
 }
@@ -160,6 +167,8 @@ struct Shared {
     jobs: Mutex<Queue>,
     ready: Condvar,
     epoch: AtomicU64,
+    /// Changes with every search, so that covers for the last one stop.
+    search: AtomicU64,
     /// Downloads that should stop, by chapter.
     cancelled: Mutex<HashSet<PathBuf>>,
     places: Places,
@@ -189,6 +198,7 @@ impl Loader {
             jobs: Mutex::default(),
             ready: Condvar::new(),
             epoch: AtomicU64::new(0),
+            search: AtomicU64::new(0),
             cancelled: Mutex::default(),
             places,
             web: Box::new(web),
@@ -196,7 +206,7 @@ impl Loader {
         let (tx, done) = channel();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
         let disk = [Kind::Disk; 3];
-        for kind in disk.into_iter().chain([Kind::Net; 4]).chain([Kind::Download]) {
+        for kind in disk.into_iter().chain([Kind::Net; 6]).chain([Kind::Download]) {
             let (shared, tx, wake) = (shared.clone(), tx.clone(), wake.clone());
             std::thread::spawn(move || work(kind, &shared, &tx, &*wake));
         }
@@ -234,17 +244,11 @@ impl Loader {
         self.shared.jobs.lock().unwrap().current = page;
     }
 
-    /// Forgets waiting covers of titles outside the library; returns those.
-    pub fn drop_covers(&self) -> Vec<PathBuf> {
-        let mut dropped = Vec::new();
-        self.shared.jobs.lock().unwrap().jobs.retain(|j| match j {
-            Job::Cover(m) if m.online.as_ref().is_some_and(|o| !o.kept) => {
-                dropped.push(m.path.clone());
-                false
-            }
-            _ => true,
-        });
-        dropped
+    /// Forgets covers of titles outside the library that have not arrived.
+    pub fn drop_covers(&self) {
+        self.shared.search.fetch_add(1, Ordering::Relaxed);
+        let mut queue = self.shared.jobs.lock().unwrap();
+        queue.jobs.retain(|j| !matches!(j, Job::Cover(m) if m.online.as_ref().is_some_and(|o| !o.kept)));
     }
 }
 
@@ -263,10 +267,14 @@ fn work(kind: Kind, shared: &Shared, tx: &Sender<Done>, wake: &dyn Fn()) {
             }
         };
         let fetched = kind == Kind::Net && matches!(job, Job::Page(_));
+        let covered = kind == Kind::Net && matches!(job, Job::Cover(_));
         let done = run(job, shared, tx, wake);
-        if fetched {
-            shared.jobs.lock().unwrap().fetching -= 1;
-            // Whatever had to wait for this page may go on.
+        if fetched || covered {
+            let mut jobs = shared.jobs.lock().unwrap();
+            jobs.fetching -= usize::from(fetched);
+            jobs.covering -= usize::from(covered);
+            drop(jobs);
+            // Whatever had to wait for this may go on.
             shared.ready.notify_all();
         }
         let Some(done) = done else { continue };
@@ -282,7 +290,13 @@ fn run(job: Job, shared: &Shared, tx: &Sender<Done>, wake: &dyn Fn()) -> Option<
     Some(match job {
         Job::Scan(root) => Done::Scan(library::scan_all(root.as_ref(), shared.places.library.as_deref())),
         Job::Cover(m) => {
-            let b = guarded(|| cover(shared, &m)).ok();
+            let passing = m.online.as_ref().is_some_and(|o| !o.kept);
+            let search = shared.search.load(Ordering::Relaxed);
+            let stale = || passing && search != shared.search.load(Ordering::Relaxed);
+            let b = guarded(|| cover(shared, &m, &stale)).ok();
+            if b.is_none() && stale() {
+                return None;
+            }
             Done::Cover(m.path, b)
         }
         Job::Page(j) => {
@@ -357,12 +371,12 @@ fn load_page(shared: &Shared, j: &PageJob, stale: &dyn Fn() -> bool) -> Result<P
     Ok(PageImage { w, h, fit, full: keep.then_some(full) })
 }
 
-fn cover(shared: &Shared, m: &Manga) -> Result<Bitmap, String> {
+fn cover(shared: &Shared, m: &Manga, stale: &dyn Fn() -> bool) -> Result<Bitmap, String> {
     let file = shared.places.covers.as_ref().map(|d| d.join(library::cover_stamp(m) + ".jpg"));
     if let Some(b) = file.as_ref().and_then(|f| fs::read(f).ok()).and_then(|b| Bitmap::decode(&b).ok()) {
         return Ok(b);
     }
-    let thumb = Bitmap::decode(&library::cover_bytes(m, &*shared.web)?)?.thumbnail(THUMB.0, THUMB.1);
+    let thumb = Bitmap::decode(&library::cover_bytes(m, &*shared.web, stale)?)?.thumbnail(THUMB.0, THUMB.1);
     if let (Some(f), Some(jpeg)) = (file, thumb.to_jpeg()) {
         let _ = fs::write(f, jpeg);
     }

@@ -421,9 +421,9 @@ pub fn remote_cover(m: &Manga) -> Option<&str> {
     Some(&o.cover)
 }
 
-pub fn cover_bytes(m: &Manga, web: &dyn Web) -> Result<Vec<u8>, String> {
+pub fn cover_bytes(m: &Manga, web: &dyn Web, stale: &dyn Fn() -> bool) -> Result<Vec<u8>, String> {
     if let (Some(url), Some(o)) = (remote_cover(m), &m.online) {
-        return web.fetch(url, Send::Nothing, &o.site.referer(), &|| false);
+        return web.fetch(url, Send::Nothing, &o.site.referer(), stale);
     }
     if let Some(p) = &m.cover {
         return Page::File(p.clone()).read_alone();

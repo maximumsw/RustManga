@@ -822,9 +822,10 @@ impl App {
             return;
         }
         if anew {
-            for id in self.loader.drop_covers() {
-                self.awaited.remove(&id);
-            }
+            self.loader.drop_covers();
+            let stays = |m: &&Manga| m.online.as_ref().is_none_or(|o| o.kept);
+            let library: HashSet<&PathBuf> = self.library.iter().filter(stays).map(|m| &m.path).collect();
+            self.awaited.retain(|id| library.contains(id));
             b.asked = b.query.trim().to_string();
             b.titles.clear();
             b.page = 0;
