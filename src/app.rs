@@ -1,5 +1,6 @@
 //! Screens, touch handling and everything that happens on a tap.
 
+use crate::backup::{self, Backup};
 use crate::bitmap::Bitmap;
 use crate::library::{self, key, Manga, Root};
 use crate::loader::{Done, Job, Loader, THUMB};
@@ -7,7 +8,7 @@ use crate::paint::*;
 use crate::reader::{Reader, Step};
 use crate::store::{Mode, Progress, Store};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -32,8 +33,39 @@ enum Cmd {
     Folder,
     Grant,
     Chapter(bool),
+    Search,
+    /// Puts the cursor (and on phones the keyboard) back into the text field.
+    Focus,
+    Clear,
+    Type(char),
+    Erase,
+    Enter,
+    Alphabet,
+    /// Shows one category, by position, or everything.
+    Show(Option<usize>),
+    Categories,
+    ToggleCategory(usize),
+    NewCategory,
+    RenameCategory(usize),
+    RaiseCategory(usize),
+    DeleteCategory(usize),
+    Backups,
+    Import(usize),
+    PickBackup,
     /// Swallows taps on bars that are not buttons.
     Nothing,
+}
+
+/// Pages opened on top of a tab or a manga.
+enum Panel {
+    Backups(Vec<backup::Found>),
+    /// Result of an import, as titles and details.
+    Report(Vec<(String, String)>),
+    /// Categories of the open manga, or all of them for editing. Holds the
+    /// one whose deletion waits for a second tap.
+    Categories(Option<usize>),
+    /// Name being typed for a new category, or a new name for an old one.
+    Name(Option<String>, String),
 }
 
 /// Things only the platform can do.
@@ -41,6 +73,7 @@ enum Cmd {
 pub enum Action {
     AskPermission,
     ChooseFolder,
+    ChooseBackup,
     KeepScreenOn(bool),
 }
 
@@ -57,6 +90,9 @@ pub enum Key {
     End,
     Menu,
     Mode,
+    Search,
+    Enter,
+    Erase,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -93,9 +129,16 @@ pub struct App {
     pub tab: Tab,
     manga: Option<usize>,
     reader: Option<Reader>,
+    panel: Option<Panel>,
+    search: Option<String>,
+    /// Whether the on-screen keyboard is up, and in which alphabet.
+    keyboard: bool,
+    cyrillic: bool,
     library: Vec<Manga>,
-    /// Library indices in display order.
+    /// Indices of the manga to show, in display order.
     order: Vec<usize>,
+    /// How many manga each category holds.
+    counts: Vec<usize>,
     bases: Vec<PathBuf>,
     skipped: usize,
     scanned: bool,
@@ -109,7 +152,8 @@ pub struct App {
     fonts: Fonts,
     frame: Vec<u32>,
     hits: Vec<(Rect, Cmd, Option<Cmd>)>,
-    scroll: [Scroll; 4],
+    /// One for each tab, then the manga page and panels.
+    scroll: [Scroll; 5],
     slider: Option<Rect>,
     message: Option<(String, f64)>,
     pub actions: Vec<Action>,
@@ -137,8 +181,13 @@ impl App {
             tab: Tab::Library,
             manga: None,
             reader: None,
+            panel: None,
+            search: None,
+            keyboard: false,
+            cyrillic: false,
             library: Vec::new(),
             order: Vec::new(),
+            counts: Vec::new(),
             bases: Vec::new(),
             skipped: 0,
             scanned: false,
@@ -238,7 +287,11 @@ impl App {
     }
 
     fn view_index(&self) -> usize {
-        if self.manga.is_some() { 3 } else { self.tab as usize }
+        match (&self.panel, self.manga) {
+            (Some(_), _) => 4,
+            (_, Some(_)) => 3,
+            _ => self.tab as usize,
+        }
     }
 
     // ---- State changes -------------------------------------------------
@@ -267,6 +320,7 @@ impl App {
         // Open screens refer to manga by index, so carry them over by path.
         let path = |i: usize| self.library.get(i).map(|m| m.path.clone());
         let open = self.manga.and_then(path);
+        let was_open = open.is_some();
         let reading = self.reader.as_ref().and_then(|r| {
             let m = self.library.get(r.manga)?;
             Some((m.path.clone(), m.chapters.get(r.chapter)?.path.clone()))
@@ -277,6 +331,9 @@ impl App {
         self.scanned = true;
         let find = |p: PathBuf| self.library.iter().position(|m| m.path == p);
         self.manga = open.and_then(find);
+        if was_open && self.manga.is_none() {
+            self.panel = None;
+        }
         if let Some(r) = &mut self.reader {
             let place = reading.and_then(|(m, c)| {
                 let m = self.library.iter().position(|x| x.path == m)?;
@@ -295,8 +352,23 @@ impl App {
         self.sort();
     }
 
+    /// Brings the list of shown manga up to date.
     fn sort(&mut self) {
-        self.order = (0..self.library.len()).collect();
+        let keys: Vec<String> = self.library.iter().map(|m| key(&m.path)).collect();
+        let count = |name: &String| keys.iter().filter(|k| self.store.in_category(k, name)).count();
+        self.counts = self.store.categories.iter().map(count).collect();
+        let query = self.search.as_deref().unwrap_or_default().to_lowercase();
+        let matches = |i: &usize| {
+            let m = &self.library[*i];
+            let text = format!("{} {}", m.title, m.source).to_lowercase();
+            // A search looks through everything, whatever category is open.
+            let shown = match &self.store.shown {
+                Some(name) if query.trim().is_empty() => self.store.in_category(&keys[*i], name),
+                _ => true,
+            };
+            shown && query.split_whitespace().all(|word| text.contains(word))
+        };
+        self.order = (0..self.library.len()).filter(matches).collect();
         if self.store.recent_first {
             let last = |i: &usize| {
                 let times = self.library[*i].chapters.iter();
@@ -381,8 +453,18 @@ impl App {
         self.slider = None;
         if self.reader.is_some() {
             self.close_reader();
+        } else if let Some(panel) = self.panel.take() {
+            if let Panel::Name(..) = panel {
+                self.keyboard = false;
+                self.panel = Some(Panel::Categories(None));
+            }
+            self.scroll[4] = Scroll::default();
         } else if self.manga.is_some() {
             self.manga = None;
+        } else if self.search.take().is_some() {
+            self.keyboard = false;
+            self.scroll[0] = Scroll::default();
+            self.sort();
         } else if self.tab != Tab::Library {
             self.tab = Tab::Library;
         } else {
@@ -396,10 +478,15 @@ impl App {
             Cmd::Nothing => {}
             Cmd::Tab(t) => {
                 self.tab = t;
+                if self.search.take().is_some() {
+                    self.keyboard = false;
+                    self.sort();
+                }
                 self.scroll[t as usize].v = 0.0;
             }
             Cmd::Open(m) => {
                 self.manga = Some(m);
+                self.keyboard = false;
                 self.scroll[3] = Scroll::default();
             }
             Cmd::Read(m, c) => self.open_chapter(m, c, false),
@@ -439,6 +526,168 @@ impl App {
             Cmd::Folder => self.actions.push(Action::ChooseFolder),
             Cmd::Grant => self.actions.push(Action::AskPermission),
             Cmd::Chapter(forward) => self.step_chapter(forward, false),
+            Cmd::Search => {
+                self.tab = Tab::Library;
+                (self.manga, self.panel) = (None, None);
+                self.search.get_or_insert_default();
+                self.keyboard = !self.desktop;
+                self.scroll[0].v = 0.0;
+            }
+            Cmd::Focus => self.keyboard = !self.desktop,
+            Cmd::Clear => self.edit(|text| text.clear()),
+            Cmd::Type(c) => self.edit(|text| text.push(c)),
+            Cmd::Erase => self.edit(|text| {
+                text.pop();
+            }),
+            Cmd::Alphabet => self.cyrillic = !self.cyrillic,
+            Cmd::Enter => self.enter(),
+            Cmd::Show(which) => {
+                self.store.shown = which.and_then(|i| self.store.categories.get(i).cloned());
+                self.store.touch();
+                self.scroll[0] = Scroll::default();
+                self.sort();
+            }
+            Cmd::Categories => self.open_panel(Panel::Categories(None)),
+            Cmd::NewCategory => self.name_category(None),
+            Cmd::RenameCategory(i) => self.name_category(self.store.categories.get(i).cloned()),
+            Cmd::ToggleCategory(i) => {
+                let (Some(m), Some(name)) = (self.manga, self.store.categories.get(i).cloned()) else { return };
+                self.store.toggle_category(&key(&self.library[m].path), &name);
+                self.store.save();
+                self.sort();
+            }
+            Cmd::RaiseCategory(i) => {
+                if i > 0 && i < self.store.categories.len() {
+                    self.store.categories.swap(i - 1, i);
+                    self.store.touch();
+                    self.store.save();
+                    self.sort();
+                }
+                self.panel = Some(Panel::Categories(None));
+            }
+            Cmd::DeleteCategory(i) => {
+                let sure = matches!(self.panel, Some(Panel::Categories(Some(asked))) if asked == i);
+                self.panel = Some(Panel::Categories((!sure).then_some(i)));
+                if let (true, Some(name)) = (sure, self.store.categories.get(i).cloned()) {
+                    self.store.delete_category(&name);
+                    self.store.save();
+                    self.sort();
+                }
+            }
+            Cmd::Backups => self.open_panel(Panel::Backups(backup::find(&self.bases, self.root.as_ref()))),
+            Cmd::PickBackup => self.actions.push(Action::ChooseBackup),
+            Cmd::Import(i) => {
+                let Some(Panel::Backups(found)) = &self.panel else { return };
+                if let Some(f) = found.get(i).cloned() {
+                    self.import_backup(&f.path);
+                }
+            }
+        }
+    }
+
+    fn open_panel(&mut self, panel: Panel) {
+        self.panel = Some(panel);
+        self.scroll[4] = Scroll::default();
+    }
+
+    /// Copies reading progress and categories from a Mihon backup.
+    pub fn import_backup(&mut self, path: &Path) {
+        if self.reader.is_some() {
+            self.close_reader();
+        }
+        if !self.scanned || self.library.is_empty() {
+            return self.say("Open your library first");
+        }
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let lines = match Backup::open(path) {
+            Err(e) => vec![("Nothing was imported".into(), e), ("File".into(), name)],
+            Ok(b) => {
+                let r = backup::import(&b, &self.library, &mut self.store);
+                self.store.save();
+                self.sort();
+                let chapters = |n: usize| if n == 1 { "1 chapter".to_string() } else { format!("{n} chapters") };
+                vec![
+                    ("Import finished".to_string(), name),
+                    ("Titles found in both".into(), format!("{} of {} here", r.titles, self.library.len())),
+                    ("Newly marked as read".into(), chapters(r.read)),
+                    ("Continue from the saved page".into(), chapters(r.started)),
+                    ("New categories".into(), r.categories.to_string()),
+                    ("Read in Mihon, but with no file here".into(), chapters(r.missing)),
+                ]
+            }
+        };
+        self.manga = None;
+        self.open_panel(Panel::Report(lines));
+    }
+
+    // ---- Text input ----------------------------------------------------
+
+    /// The text field in use, if there is one on the screen.
+    fn field(&mut self) -> Option<&mut String> {
+        match (&self.reader, &mut self.panel, self.manga, self.tab) {
+            (None, Some(Panel::Name(_, text)), ..) => Some(text),
+            (None, None, None, Tab::Library) => self.search.as_mut(),
+            _ => None,
+        }
+    }
+
+    /// Whether keys should type instead of being shortcuts.
+    pub fn typing(&mut self) -> bool {
+        self.field().is_some()
+    }
+
+    pub fn text(&mut self, typed: &str) {
+        self.edit(|text| text.extend(typed.chars().filter(|c| !c.is_control())));
+    }
+
+    fn edit(&mut self, change: impl FnOnce(&mut String)) {
+        let Some(text) = self.field() else { return };
+        change(text);
+        if text.chars().count() > 100 {
+            *text = text.chars().take(100).collect();
+        }
+        if self.panel.is_none() {
+            self.scroll[0] = Scroll::default();
+            self.sort();
+        }
+    }
+
+    fn name_category(&mut self, old: Option<String>) {
+        let text = old.clone().unwrap_or_default();
+        self.open_panel(Panel::Name(old, text));
+        self.keyboard = !self.desktop;
+    }
+
+    /// Enter: saves a name, or opens what the search has found.
+    fn enter(&mut self) {
+        let naming = match &self.panel {
+            Some(Panel::Name(old, text)) => Some((old.clone(), text.clone())),
+            _ => None,
+        };
+        if let Some((old, text)) = naming {
+            let done = match &old {
+                Some(old) => self.store.rename_category(old, &text),
+                None => self.store.add_category(&text),
+            };
+            if !done {
+                let empty = text.trim().is_empty();
+                return self.say(if empty { "Type a name first" } else { "This category already exists" });
+            }
+            // A category made from a manga's page is meant for that manga.
+            if let (Some(m), None, Some(name)) = (self.manga, old, self.store.categories.last().cloned()) {
+                self.store.toggle_category(&key(&self.library[m].path), &name);
+            }
+            self.store.save();
+            self.sort();
+            self.keyboard = false;
+            self.open_panel(Panel::Categories(None));
+        } else if self.keyboard {
+            // Phones only put the keyboard away.
+            self.keyboard = false;
+        } else if self.typing() && self.search.as_ref().is_some_and(|s| !s.trim().is_empty()) {
+            if let Some(m) = self.order.first() {
+                self.run(Cmd::Open(*m));
+            }
         }
     }
 
@@ -675,6 +924,12 @@ impl App {
     }
 
     pub fn key(&mut self, key: Key) {
+        match key {
+            Key::Enter if self.reader.is_none() => return self.enter(),
+            Key::Erase => return self.run(Cmd::Erase),
+            Key::Search if self.reader.is_none() => return self.run(Cmd::Search),
+            _ => {}
+        }
         let (h, line, i) = (self.h, 90.0 * self.dp, self.view_index());
         let Some(r) = &mut self.reader else {
             let s = &mut self.scroll[i];
@@ -699,7 +954,7 @@ impl App {
             Key::Left => r.dir() < 0.0,
             Key::Right => r.dir() > 0.0,
             Key::Up | Key::PageUp => false,
-            Key::Down | Key::PageDown => true,
+            Key::Down | Key::PageDown | Key::Enter => true,
             Key::Home | Key::End => {
                 r.jump(if key == Key::Home { 0 } else { r.pages.len() - 1 });
                 return self.note_progress();
@@ -709,6 +964,7 @@ impl App {
                 return;
             }
             Key::Mode => return self.run(Cmd::ReaderMode),
+            Key::Search | Key::Erase => return,
         };
         let step = r.turn(forward);
         self.after_step(step);
@@ -777,6 +1033,9 @@ impl App {
             self.draw_reader(&mut p);
         } else if !self.permitted {
             self.draw_permission(&mut p);
+        } else if let Some(panel) = self.panel.take() {
+            self.draw_panel(&mut p, &panel);
+            self.panel = Some(panel);
         } else if let Some(m) = self.manga {
             self.draw_manga(&mut p, m);
         } else {
@@ -786,6 +1045,9 @@ impl App {
                 Tab::More => self.draw_more(&mut p),
             }
             self.draw_tabs(&mut p);
+        }
+        if self.keyboard && self.typing() {
+            self.draw_keyboard(&mut p);
         }
         if let Some((text, _)) = &self.message {
             let size = 14.0 * self.dp;
@@ -822,6 +1084,192 @@ impl App {
         let title = p.fonts.fit(title, 20.0 * dp, self.w - x - 110.0 * dp);
         p.text(&title, 20.0 * dp, x, self.top + 33.0 * dp, TEXT);
         end
+    }
+
+    /// Text field in place of the title bar.
+    fn text_bar(&mut self, p: &mut Painter, text: &str, hint: &str) {
+        let dp = self.dp;
+        self.bar(p, "", true);
+        let r = Rect::new(52.0 * dp, self.top + 7.0 * dp, self.w - 68.0 * dp, 38.0 * dp);
+        p.round_rect(r, r.h / 2.0, CARD);
+        self.hits.push((r, Cmd::Focus, None));
+        let (size, x, y) = (16.0 * dp, r.x + 16.0 * dp, r.y + 25.0 * dp);
+        let room = r.w - 60.0 * dp;
+        // Long text scrolls so that its end stays visible.
+        let mut shown = text;
+        while p.fonts.width(shown, size) > room {
+            shown = &shown[shown.chars().next().map_or(0, char::len_utf8)..];
+        }
+        let end = x + p.fonts.width(shown, size);
+        if text.is_empty() {
+            p.text(hint, size, x + 4.0 * dp, y, FAINT);
+        } else {
+            p.text(shown, size, x, y, TEXT);
+            let clear = Rect::new(r.x + r.w - 40.0 * dp, r.y, 40.0 * dp, r.h);
+            p.centered("×", 22.0 * dp, clear, DIM);
+            self.hits.push((clear, Cmd::Clear, None));
+        }
+        p.fill(Rect::new(end + 1.0 * dp, r.y + 9.0 * dp, (1.5 * dp).max(1.0), 20.0 * dp), accent());
+    }
+
+    /// Android gives native apps no way to receive text from its keyboards
+    /// except plain Latin, so phones get a small one drawn here.
+    fn draw_keyboard(&mut self, p: &mut Painter) {
+        let dp = self.dp;
+        let row = 46.0 * dp;
+        let top = self.h - self.bottom - 5.0 * row - 8.0 * dp;
+        let back = Rect::new(0.0, top, self.w, self.h - top);
+        p.fill(back, BAR);
+        self.hits.push((back, Cmd::Nothing, None));
+        let letters = if self.cyrillic {
+            ["1234567890", "йцукенгшщзхї", "фівапролджє'", "ґячсмитьбю-"]
+        } else {
+            ["1234567890", "qwertyuiop", "asdfghjkl'", "zxcvbnm-"]
+        };
+        // Names start with a capital letter; searches do not care.
+        let capital = matches!(&self.panel, Some(Panel::Name(_, text)) if text.is_empty());
+        let gap = 2.5 * dp;
+        for (i, line) in letters.iter().enumerate() {
+            let y = top + 4.0 * dp + i as f32 * row;
+            let kw = (self.w - 8.0 * dp) / line.chars().count().max(10) as f32;
+            let x0 = (self.w - kw * line.chars().count() as f32) / 2.0;
+            for (n, c) in line.chars().enumerate() {
+                let c = if capital { c.to_uppercase().next().unwrap_or(c) } else { c };
+                let r = Rect::new(x0 + n as f32 * kw, y, kw, row);
+                p.round_rect(r.inset(gap), 6.0 * dp, CARD);
+                p.centered(c.encode_utf8(&mut [0; 4]), 18.0 * dp, r, TEXT);
+                self.hits.push((r, Cmd::Type(c), None));
+            }
+        }
+        let (y, unit) = (top + 4.0 * dp + 4.0 * row, (self.w - 8.0 * dp) / 10.0);
+        let other = if self.cyrillic { "ABC" } else { "АБВ" };
+        let keys = [(other, 2.0, Cmd::Alphabet), ("Space", 4.0, Cmd::Type(' ')), ("Del", 2.0, Cmd::Erase), ("Done", 2.0, Cmd::Enter)];
+        let mut x = 4.0 * dp;
+        for (label, units, cmd) in keys {
+            let r = Rect::new(x, y, units * unit, row);
+            let done = cmd == Cmd::Enter;
+            p.round_rect(r.inset(gap), 6.0 * dp, if done { accent() } else { CARD });
+            p.centered(label, 15.0 * dp, r, if done { BLACK } else { TEXT });
+            self.hits.push((r, cmd, None));
+            x += r.w;
+        }
+    }
+
+    fn draw_panel(&mut self, p: &mut Painter, panel: &Panel) {
+        let dp = self.dp;
+        let row = 60.0 * dp;
+        let top = self.top + 56.0 * dp;
+        // Title, detail, what a tap does, and small buttons from the right.
+        type Line = (String, String, Cmd, Vec<(&'static str, Cmd)>);
+        let mut rows: Vec<Line> = Vec::new();
+        let title = match panel {
+            Panel::Backups(found) => {
+                if self.desktop {
+                    let detail = "A .tachibk file from Mihon, Suwayomi or Aniyomi".into();
+                    rows.push(("Choose a file…".into(), detail, Cmd::PickBackup, vec![]));
+                }
+                let now = unix_now();
+                for (i, f) in found.iter().enumerate() {
+                    let name = f.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    let folder = f.path.parent().unwrap_or(&f.path).display();
+                    let detail = format!("{}  ·  {folder}", ago(now.saturating_sub(f.time)));
+                    rows.push((name, detail, Cmd::Import(i), vec![]));
+                }
+                if rows.is_empty() {
+                    self.empty(p, &[
+                        "No backups found in your manga",
+                        "folder or in Downloads.",
+                        "Make one in Mihon: More, Data and storage,",
+                        "Create backup.",
+                    ]);
+                }
+                "Import from Mihon"
+            }
+            Panel::Report(lines) => {
+                rows.extend(lines.iter().map(|(t, d)| (t.clone(), d.clone(), Cmd::Nothing, vec![])));
+                "Import from Mihon"
+            }
+            Panel::Categories(doomed) => {
+                rows.push(("New category…".into(), String::new(), Cmd::NewCategory, vec![]));
+                let manga = self.manga.map(|m| key(&self.library[m].path));
+                for (i, name) in self.store.categories.iter().enumerate() {
+                    if let Some(manga) = &manga {
+                        let on = self.store.in_category(manga, name);
+                        let switch = vec![(if on { "Added" } else { "Add" }, Cmd::ToggleCategory(i))];
+                        rows.push((name.clone(), String::new(), Cmd::ToggleCategory(i), switch));
+                        continue;
+                    }
+                    let delete = if *doomed == Some(i) { "Sure?" } else { "Delete" };
+                    let mut buttons = vec![(delete, Cmd::DeleteCategory(i))];
+                    if i > 0 {
+                        buttons.push(("Up", Cmd::RaiseCategory(i)));
+                    }
+                    let detail = format!("{} titles  ·  tap to rename", self.counts.get(i).unwrap_or(&0));
+                    rows.push((name.clone(), detail, Cmd::RenameCategory(i), buttons));
+                }
+                "Categories"
+            }
+            Panel::Name(_, text) => {
+                self.text_bar(p, text, "Category name");
+                if !self.keyboard {
+                    let r = Rect::new(self.w / 2.0 - 70.0 * dp, top + 16.0 * dp, 140.0 * dp, 44.0 * dp);
+                    self.button(p, r, "Save", accent(), BLACK, Cmd::Enter);
+                }
+                return;
+            }
+        };
+        let s = &mut self.scroll[4];
+        s.max = (rows.len() as f32 * row - (self.h - self.bottom - top)).max(0.0);
+        s.by(0.0);
+        let scroll = s.y;
+        for (i, (name, detail, cmd, buttons)) in rows.into_iter().enumerate() {
+            let y = top + i as f32 * row - scroll;
+            if y + row < top || y > self.h {
+                continue;
+            }
+            self.hits.push((Rect::new(0.0, y, self.w, row), cmd, None));
+            let mut right = self.w - 12.0 * dp;
+            for (label, cmd) in buttons {
+                let w = p.fonts.width(label, 15.0 * dp) + 28.0 * dp;
+                let on = matches!(label, "Added" | "Sure?");
+                let r = Rect::new(right - w, y + 12.0 * dp, w, 36.0 * dp);
+                let (color, ink) = if on { (accent(), BLACK) } else { (CARD, TEXT) };
+                self.button(p, r, label, color, ink, cmd);
+                right -= w + 8.0 * dp;
+            }
+            let room = right - 24.0 * dp;
+            let name = p.fonts.fit(&name, 16.0 * dp, room);
+            let middle = if detail.is_empty() { 35.0 } else { 25.0 };
+            let ink = if matches!(cmd, Cmd::NewCategory | Cmd::PickBackup) { accent() } else { TEXT };
+            p.text(&name, 16.0 * dp, 16.0 * dp, y + middle * dp, ink);
+            let detail = p.fonts.fit(&detail, 13.0 * dp, room);
+            p.text(&detail, 13.0 * dp, 16.0 * dp, y + 45.0 * dp, DIM);
+        }
+        self.bar(p, title, true);
+    }
+
+    /// Category buttons above the covers; returns the height they take.
+    fn draw_chips(&mut self, p: &mut Painter, top: f32) -> f32 {
+        if self.store.categories.is_empty() || self.library.is_empty() || self.search.is_some() {
+            return 0.0;
+        }
+        let dp = self.dp;
+        let mut chips = vec![(format!("All {}", self.library.len()), None)];
+        for (i, name) in self.store.categories.iter().enumerate() {
+            chips.push((format!("{name} {}", self.counts.get(i).unwrap_or(&0)), Some(i)));
+        }
+        let shown = self.store.shown.as_ref().and_then(|s| self.store.categories.iter().position(|c| c == s));
+        let (mut x, mut y) = (10.0 * dp, top + 6.0 * dp);
+        for (label, which) in chips {
+            let w = (p.fonts.width(&label, 15.0 * dp) + 28.0 * dp).min(self.w - 20.0 * dp);
+            if x + w > self.w - 10.0 * dp && x > 10.0 * dp {
+                (x, y) = (10.0 * dp, y + 42.0 * dp);
+            }
+            let (color, ink) = if which == shown { (accent(), BLACK) } else { (CARD, TEXT) };
+            self.button(p, Rect::new(x, y, w, 34.0 * dp), &label, color, ink, Cmd::Show(which));
+            x += w + 8.0 * dp;
+        }
+        y + 36.0 * dp - top
     }
 
     fn tabs_top(&self) -> f32 {
@@ -904,11 +1352,19 @@ impl App {
         let cw = (self.w - gap * (cols as f32 + 1.0)) / cols as f32;
         let ch = cw * THUMB.1 as f32 / THUMB.0 as f32;
         let row = ch + 44.0 * dp;
-        let rows = self.library.len().div_ceil(cols) as f32;
+        let rows = self.order.len().div_ceil(cols) as f32;
+        let mut scroll = self.scroll[0].y;
+        let chips = self.draw_chips(p, top - scroll);
         let s = &mut self.scroll[0];
-        s.max = (rows * row + gap - (end - top)).max(0.0);
+        // The keyboard covers the end of the list, so it may scroll further.
+        let covered = if self.keyboard { 180.0 * dp } else { 0.0 };
+        s.max = (chips + rows * row + gap + covered - (end - top)).max(0.0);
         s.by(0.0);
-        let scroll = s.y;
+        scroll = s.y - chips;
+        if self.order.is_empty() && !self.library.is_empty() {
+            let searching = self.search.is_some();
+            self.empty(p, &[if searching { "Nothing found." } else { "This category is empty." }]);
+        }
         for (i, m) in self.order.clone().into_iter().enumerate() {
             let x = gap + (i % cols) as f32 * (cw + gap);
             let y = top + gap + (i / cols) as f32 * row - scroll;
@@ -931,11 +1387,16 @@ impl App {
             }
             self.hits.push((Rect::new(x, y, cw, row), Cmd::Open(m), None));
         }
+        if let Some(text) = self.search.clone() {
+            return self.text_bar(p, &text, "Search titles and sources");
+        }
         self.bar(p, "Library", false);
         if !self.library.is_empty() {
             let label = if self.store.recent_first { "Last read" } else { "A–Z" };
             let r = Rect::new(self.w - 104.0 * dp, self.top + 10.0 * dp, 90.0 * dp, 32.0 * dp);
             self.button(p, r, label, CARD, TEXT, Cmd::Sort);
+            let r = Rect { x: r.x - 88.0 * dp, w: 80.0 * dp, ..r };
+            self.button(p, r, "Search", CARD, TEXT, Cmd::Search);
         }
     }
 
@@ -959,7 +1420,11 @@ impl App {
         }
         let unread = self.unread(m);
         let info = format!("{} chapters, {unread} unread", manga.chapters.len());
-        for l in [manga.source.as_str(), &info, self.store.mode(&key(&manga.path)).label()] {
+        let k = key(&manga.path);
+        let names: Vec<&str> =
+            self.store.categories.iter().filter(|c| self.store.in_category(&k, c)).map(|c| c.as_str()).collect();
+        let last = [&[self.store.mode(&k).label()], &names[..]].concat().join("  ·  ");
+        for l in [manga.source.as_str(), &info, &last] {
             let l = p.fonts.fit(l, 14.0 * dp, width);
             p.text(&l, 14.0 * dp, x, y, DIM);
             y += 20.0 * dp;
@@ -986,7 +1451,9 @@ impl App {
             p.text(&name, 15.0 * dp, 16.0 * dp, y + 25.0 * dp, if g.read { FAINT } else { TEXT });
             let state = match g {
                 Progress { read: true, .. } => "Read".to_string(),
-                Progress { page, total, time, .. } if time > 0 && page > 0 => format!("Page {} of {total}", page + 1),
+                // Imported progress does not say how many pages there are.
+                Progress { page, total: 0, .. } if page > 0 => format!("Page {}", page + 1),
+                Progress { page, total, .. } if page > 0 => format!("Page {} of {total}", page + 1),
                 _ => "Unread".to_string(),
             };
             p.text(&state, 12.5 * dp, 16.0 * dp, y + 44.0 * dp, if g.read { FAINT } else { DIM });
@@ -994,6 +1461,8 @@ impl App {
             self.hits.push((r, Cmd::Read(m, c), Some(Cmd::ToggleRead(m, c))));
         }
         self.bar(p, "", true);
+        let r = Rect::new(self.w - 124.0 * dp, self.top + 10.0 * dp, 110.0 * dp, 32.0 * dp);
+        self.button(p, r, "Categories", CARD, TEXT, Cmd::Categories);
     }
 
     fn draw_history(&mut self, p: &mut Painter) {
@@ -1043,6 +1512,15 @@ impl App {
         let folder = if self.desktop { Cmd::Folder } else { Cmd::Nothing };
         let mut rows = vec![
             ("Default reading mode".to_string(), self.store.default_mode.label().to_string(), Cmd::DefaultMode),
+            (
+                "Categories".into(),
+                match self.store.categories.len() {
+                    0 => "None yet, tap to add".into(),
+                    _ => self.store.categories.join(", "),
+                },
+                Cmd::Categories,
+            ),
+            ("Import from Mihon".into(), "Reading progress and categories from a backup".into(), Cmd::Backups),
             ("Refresh library".into(), if self.scanned { found } else { "Scanning…".into() }, Cmd::Rescan),
             ("Folders".into(), if folders.is_empty() { "None found".into() } else { folders }, folder),
             (
@@ -1057,12 +1535,16 @@ impl App {
             ),
         ];
         if self.desktop {
-            let keys = "Arrows or Space: pages · M: menu · V: reading mode · F11: full screen · Esc: back";
-            rows.insert(3, ("Keyboard".into(), keys.into(), Cmd::Nothing));
+            let keys = "Arrows or Space: pages · M: menu · V: reading mode · Ctrl+F: search · F11: full screen · Esc: back";
+            rows.insert(5, ("Keyboard".into(), keys.into(), Cmd::Nothing));
         }
         let row = 66.0 * dp;
+        let s = &mut self.scroll[2];
+        s.max = (rows.len() as f32 * row + 56.0 * dp - (self.h - self.bottom - 56.0 * dp - self.top)).max(0.0);
+        s.by(0.0);
+        let scroll = s.y;
         for (i, (title, detail, cmd)) in rows.into_iter().enumerate() {
-            let y = self.top + 56.0 * dp + i as f32 * row;
+            let y = self.top + 56.0 * dp + i as f32 * row - scroll;
             p.text(&title, 16.0 * dp, 16.0 * dp, y + 26.0 * dp, TEXT);
             let detail = p.fonts.fit(&detail, 13.5 * dp, self.w - 32.0 * dp);
             let color = if cmd == Cmd::Nothing { DIM } else { accent() };

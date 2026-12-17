@@ -12,13 +12,15 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key as WinitKey, ModifiersState, NamedKey};
+use winit::keyboard::{Key as WinitKey, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{Fullscreen, Icon, Window, WindowId};
 
 /// Sent to the window's thread from background threads.
 enum Wake {
     Loaded,
+    Cancelled,
     Folder(PathBuf),
+    Backup(PathBuf),
 }
 
 struct Screen {
@@ -34,6 +36,8 @@ struct Desktop {
     modifiers: ModifiersState,
     clock: Instant,
     choosing: bool,
+    /// Whether input methods (for Japanese, accents and so on) are on.
+    composing: bool,
 }
 
 pub fn run() {
@@ -56,6 +60,7 @@ pub fn run() {
         modifiers: ModifiersState::empty(),
         clock: Instant::now(),
         choosing: false,
+        composing: false,
     };
     if let Err(e) = events.run_app(&mut desktop) {
         eprintln!("{e}");
@@ -68,6 +73,19 @@ fn icon() -> Option<Icon> {
     let img = image::load_from_memory(png).ok()?.to_rgba8();
     let (w, h) = img.dimensions();
     Icon::from_rgba(img.into_raw(), w, h).ok()
+}
+
+/// The letter a shortcut goes by. On layouts such as Ukrainian, which have no
+/// Latin letters, that is the one at the same place on a US keyboard.
+fn shortcut(typed: &str, physical: PhysicalKey) -> String {
+    let latin = match physical {
+        _ if typed.is_ascii() => typed,
+        PhysicalKey::Code(KeyCode::KeyF) => "f",
+        PhysicalKey::Code(KeyCode::KeyM) => "m",
+        PhysicalKey::Code(KeyCode::KeyV) => "v",
+        _ => typed,
+    };
+    latin.to_lowercase()
 }
 
 impl Desktop {
@@ -88,20 +106,25 @@ impl Desktop {
         }
     }
 
-    fn choose_folder(&mut self) {
+    fn choose(&mut self, backup: bool) {
         if std::mem::replace(&mut self.choosing, true) {
             return;
         }
         let proxy = self.proxy.clone();
         let pick = move || {
-            let folder = rfd::FileDialog::new().set_title("Choose your manga folder").pick_folder();
-            let _ = proxy.send_event(folder.map_or(Wake::Loaded, Wake::Folder));
+            let dialog = rfd::FileDialog::new();
+            let choice = if backup {
+                let dialog = dialog.set_title("Choose a Mihon backup").add_filter("Backups", &["tachibk", "gz"]);
+                dialog.pick_file().map(Wake::Backup)
+            } else {
+                dialog.set_title("Choose your manga folder").pick_folder().map(Wake::Folder)
+            };
+            let _ = proxy.send_event(choice.unwrap_or(Wake::Cancelled));
         };
         // macOS only allows dialogs on the main thread; elsewhere a thread
         // keeps the window responsive.
         if cfg!(target_os = "macos") {
             pick();
-            self.choosing = false;
         } else {
             std::thread::spawn(pick);
         }
@@ -112,11 +135,18 @@ impl Desktop {
         self.app.tick(now);
         self.app.receive();
         for action in std::mem::take(&mut self.app.actions) {
-            if action == Action::ChooseFolder {
-                self.choose_folder();
+            match action {
+                Action::ChooseFolder => self.choose(false),
+                Action::ChooseBackup => self.choose(true),
+                Action::AskPermission | Action::KeepScreenOn(_) => {}
             }
         }
+        let typing = self.app.typing();
         let Some(s) = &mut self.screen else { return };
+        if typing != self.composing {
+            self.composing = typing;
+            s.window.set_ime_allowed(typing);
+        }
         let size = s.window.inner_size();
         let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
         let dp = s.window.scale_factor() as f32 * 1.1;
@@ -134,7 +164,18 @@ impl Desktop {
         let _ = buffer.present();
     }
 
-    fn key(&mut self, key: &WinitKey) {
+    fn key(&mut self, key: &WinitKey, physical: PhysicalKey) {
+        let control = self.modifiers.control_key() || self.modifiers.super_key();
+        if self.app.typing() {
+            match key {
+                WinitKey::Named(NamedKey::Space) => return self.app.text(" "),
+                WinitKey::Named(NamedKey::Backspace) => return self.app.key(Key::Erase),
+                // Right Alt types characters on many layouts; Windows reports
+                // it together with Control.
+                WinitKey::Character(c) if !control || self.modifiers.alt_key() => return self.app.text(c),
+                _ => {}
+            }
+        }
         let command = match key {
             WinitKey::Named(n) => match n {
                 NamedKey::ArrowLeft => Key::Left,
@@ -143,7 +184,8 @@ impl Desktop {
                 NamedKey::ArrowDown => Key::Down,
                 NamedKey::PageUp => Key::PageUp,
                 NamedKey::Space if self.modifiers.shift_key() => Key::PageUp,
-                NamedKey::PageDown | NamedKey::Space | NamedKey::Enter => Key::PageDown,
+                NamedKey::PageDown | NamedKey::Space => Key::PageDown,
+                NamedKey::Enter => Key::Enter,
                 NamedKey::Home => Key::Home,
                 NamedKey::End => Key::End,
                 NamedKey::F11 => return self.toggle_fullscreen(),
@@ -154,7 +196,10 @@ impl Desktop {
                 }
                 _ => return,
             },
-            WinitKey::Character(c) => match c.to_lowercase().as_str() {
+            WinitKey::Character(c) => match shortcut(c, physical).as_str() {
+                "f" if control => Key::Search,
+                "/" => Key::Search,
+                _ if control => return,
                 "m" => Key::Menu,
                 "v" => Key::Mode,
                 "f" => return self.toggle_fullscreen(),
@@ -190,9 +235,17 @@ impl ApplicationHandler<Wake> for Desktop {
     }
 
     fn user_event(&mut self, _: &ActiveEventLoop, wake: Wake) {
-        if let Wake::Folder(f) = wake {
-            self.app.set_folder(f);
-            self.choosing = false;
+        match wake {
+            Wake::Loaded => {}
+            Wake::Cancelled => self.choosing = false,
+            Wake::Folder(f) => {
+                self.choosing = false;
+                self.app.set_folder(f);
+            }
+            Wake::Backup(f) => {
+                self.choosing = false;
+                self.app.import_backup(&f);
+            }
         }
         self.redraw();
     }
@@ -243,8 +296,10 @@ impl ApplicationHandler<Wake> for Desktop {
                 self.app.touch(kind, t.id as i32 + 1, t.location.x as f32, t.location.y as f32, now);
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                self.key(&event.logical_key);
+                self.key(&event.logical_key, event.physical_key);
             }
+            WindowEvent::Ime(winit::event::Ime::Commit(text)) => self.app.text(&text),
+            WindowEvent::DroppedFile(path) if crate::backup::is_backup(&path) => self.app.import_backup(&path),
             WindowEvent::DroppedFile(path) => {
                 let folder = if path.is_dir() { Some(path) } else { path.parent().map(Into::into) };
                 if let Some(f) = folder {
@@ -267,5 +322,19 @@ impl ApplicationHandler<Wake> for Desktop {
             Some(d) => ControlFlow::WaitUntil(Instant::now() + d.max(Duration::from_millis(6))),
             None => ControlFlow::Wait,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcuts_work_on_any_layout() {
+        let key = PhysicalKey::Code;
+        assert_eq!(shortcut("а", key(KeyCode::KeyF)), "f");
+        assert_eq!(shortcut("Ь", key(KeyCode::KeyM)), "m");
+        assert_eq!(shortcut("F", key(KeyCode::KeyU)), "f", "Latin layouts keep their own places");
+        assert_eq!(shortcut("ф", key(KeyCode::KeyA)), "ф");
     }
 }

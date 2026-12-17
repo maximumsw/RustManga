@@ -1,7 +1,7 @@
 //! Reading progress and settings, kept in one small text file inside the
 //! app's private folder.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -58,6 +58,12 @@ pub struct Store {
     pub recent_first: bool,
     /// Library folder picked by the user (desktop only).
     pub folder: Option<PathBuf>,
+    /// Category names in display order.
+    pub categories: Vec<String>,
+    /// Category names of each manga.
+    members: HashMap<String, BTreeSet<String>>,
+    /// Category shown in the library; `None` shows everything.
+    pub shown: Option<String>,
     dirty: bool,
 }
 
@@ -70,6 +76,9 @@ impl Store {
             default_mode: Mode::RightToLeft,
             recent_first: false,
             folder: None,
+            categories: Vec::new(),
+            members: HashMap::new(),
+            shown: None,
             dirty: false,
         };
         let text = s.file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
@@ -79,6 +88,13 @@ impl Store {
                 ["default", m] => s.default_mode = Mode::parse(m).unwrap_or(s.default_mode),
                 ["recent", v] => s.recent_first = v == "1",
                 ["folder", path] => s.folder = Some(path.into()),
+                ["category", name] => {
+                    s.add_category(name);
+                }
+                ["shown", name] => s.shown = Some(name.into()),
+                ["in", name, key] => {
+                    s.members.entry(key.into()).or_default().insert(name.into());
+                }
                 ["mode", m, key] => {
                     if let Some(m) = Mode::parse(m) {
                         s.modes.insert(key.into(), m);
@@ -97,7 +113,63 @@ impl Store {
                 _ => {}
             }
         }
+        s.shown = s.shown.filter(|n| s.categories.contains(n));
+        s.dirty = false;
         s
+    }
+
+    /// Adds a category, unless the name is empty or taken.
+    pub fn add_category(&mut self, name: &str) -> bool {
+        let name = clean(name);
+        let new = !name.is_empty() && !self.categories.contains(&name);
+        if new {
+            self.categories.push(name);
+            self.dirty = true;
+        }
+        new
+    }
+
+    pub fn rename_category(&mut self, from: &str, to: &str) -> bool {
+        let to = clean(to);
+        if to == from {
+            return true;
+        }
+        if to.is_empty() || self.categories.contains(&to) {
+            return false;
+        }
+        self.categories.iter_mut().filter(|c| *c == from).for_each(|c| *c = to.clone());
+        for names in self.members.values_mut() {
+            if names.remove(from) {
+                names.insert(to.clone());
+            }
+        }
+        if self.shown.as_deref() == Some(from) {
+            self.shown = Some(to);
+        }
+        self.dirty = true;
+        true
+    }
+
+    /// Removes a category; the manga in it stay in the library.
+    pub fn delete_category(&mut self, name: &str) {
+        self.categories.retain(|c| c != name);
+        self.members.values_mut().for_each(|names| {
+            names.remove(name);
+        });
+        self.shown = self.shown.take().filter(|s| s != name);
+        self.dirty = true;
+    }
+
+    pub fn in_category(&self, manga: &str, name: &str) -> bool {
+        self.members.get(manga).is_some_and(|names| names.contains(name))
+    }
+
+    pub fn toggle_category(&mut self, manga: &str, name: &str) {
+        let names = self.members.entry(manga.into()).or_default();
+        if !names.remove(name) {
+            names.insert(name.into());
+        }
+        self.dirty = true;
     }
 
     pub fn progress(&self, key: &str) -> Progress {
@@ -131,6 +203,15 @@ impl Store {
         if let Some(f) = self.folder.as_ref().and_then(|f| f.to_str()).filter(|f| plain(f)) {
             out += &format!("folder\t{f}\n");
         }
+        for name in &self.categories {
+            out += &format!("category\t{name}\n");
+        }
+        if let Some(name) = &self.shown {
+            out += &format!("shown\t{name}\n");
+        }
+        for (k, names) in self.members.iter().filter(|(k, _)| plain(k)) {
+            names.iter().for_each(|n| out += &format!("in\t{n}\t{k}\n"));
+        }
         for (k, m) in self.modes.iter().filter(|(k, _)| plain(k)) {
             out += &format!("mode\t{}\t{k}\n", m.code());
         }
@@ -143,6 +224,11 @@ impl Store {
             self.dirty = false;
         }
     }
+}
+
+/// One line without surrounding or repeated spaces, as the file needs it.
+fn clean(name: &str) -> String {
+    name.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
@@ -166,6 +252,20 @@ mod tests {
         assert_eq!((s.mode("/a"), s.mode("/b")), (Mode::Strip, Mode::RightToLeft));
         assert!(s.recent_first);
         assert_eq!(s.folder, Some("/книги/манга".into()));
+
+        let mut s = s;
+        assert!(s.add_category("  Читаю\tзараз ") && s.add_category("Done"));
+        assert!(!s.add_category("Done") && !s.add_category(" "));
+        s.toggle_category("/a", "Читаю зараз");
+        s.toggle_category("/a", "Done");
+        s.shown = Some("Done".into());
+        assert!(!s.rename_category("Done", "Читаю зараз"));
+        assert!(s.rename_category("Done", "Finished"));
+        s.delete_category("Читаю зараз");
+        s.save();
+        let s = Store::load(Some(file.clone()));
+        assert_eq!((&s.categories[..], s.shown.as_deref()), (&["Finished".to_string()][..], Some("Finished")));
+        assert!(s.in_category("/a", "Finished") && !s.in_category("/a", "Читаю зараз"));
         std::fs::remove_file(file).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }

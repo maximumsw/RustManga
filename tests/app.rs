@@ -1,6 +1,7 @@
 //! Runs the real app logic, without Android, on a generated library.
 
 use rustmanga::app::{Action, App, Key, Tab, Touch};
+use rustmanga::backup::{self, Backup};
 use rustmanga::bitmap::{rgb, Bitmap};
 use rustmanga::library::{self, Root};
 use rustmanga::loader::Loader;
@@ -227,6 +228,7 @@ fn keyboard_and_wheel() {
 #[test]
 fn rough_handling_does_not_panic() {
     let t = fixture("rough");
+    write_backup(&t);
     let mut d = Driver::new(&t);
     let mut seed = 12345u64;
     let mut rnd = move |n: u64| {
@@ -247,9 +249,13 @@ fn rough_handling_does_not_panic() {
         d.app.receive();
         d.app.tick(d.t);
         d.app.touch(kind, rnd(3) as i32, x, y, d.t);
-        let keys = [Key::Left, Key::Right, Key::Up, Key::Down, Key::PageUp, Key::PageDown, Key::End, Key::Menu, Key::Mode];
-        match rnd(12) {
-            0 => d.app.key(keys[rnd(9) as usize]),
+        let keys = [
+            Key::Left, Key::Right, Key::Up, Key::Down, Key::PageUp, Key::PageDown, Key::End, Key::Menu, Key::Mode,
+            Key::Search, Key::Enter, Key::Erase,
+        ];
+        match rnd(13) {
+            0 => d.app.key(keys[rnd(12) as usize]),
+            3 => d.app.text(["a", "Бе", " ", "\t漢"][rnd(4) as usize]),
             1 => d.app.wheel(rnd(400) as f32 - 200.0, x, y, rnd(2) == 0, d.t),
             2 => d.app.secondary(x, y),
             _ => {}
@@ -266,4 +272,153 @@ fn rough_handling_does_not_panic() {
             d.app.render();
         }
     }
+}
+
+// ---- Mihon backups: a tiny protobuf writer and a sample -----------------
+
+fn varint(mut v: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    while v > 0x7f {
+        out.push(v as u8 | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+    out
+}
+
+fn num(id: u64, v: u64) -> Vec<u8> {
+    [varint(id << 3), varint(v)].concat()
+}
+
+fn bytes(id: u64, b: &[u8]) -> Vec<u8> {
+    [&varint(id << 3 | 2)[..], &varint(b.len() as u64), b].concat()
+}
+
+fn text(id: u64, s: &str) -> Vec<u8> {
+    bytes(id, s.as_bytes())
+}
+
+fn chapter(url: &str, name: &str, read: u64, page: u64) -> Vec<u8> {
+    let number = [&[9 << 3 | 5][..], &1f32.to_le_bytes()].concat();
+    bytes(16, &[text(1, url), text(2, name), text(3, "Group"), num(4, read), num(6, page), number].concat())
+}
+
+fn write_backup(t: &Temp) -> PathBuf {
+    let history = bytes(104, &[text(1, "/a/2"), num(2, 1_700_000_000_000)].concat());
+    let alpha = [
+        num(1, 42),
+        text(2, "/a"),
+        text(3, "Alpha"),
+        num(103, 1),
+        num(17, 1),
+        chapter("/a/1", "Chapter 1", 1, 0),
+        chapter("/a/2", "Chapter 2", 0, 2),
+        chapter("/a/10", "Chapter 10", 0, 0),
+        chapter("/a/11", "Chapter 11", 1, 0),
+        history,
+    ];
+    // The same title from another source, with less progress.
+    let other = [num(1, 7), text(2, "/x"), text(3, "Alpha"), chapter("/x/10", "Ch. 10", 1, 0)];
+    let local = [text(2, "Бета"), text(3, "Beta (from details.json)"), num(1, 0), chapter("Бета/Розділ 1", "Розділ 1", 0, 1)];
+    let data = [
+        bytes(1, &alpha.concat()),
+        bytes(1, &other.concat()),
+        bytes(1, &local.concat()),
+        bytes(2, &[text(1, "Default"), num(3, 1)].concat()),
+        bytes(2, &[text(1, "Улюблене"), num(2, 1), num(3, 2)].concat()),
+        bytes(101, &[text(1, "Source"), num(2, 42)].concat()),
+        bytes(101, &[text(1, "Elsewhere"), num(2, 7)].concat()),
+    ];
+    let dir = t.0.join("MANGA/autobackup");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("app.mihon_2026-01-01_00-00.tachibk");
+    let mut z = flate2::write::GzEncoder::new(fs::File::create(&path).unwrap(), Default::default());
+    z.write_all(&data.concat()).unwrap();
+    z.finish().unwrap();
+    path
+}
+
+#[test]
+fn mihon_progress_is_merged() {
+    let t = fixture("merge");
+    let backup = Backup::open(&write_backup(&t)).unwrap();
+    let library = library::scan(&Root::Storage(t.0.clone())).manga;
+    let mut store = Store::load(None);
+    let key = |m: usize, c: usize| library::key(&library[m].chapters[c].path);
+    // Read further here than in Mihon: that must survive.
+    store.set_progress(&key(0, 1), rustmanga::store::Progress { page: 3, total: 4, read: false, time: 5 });
+    let r = backup::import(&backup, &library, &mut store);
+    assert_eq!((r.titles, r.read, r.started, r.categories, r.missing), (2, 1, 1, 1, 2));
+    assert!(store.progress(&key(0, 0)).read);
+    let second = store.progress(&key(0, 1));
+    assert_eq!((second.page, second.total, second.read, second.time), (3, 4, false, 1_700_000_000));
+    assert!(!store.progress(&key(0, 2)).read, "progress from another source's entry");
+    assert_eq!(store.progress(&key(1, 0)).page, 1, "local titles go by their folder");
+    assert_eq!(store.mode(&library::key(&library[0].path)), rustmanga::store::Mode::LeftToRight);
+    assert_eq!(store.categories, ["Улюблене"]);
+    assert!(store.in_category(&library::key(&library[0].path), "Улюблене"));
+    let again = backup::import(&backup, &library, &mut store);
+    assert_eq!((again.read, again.started, again.categories), (0, 0, 0));
+}
+
+/// Middle of a row on the More tab and on panels.
+fn more_row(i: usize) -> f32 {
+    36.0 + (56.0 + 33.0 + 66.0 * i as f32) * 1.5
+}
+
+fn panel_row(i: usize) -> f32 {
+    36.0 + (56.0 + 30.0 + 60.0 * i as f32) * 1.5
+}
+
+#[test]
+fn import_search_and_categories() {
+    let t = fixture("stage");
+    write_backup(&t);
+    let before = listing(&t.0.join("MANGA"));
+    let mut d = Driver::new(&t);
+    let tabs = H - 18.0 - 40.0;
+    let press = |d: &mut Driver, k| {
+        d.app.key(k);
+        d.settle();
+    };
+
+    // More, Import from Mihon, the only backup found.
+    d.tap(W - 60.0, tabs);
+    d.tap(100.0, more_row(2));
+    d.tap(100.0, panel_row(0));
+    let state = d.state(&t);
+    assert!(state.contains("category\tУлюблене\n") && state.contains("in\tУлюблене\t"), "{state}");
+    assert!(state.contains("ch\t2\t0\t0\t1700000000\t"), "{state}");
+    assert!(d.app.back());
+    d.settle();
+
+    // A new category, typed on the phone's keyboard: first key of row two.
+    d.tap(100.0, more_row(1));
+    d.tap(100.0, panel_row(0));
+    assert!(d.app.typing());
+    let keys = H - 18.0 - (5.0 * 46.0 + 8.0) * 1.5 + 6.0;
+    d.tap(20.0, keys + 1.5 * 69.0);
+    d.tap(20.0, keys + 1.5 * 69.0);
+    d.tap(W - 40.0, keys + 4.5 * 69.0);
+    assert!(d.state(&t).contains("category\tQq\n"), "{}", d.state(&t));
+    // "Delete" wants a second tap.
+    d.tap(W - 50.0, panel_row(2));
+    assert!(d.state(&t).contains("category\tQq\n"));
+    d.tap(W - 50.0, panel_row(2));
+    assert!(!d.state(&t).contains("Qq"), "{}", d.state(&t));
+    assert!(d.app.back() && d.app.back());
+
+    // Search ignores case, finds sources too, and opens the first hit.
+    press(&mut d, Key::Search);
+    d.app.text("бЕТ");
+    d.settle();
+    press(&mut d, Key::Enter); // closes the keyboard
+    d.tap(80.0, 200.0);
+    d.tap(W / 2.0, 36.0 + 78.0 + 193.0 * 1.5);
+    assert!(d.app.is_reading());
+    assert!(d.state(&t).contains("Розділ 1\n"));
+    assert!(d.app.back() && d.app.back() && d.app.typing());
+    assert!(d.app.back() && !d.app.typing());
+    assert!(!d.app.back(), "nothing left to close");
+    assert_eq!(listing(&t.0.join("MANGA")), before, "the library must never be modified");
 }

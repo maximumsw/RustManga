@@ -70,8 +70,8 @@ fn perform(android: &AndroidApp, app: &mut App) {
                 let _ = open_settings(android, "android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION", true)
                     || open_settings(android, "android.settings.MANAGE_ALL_FILES_ACCESS_PERMISSION", false);
             }
-            // Android finds the library by itself.
-            Action::ChooseFolder => {}
+            // Android finds the library and the backups by itself.
+            Action::ChooseFolder | Action::ChooseBackup => {}
             Action::KeepScreenOn(on) => {
                 let flag = WindowManagerFlags::KEEP_SCREEN_ON;
                 let none = WindowManagerFlags::empty();

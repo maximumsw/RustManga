@@ -84,16 +84,14 @@ pub fn chapter_number(title: &str, name: &str) -> Option<(f64, f64)> {
 
 /// Removes the "_1a2b3c" suffix Mihon adds to downloaded chapter names.
 pub fn strip_download_hash(name: &str) -> &str {
-    match name.rsplit_once('_') {
-        Some((head, tail))
-            if !head.is_empty()
-                && tail.len() == 6
-                && tail.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) =>
-        {
-            head
-        }
-        _ => name,
-    }
+    download_hash(name).map_or(name, |h| &name[..name.len() - h.len() - 1])
+}
+
+/// That suffix: the start of the MD5 of the chapter's address.
+pub fn download_hash(name: &str) -> Option<&str> {
+    let (head, tail) = name.rsplit_once('_')?;
+    let hex = tail.len() == 6 && tail.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    (hex && !head.is_empty()).then_some(tail)
 }
 
 #[cfg(test)]

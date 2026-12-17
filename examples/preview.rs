@@ -1,6 +1,6 @@
 //! Renders sample screens from a generated library into PNG files:
 //! cargo run --release --example preview -- <output dir>
-use rustmanga::app::{App, Touch};
+use rustmanga::app::{App, Key, Touch};
 use rustmanga::bitmap::{rgb, Bitmap};
 use rustmanga::library::Root;
 use rustmanga::loader::Loader;
@@ -121,9 +121,29 @@ fn main() {
     s.tap(w / 2.0, h / 2.0);
     s.tap(w / 2.0, h * 0.9);
     s.shot("8strip.png");
-    let t = Instant::now();
+    let strip = Instant::now();
     for _ in 0..60 {
         s.app.render();
     }
-    println!("strip frame: {:?}", t.elapsed() / 60);
+    println!("strip frame: {:?}", strip.elapsed() / 60);
+    // Search, then a category made from a manga's page.
+    s.app.key(Key::Search);
+    s.app.back();
+    s.app.back();
+    s.settle();
+    s.app.key(Key::Search);
+    s.app.text("зраз");
+    s.settle();
+    s.shot("9search.png");
+    s.tap(150.0, 450.0);
+    s.tap(w - 150.0, 90.0 + 26.0 * 2.75);
+    s.tap(150.0, 90.0 + 86.0 * 2.75);
+    s.shot("10name.png");
+    s.app.text("Favourites");
+    s.app.key(Key::Enter);
+    s.settle();
+    s.shot("11categories.png");
+    s.app.back();
+    s.settle();
+    s.shot("12manga.png");
 }

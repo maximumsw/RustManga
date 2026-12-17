@@ -12,11 +12,13 @@ and is being extended in stages; it is not a full port.
 - Finds existing Mihon storage folders (`local/` and `downloads/<source>/`)
 - Chapters as image folders, CBZ or ZIP; JPEG, PNG, WebP, GIF and BMP pages
 - Right-to-left, left-to-right and long strip reading; zoom in the paged modes
+- Search by title and source, and categories with a fixed order
+- Imports reading progress, categories and reading modes from Mihon backups
 - Progress, history and read marks, stored only in the app's private folder
 - Opens manga files for reading only, and never uses the internet
 
 Not supported: online sources and Mihon extensions, downloads, trackers,
-categories, search, and RAR, 7Z, TAR, EPUB or AVIF files.
+and RAR, 7Z, TAR, EPUB or AVIF files.
 
 ## Folder layout
 
@@ -33,6 +35,19 @@ On Android, the app finds an existing Mihon folder, or one named `RustManga`:
 Android 11 or newer on arm64 is required. The app asks for "All files access",
 because Android offers no read-only permission that covers CBZ files.
 
+## Importing from Mihon
+
+Open More, Import from Mihon, and pick a `.tachibk` file. Backups in the manga
+folder and in Downloads are listed; on a computer, any file can be chosen or
+dropped into the window. Backups made by Suwayomi and Aniyomi also work.
+
+Importing only adds: chapters already read stay read, and the later page wins.
+It can be repeated at any time. Chapters are matched by the address hash in the
+names of Mihon's downloads, then by name, then by number. Only chapters whose
+files are in the library get progress. To see what an import would do:
+
+    cargo run --release --example check_backup -- <library folder> <backup>
+
 ## Controls on a computer
 
 | Input | Action |
@@ -42,6 +57,7 @@ because Android offers no read-only permission that covers CBZ files.
 | Ctrl + wheel | Zoom |
 | M or a click in the middle | Menu |
 | V | Reading mode |
+| Ctrl + F or / | Search; Enter opens the first result |
 | F11 or F | Full screen |
 | Esc, Backspace or the mouse's back button | Back |
 | Right click on a chapter | Mark as read or unread |

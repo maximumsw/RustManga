@@ -58,12 +58,12 @@ fn is_image(name: &str) -> bool {
 }
 
 /// Visible entries of a folder; unreadable folders count as empty.
-fn entries(dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn entries(dir: &Path) -> Vec<PathBuf> {
     let Ok(read) = fs::read_dir(dir) else { return Vec::new() };
     read.flatten().map(|e| e.path()).filter(|p| !name(p).starts_with('.')).collect()
 }
 
-fn subdirs(dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn subdirs(dir: &Path) -> Vec<PathBuf> {
     entries(dir).into_iter().filter(|p| p.is_dir()).collect()
 }
 

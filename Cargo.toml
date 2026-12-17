@@ -1,6 +1,6 @@
 [package]
 name = "rustmanga"
-version = "0.2.0"
+version = "0.3.0"
 description = "A fast offline manga reader for Linux, Windows and Android"
 edition = "2021"
 license = "Apache-2.0"
@@ -10,7 +10,9 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 ab_glyph = "0.2"
+flate2 = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
+md5 = "0.7"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
