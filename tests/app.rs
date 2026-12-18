@@ -64,11 +64,13 @@ fn fixture(tag: &str) -> Temp {
 }
 
 /// Every file with its size and time, to prove nothing was changed.
+/// Folders count only by being there: Windows updates their times late.
 fn listing(dir: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
     let mut out = Vec::new();
     for e in fs::read_dir(dir).unwrap().flatten() {
         let m = e.metadata().unwrap();
-        out.push((e.path(), m.len(), m.modified().unwrap()));
+        let time = if m.is_dir() { std::time::UNIX_EPOCH } else { m.modified().unwrap() };
+        out.push((e.path(), if m.is_dir() { 0 } else { m.len() }, time));
         if m.is_dir() {
             out.extend(listing(&e.path()));
         }
