@@ -13,6 +13,7 @@ pub enum Site {
     Zenko,
     MangaKatana,
     Mangatown,
+    WeebCentral,
 }
 
 /// A chapter as a site lists it.
@@ -22,6 +23,8 @@ pub struct Entry {
     pub name: String,
     /// Translators.
     pub group: String,
+    /// Unix seconds of when this app first saw it, 0 if it came with the title.
+    pub found: u64,
 }
 
 /// A title on a site.
@@ -81,8 +84,8 @@ impl Title {
 }
 
 impl Site {
-    pub const ALL: [Site; 5] =
-        [Site::MangaInUa, Site::HoneyManga, Site::Zenko, Site::MangaKatana, Site::Mangatown];
+    pub const ALL: [Site; 6] =
+        [Site::MangaInUa, Site::HoneyManga, Site::Zenko, Site::MangaKatana, Site::Mangatown, Site::WeebCentral];
 
     /// As Mihon names it.
     pub fn name(self) -> &'static str {
@@ -92,13 +95,14 @@ impl Site {
             Site::Zenko => "Zenko",
             Site::MangaKatana => "MangaKatana",
             Site::Mangatown => "Mangatown",
+            Site::WeebCentral => "Weeb Central",
         }
     }
 
     pub fn language(self) -> &'static str {
         match self {
             Site::MangaInUa | Site::HoneyManga | Site::Zenko => "Ukrainian",
-            Site::MangaKatana | Site::Mangatown => "English",
+            Site::MangaKatana | Site::Mangatown | Site::WeebCentral => "English",
         }
     }
 
@@ -110,6 +114,7 @@ impl Site {
             Site::Zenko => "Zenko (UK)",
             Site::MangaKatana => "MangaKatana (EN)",
             Site::Mangatown => "Mangatown (EN)",
+            Site::WeebCentral => "Weeb Central (EN)",
         }
     }
 
@@ -120,6 +125,7 @@ impl Site {
             Site::Zenko => "zenko.online",
             Site::MangaKatana => "mangakatana.com",
             Site::Mangatown => "www.mangatown.com",
+            Site::WeebCentral => "weebcentral.com",
         }
     }
 
@@ -261,6 +267,25 @@ impl Site {
                 let more = next.iter().any(|a| !attr(*a, "href").starts_with("javascript"));
                 Ok(Found { titles, more })
             }
+            Site::WeebCentral => {
+                let sort = if query.is_empty() { "Popularity" } else { "Best%20Match" };
+                // The site reads these as separators.
+                let text: String = query.chars().map(|c| if "!#:(),-".contains(c) { ' ' } else { c }).collect();
+                let url = format!(
+                    "https://weebcentral.com/search/data?text={}&sort={sort}&order=Descending&official=Any&anime=Any&adult=Any&display_mode=Full%20Display&limit=32&offset={}",
+                    escape(text.trim()),
+                    (page - 1) * 32
+                );
+                let d = html(web, &url)?;
+                let mut titles = Vec::new();
+                for a in select(d.root_element(), "article > section > a") {
+                    let name = first(a, "div:not([class]):last-child").map(words).unwrap_or_default();
+                    if !name.is_empty() {
+                        titles.push(Title::new(self, attr(a, "href"), &name, &central_cover(a)));
+                    }
+                }
+                Ok(Found { titles, more: first(d.root_element(), "button").is_some() })
+            }
         }
     }
 
@@ -287,6 +312,7 @@ impl Site {
                         url: self.address(text(&c["link"])),
                         name: one_line(&format!("Том {} Розділ {} {}", any(&c["tom"]), any(&c["num"]), plain(text(&c["name"])))),
                         group: one_line(&plain(text(&c["team"]))),
+                        found: 0,
                     })
                     .collect();
                 t
@@ -325,7 +351,7 @@ impl Site {
                 t.about = first(root, ".summary > p").map(words).unwrap_or_default();
                 let links = select(root, "tr .chapter a").into_iter().rev();
                 t.chapters = links
-                    .map(|a| Entry { url: self.address(attr(a, "href")), name: words(a), group: String::new() })
+                    .map(|a| Entry { url: self.address(attr(a, "href")), name: words(a), ..Entry::default() })
                     .collect();
                 t
             }
@@ -350,7 +376,33 @@ impl Site {
                         name = format!("{name} {}", words(extra));
                     }
                     let name = one_line(&name);
-                    t.chapters.push(Entry { url: self.address(attr(a, "href")), name, group: String::new() });
+                    t.chapters.push(Entry { url: self.address(attr(a, "href")), name, ..Entry::default() });
+                }
+                t
+            }
+            Site::WeebCentral => {
+                let d = html(web, &self.absolute(url))?;
+                let root = d.root_element();
+                let parts = select(root, "section[x-data] > section");
+                let name = parts.get(1).and_then(|s| first(*s, "h1")).map(words);
+                let name = name.ok_or("The site has changed, cannot read it")?;
+                let cover = parts.first().map(|s| central_cover(*s)).unwrap_or_default();
+                let mut t = Title::new(self, url, &name, &cover);
+                // The list item whose heading says "Description".
+                for li in select(root, "li") {
+                    if first(li, "strong").is_some_and(|s| words(s).contains("Description")) {
+                        t.about = first(li, "p").map(words).unwrap_or_default();
+                        break;
+                    }
+                }
+                let id = url.split('/').filter(|p| !p.is_empty()).nth(1).unwrap_or_default();
+                let d = html(web, &format!("https://weebcentral.com/series/{id}/full-chapter-list"))?;
+                // Newest first on the site.
+                for a in select(d.root_element(), "div[x-data] > a").into_iter().rev() {
+                    let Some(name) = first(a, "span.grow > span").map(words) else { continue };
+                    let official = select(a, "img").iter().any(|i| attr(*i, "src").to_lowercase().contains("official"));
+                    let group = if official { "Official" } else { "" }.to_string();
+                    t.chapters.push(Entry { url: self.address(attr(a, "href")), name, group, ..Entry::default() });
                 }
                 t
             }
@@ -405,6 +457,12 @@ impl Site {
                 }
                 select(root, "#viewer img").iter().map(|i| attr(*i, "src").to_string()).collect()
             }
+            Site::WeebCentral => {
+                let url = format!("{}/images?is_prev=False&reading_style=long_strip", self.absolute(chapter));
+                let d = html(web, &url)?;
+                let images = select(d.root_element(), "section > img");
+                images.iter().map(|i| attr(*i, "src")).filter(|s| !s.contains("broken_image")).map(str::to_string).collect()
+            }
         };
         let images = images.iter().filter(|u| !u.is_empty());
         let pages: Vec<Remote> =
@@ -428,6 +486,14 @@ impl Remote {
     }
 }
 
+/// The larger of the cover pictures inside `e`.
+fn central_cover(e: ElementRef) -> String {
+    match first(e, "source") {
+        Some(s) => attr(s, "srcset").replace("/small/", "/normal/"),
+        None => attr_of(e, "img", "src").to_string(),
+    }
+}
+
 fn honey_title(d: &Value) -> Title {
     let cover = format!("{HONEY_IMAGES}/{}", text(&d["posterId"]));
     Title::new(Site::HoneyManga, text(&d["id"]), text(&d["title"]), &cover)
@@ -442,7 +508,7 @@ fn honey_chapter(c: &Value) -> Entry {
     let empty = matches!(name, "" | "-" | "--" | "title" | "Title") || name.to_lowercase().contains("розділ");
     let name = if empty { "" } else { name };
     let name = format!("Том {} - Розділ {}{part} {name}", any(&c["volume"]), any(&c["chapterNum"]));
-    Entry { url: text(&c["id"]).to_string(), name: one_line(&name), group: String::new() }
+    Entry { url: text(&c["id"]).to_string(), name: one_line(&name), ..Entry::default() }
 }
 
 fn zenko_title(d: &Value) -> Title {
@@ -472,6 +538,7 @@ fn zenko_chapter(c: &Value, title: &str) -> (f64, Entry) {
         url: format!("/titles/{title}/{}", any(&c["id"])),
         name: one_line(&full.join(" ")),
         group: one_line(text(&c["publisher"]["name"])),
+        found: 0,
     };
     (value(volume) * 1e6 + value(number), entry)
 }

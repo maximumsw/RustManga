@@ -17,9 +17,12 @@ and is being extended in stages; it is not a full port.
 - Search by title and source, and categories with a fixed order
 - Imports reading progress, categories and reading modes from Mihon backups
 - Progress, history and read marks, stored only in the app's private folder
-- Reads, searches and downloads from five sites, and finds new chapters:
-  MANGA/in/UA, HoneyManga and Zenko (Ukrainian), MangaKatana and Mangatown
-  (English)
+- Reads, searches and downloads from six sites: MANGA/in/UA, HoneyManga
+  and Zenko (Ukrainian), MangaKatana, Mangatown and Weeb Central (English)
+- An Updates tab with the new chapters of the library, which the app looks
+  for by itself (every 24 hours unless changed in More), and can download
+  as soon as they are found
+- A download queue that survives restarts, with pause and cancel
 - Looks like Mihon: its dark Material 3 colours and icons, a cover grid with
   unread and download counts, category tabs, a manga page with the cover
   blurred behind it, and tabs at the side on wide windows. All drawn by the
@@ -49,10 +52,16 @@ because Android offers no read-only permission that covers CBZ files.
 ## Online titles
 
 Browse lists the sites. A title opened there can be read at once, added to the
-library, or downloaded by chapter ("Get") or as a whole ("Download unread").
-Tapping a chapter that is loading stops it; tapping "Saved" twice deletes the
-file. More, Refresh library looks for new chapters of all online titles;
-opening one does so too, every three hours at most.
+library, or downloaded by chapter (the arrow in a circle) or as a whole
+("Download unread"). Tapping a chapter that is loading stops it; tapping the
+check mark twice deletes the file.
+
+The app looks for new chapters of the library's online titles when it starts
+and while it runs, every 24 hours by default (More, "Look for new chapters":
+off, 6, 12, 24 or 48 hours, or once a week); Refresh in Updates or More does it
+at once, and opening a title does it every three hours at most. What it finds
+is listed in Updates, newest first, with the number of unread ones on the tab.
+More, "Download new chapters" downloads them straight away.
 
 Chapters that Mihon has downloaded are recognised, shown as "On device" and
 read from there. The app's own downloads are CBZ files laid out and named like
@@ -62,7 +71,8 @@ Mihon's:
 
 The app folder is `RustManga` in the phone's storage, `~/.local/share/rustmanga`
 on Linux and `%LOCALAPPDATA%\rustmanga` on Windows. Downloads that are waiting
-when the app closes have to be started again.
+when the app closes go on the next time; More, "Download queue" shows them,
+with a button to pause and go on, and one to cancel all.
 
 The internet is only used for these sites, when you browse, read, refresh or
 open online titles and for their covers. Requests carry the app's name and

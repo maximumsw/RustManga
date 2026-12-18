@@ -1,13 +1,14 @@
 //! Asks every online source for a title, its chapters and its first page:
-//! cargo run --release --example check_sources -- [search text]
+//! cargo run --release --example check_sources -- [search text] [site]
 use rustmanga::bitmap::Bitmap;
 use rustmanga::source::Site;
 use rustmanga::web::Internet;
 
 fn main() {
     let query = std::env::args().nth(1).unwrap_or_default();
+    let only = std::env::args().nth(2);
     let web = Internet::new();
-    for site in Site::ALL {
+    for site in Site::ALL.into_iter().filter(|s| only.as_deref().is_none_or(|o| s.name() == o)) {
         let result = site.search(&web, &query, 1).and_then(|found| {
             println!("{}: {} titles, more: {}", site.name(), found.titles.len(), found.more);
             let t = found.titles.first().ok_or("nothing found")?;

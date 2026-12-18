@@ -38,6 +38,7 @@ pub struct PageJob {
     pub half: bool,
 }
 
+#[derive(Clone, PartialEq, Debug)]
 pub struct Download {
     pub site: Site,
     /// Address of the chapter within the site, and what stands for it here.

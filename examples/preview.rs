@@ -118,8 +118,14 @@ fn main() {
     s.shot("6history.png");
     s.press("Tab(Browse)");
     s.shot("6browse.png");
+    s.press("Tab(Updates)");
+    s.shot("6updates.png");
     s.press("Tab(More)");
     s.shot("7more.png");
+    s.press("Downloads");
+    s.shot("7downloads.png");
+    s.app.back();
+    s.settle();
     s.app.back();
     s.settle();
     s.press("Open(7)");

@@ -26,6 +26,8 @@ pub struct Chapter {
     pub url: Option<String>,
     /// Translators, where the site tells.
     pub group: String,
+    /// When a site's chapter was first seen, as `Entry::found`.
+    pub found: u64,
 }
 
 /// What a title has in addition when it comes from a site.
@@ -189,6 +191,7 @@ fn add_manga(scan: &mut Scan, path: PathBuf, source: &str, download: bool) {
             path: p,
             url: None,
             group: String::new(),
+            found: 0,
         });
     }
     if chapters.is_empty() {
@@ -250,6 +253,7 @@ pub fn join(
                 path,
                 url: Some(c.url.clone()),
                 group: c.group.clone(),
+                found: c.found,
             });
         }
         let mut rest = Vec::new();

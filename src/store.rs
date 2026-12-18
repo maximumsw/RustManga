@@ -1,7 +1,9 @@
 //! Reading progress and settings, kept in one small text file inside the
 //! app's private folder.
 
+use crate::loader::Download;
 use crate::shelf::Shelf;
+use crate::source::Site;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
@@ -107,6 +109,15 @@ pub struct Store {
     pub shown: Option<String>,
     /// Online titles in the library.
     pub shelf: Shelf,
+    /// Hours between looks for new chapters, 0 for never.
+    pub check_hours: u64,
+    /// Whether new chapters are downloaded as soon as they are found.
+    pub fetch_new: bool,
+    /// Downloads waiting, in order, and whether they wait for the user.
+    pub queue: Vec<Download>,
+    pub paused: bool,
+    /// When the updates were last looked at.
+    pub seen: u64,
     dirty: bool,
 }
 
@@ -126,6 +137,11 @@ impl Store {
             categories: Vec::new(),
             members: HashMap::new(),
             shown: None,
+            check_hours: 24,
+            fetch_new: false,
+            queue: Vec::new(),
+            paused: false,
+            seen: 0,
             dirty: false,
         };
         let text = s.file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
@@ -139,6 +155,16 @@ impl Store {
                     s.add_category(name);
                 }
                 ["shown", name] => s.shown = Some(name.into()),
+                ["check", v] => s.check_hours = v.parse().unwrap_or(s.check_hours),
+                ["fetchnew", v] => s.fetch_new = v == "1",
+                ["paused", v] => s.paused = v == "1",
+                ["seen", v] => s.seen = v.parse().unwrap_or(0),
+                ["dl", site, url, title, name, id] => {
+                    if let Some(site) = Site::by_domain(site) {
+                        let (url, title, name, id) = (url.into(), title.into(), name.into(), id.into());
+                        s.queue.push(Download { site, url, id, title, name });
+                    }
+                }
                 ["in", name, key] => {
                     s.members.entry(key.into()).or_default().insert(name.into());
                 }
@@ -288,6 +314,14 @@ impl Store {
         if let Some(name) = &self.shown {
             out += &format!("shown\t{name}\n");
         }
+        out += &format!("check\t{}\nfetchnew\t{}\n", self.check_hours, self.fetch_new as u8);
+        out += &format!("paused\t{}\nseen\t{}\n", self.paused as u8, self.seen);
+        for d in &self.queue {
+            let id = d.id.to_string_lossy();
+            if [d.url.as_str(), &d.title, &d.name, &id].iter().all(|f| plain(f)) {
+                out += &format!("dl\t{}\t{}\t{}\t{}\t{id}\n", d.site.domain(), d.url, d.title, d.name);
+            }
+        }
         for (k, names) in self.members.iter().filter(|(k, _)| plain(k)) {
             names.iter().for_each(|n| out += &format!("in\t{n}\t{k}\n"));
         }
@@ -329,6 +363,14 @@ mod tests {
         s.recent_first = true;
         s.set_spread("/a", Spread::Single);
         s.folder = Some("/книги/манга".into());
+        let d = Download {
+            site: Site::Zenko,
+            url: "/titles/1/2".into(),
+            id: "online:zenko.online/titles/1/2".into(),
+            title: "Назва".into(),
+            name: "Т_Розділ 1_abcdef".into(),
+        };
+        (s.queue, s.paused, s.check_hours, s.fetch_new, s.seen) = (vec![d.clone()], true, 6, true, 77);
         s.save();
         let s = Store::load(Some(file.clone()));
         assert_eq!(s.progress("/a/Розділ 1.cbz"), p);
@@ -336,6 +378,7 @@ mod tests {
         assert!(s.recent_first);
         assert_eq!((s.spread("/a"), s.spread("/b")), (Spread::Single, Spread::Cover));
         assert_eq!(s.folder, Some("/книги/манга".into()));
+        assert_eq!((&s.queue, s.paused, s.check_hours, s.fetch_new, s.seen), (&vec![d], true, 6, true, 77));
 
         let mut s = s;
         assert!(s.add_category("  Читаю\tзараз ") && s.add_category("Done"));

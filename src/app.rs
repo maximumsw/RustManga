@@ -21,6 +21,7 @@ pub enum Tab {
     More = 2,
     /// The numbers are places in `App::scroll`.
     Browse = 5,
+    Updates = 6,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -76,6 +77,15 @@ enum Cmd {
     LookAgain(usize),
     /// Shows all of a description or only its start.
     Expand,
+    /// Steps through how often to look for new chapters.
+    CheckEvery,
+    /// Downloads new chapters as they are found, or not.
+    FetchNew,
+    Downloads,
+    PauseDownloads,
+    ClearDownloads,
+    /// Takes a download out of the queue, by its place there.
+    Unqueue(usize),
     /// Swallows taps on bars that are not buttons.
     Nothing,
 }
@@ -101,6 +111,7 @@ enum Panel {
     Categories(Option<usize>),
     /// Name being typed for a new category, or a new name for an old one.
     Name(Option<String>, String),
+    Downloads,
 }
 
 /// One site, with what it was asked for.
@@ -234,6 +245,12 @@ pub struct App {
     expanded: bool,
     /// Where the screen starts, right of the tabs on wide windows.
     left: f32,
+    /// The first scan has come, and the queue and updates were taken up.
+    started: bool,
+    /// When to see whether titles are due for a look, and whether the
+    /// look under way was started by the app rather than the user.
+    next_check: u64,
+    quiet: bool,
     /// Covers that have been asked for.
     awaited: HashSet<PathBuf>,
     store: Store,
@@ -242,7 +259,7 @@ pub struct App {
     frame: Vec<u32>,
     hits: Vec<(Rect, Cmd, Option<Cmd>)>,
     /// Library, history, more, the manga page, panels, and browsing.
-    scroll: [Scroll; 6],
+    scroll: [Scroll; 7],
     slider: Option<Rect>,
     message: Option<(String, f64)>,
     pub actions: Vec<Action>,
@@ -301,6 +318,9 @@ impl App {
             backdrop: None,
             expanded: false,
             left: 0.0,
+            started: false,
+            next_check: 0,
+            quiet: false,
             awaited: HashSet::new(),
             store,
             loader,
@@ -374,7 +394,8 @@ impl App {
         let browsing = self.browse.as_ref().is_some_and(|b| {
             b.request.is_some() || !b.titles.iter().all(|t| self.covers.contains_key(&t.id()))
         });
-        let online = !browsing && self.opening.is_none() && self.looking.is_empty() && self.downloads.is_empty();
+        let downloading = !self.downloads.is_empty() && !self.store.paused;
+        let online = !browsing && self.opening.is_none() && self.looking.is_empty() && !downloading;
         self.scanned && covers && online && self.reader.as_ref().is_none_or(|r| !r.loading())
     }
 
@@ -443,6 +464,43 @@ impl App {
         self.scanned = true;
         self.saved.retain(|_, file| file.is_file());
         self.rebuild();
+        if !std::mem::replace(&mut self.started, true) {
+            self.resume_queue();
+            self.check_due();
+        }
+    }
+
+    /// Takes up downloads left from the last time.
+    fn resume_queue(&mut self) {
+        let done = |d: &Download| self.library.iter().flat_map(|m| &m.chapters).any(|c| c.path == d.id && c.file.is_some());
+        let queue: Vec<Download> = self.store.queue.iter().filter(|d| !done(d)).cloned().collect();
+        for d in &queue {
+            self.downloads.insert(d.id.clone(), (0, 0));
+            if !self.store.paused {
+                self.loader.push(Job::Download(d.clone()));
+            }
+        }
+        if queue.len() != self.store.queue.len() {
+            self.store.queue = queue;
+            self.store.touch();
+        }
+    }
+
+    /// Looks for new chapters of titles not looked at for long enough.
+    fn check_due(&mut self) {
+        let now = unix_now();
+        self.next_check = now + 1800;
+        let hours = self.store.check_hours;
+        if hours == 0 {
+            return;
+        }
+        let due: Vec<_> = self.store.shelf.titles.iter().filter(|t| now.saturating_sub(t.checked) >= hours * 3600).map(|t| (t.site, t.url.clone())).collect();
+        if !due.is_empty() && self.refreshing == 0 {
+            self.quiet = true;
+        }
+        for (site, url) in due {
+            self.refreshing += usize::from(self.look_up(site, url));
+        }
     }
 
     /// Puts local and online titles together.
@@ -641,6 +699,10 @@ impl App {
         match cmd {
             Cmd::Nothing => {}
             Cmd::Tab(t) => {
+                if t == Tab::Updates || self.tab == Tab::Updates {
+                    self.store.seen = unix_now();
+                    self.store.touch();
+                }
                 self.tab = t;
                 self.keyboard = false;
                 if self.search.take().is_some() {
@@ -711,9 +773,47 @@ impl App {
             }
             Cmd::StopDownload(m, c) => {
                 let id = self.library[m].chapters[c].path.clone();
-                self.loader.cancel(&id);
-                self.downloads.remove(&id);
+                self.unqueue(&id);
                 self.say("Download stopped");
+            }
+            Cmd::Unqueue(i) => {
+                if let Some(id) = self.store.queue.get(i).map(|d| d.id.clone()) {
+                    self.unqueue(&id);
+                }
+            }
+            Cmd::Downloads => self.open_panel(Panel::Downloads),
+            Cmd::PauseDownloads => {
+                self.store.paused = !self.store.paused;
+                for d in self.store.queue.clone() {
+                    if self.store.paused {
+                        self.loader.cancel(&d.id);
+                        self.downloads.insert(d.id, (0, 0));
+                    } else {
+                        self.loader.push(Job::Download(d));
+                    }
+                }
+                self.store.touch();
+                self.store.save();
+            }
+            Cmd::ClearDownloads => {
+                for d in std::mem::take(&mut self.store.queue) {
+                    self.loader.cancel(&d.id);
+                    self.downloads.remove(&d.id);
+                }
+                self.store.touch();
+                self.store.save();
+            }
+            Cmd::CheckEvery => {
+                const STEPS: [u64; 6] = [0, 6, 12, 24, 48, 168];
+                let at = STEPS.iter().position(|h| *h == self.store.check_hours).unwrap_or(0);
+                self.store.check_hours = STEPS[(at + 1) % STEPS.len()];
+                self.store.touch();
+                self.store.save();
+            }
+            Cmd::FetchNew => {
+                self.store.fetch_new = !self.store.fetch_new;
+                self.store.touch();
+                self.store.save();
             }
             Cmd::Delete(m, c) => {
                 let chapter = &mut self.library[m].chapters[c];
@@ -747,6 +847,7 @@ impl App {
                 self.back();
             }
             Cmd::Rescan => {
+                self.quiet = false;
                 // Covers that could not be fetched get another chance.
                 self.covers.retain(|_, c| c.is_some());
                 self.rescan();
@@ -929,9 +1030,15 @@ impl App {
                 new.checked = unix_now();
                 let looked = self.look.as_mut().filter(|t| t.id() == id);
                 if let Some(old) = self.store.shelf.find(site, url).or(looked) {
-                    let known: HashSet<&str> = old.chapters.iter().map(|c| c.url.as_str()).collect();
+                    let known: HashMap<&str, u64> = old.chapters.iter().map(|c| (c.url.as_str(), c.found)).collect();
+                    // Chapters there from the start are not news.
                     if !known.is_empty() {
-                        self.news += new.chapters.iter().filter(|c| !known.contains(c.url.as_str())).count();
+                        for c in &mut new.chapters {
+                            c.found = known.get(c.url.as_str()).copied().unwrap_or_else(|| {
+                                self.news += 1;
+                                new.checked
+                            });
+                        }
                     }
                     // Keeps the place in the list when a site changes names.
                     new.name = std::mem::take(&mut old.name);
@@ -942,6 +1049,7 @@ impl App {
                 }
                 self.store.shelf.save();
                 self.rebuild();
+                self.fetch_found(&id);
             }
             Err(e) if !refreshed => self.say(e),
             // One missing title says little about the others.
@@ -949,9 +1057,25 @@ impl App {
         }
         if self.looking.is_empty() && (refreshed || self.news > 0) {
             let (news, failed) = (std::mem::take(&mut self.news), std::mem::take(&mut self.failed));
+            // A look of the app's own only speaks up about news.
+            if std::mem::take(&mut self.quiet) && news == 0 {
+                return;
+            }
             let news = if news == 0 { "No new chapters".into() } else { format!("{} new", chapters(news)) };
             self.say(if failed == 0 { news } else { format!("{news}, {failed} titles could not be checked") });
         }
+    }
+
+    /// Downloads the chapters just found, if the user wants that.
+    fn fetch_found(&mut self, id: &Path) {
+        let Some(m) = self.library.iter().position(|m| m.path == id && m.online.as_ref().is_some_and(|o| o.kept)) else { return };
+        let Some(t) = self.store.shelf.titles.iter().find(|t| t.id() == id) else { return };
+        if !self.store.fetch_new {
+            return;
+        }
+        let checked = t.checked;
+        let new: Vec<usize> = (0..self.library[m].chapters.len()).filter(|c| self.library[m].chapters[*c].found == checked).collect();
+        new.into_iter().for_each(|c| self.download(m, c));
     }
 
     fn keep(&mut self, m: usize) {
@@ -994,31 +1118,58 @@ impl App {
         }
         let group = if chapter.group.is_empty() { String::new() } else { format!("{}_", chapter.group) };
         let name = library::file_name(&format!("{group}{}", chapter.name));
-        self.loader.push(Job::Download(Download {
+        let d = Download {
             site: o.site,
             url: url.clone(),
             id: chapter.path.clone(),
             title: manga.title.clone(),
             name: format!("{name}_{}", o.site.hashes(&o.url, url)[0]),
-        }));
+        };
         self.downloads.insert(chapter.path.clone(), (0, 0));
+        if !self.store.paused {
+            self.loader.push(Job::Download(d.clone()));
+        }
+        self.store.queue.push(d);
+        self.store.touch();
+        self.store.save();
+    }
+
+    /// Takes a download out of the queue, and stops it if it is running.
+    fn unqueue(&mut self, id: &Path) {
+        self.loader.cancel(id);
+        self.downloads.remove(id);
+        self.store.queue.retain(|d| d.id != id);
+        self.store.touch();
+        self.store.save();
     }
 
     fn downloaded(&mut self, id: PathBuf, file: Result<PathBuf, String>) {
-        let wanted = self.downloads.remove(&id).is_some();
+        let queued = self.store.queue.iter().any(|d| d.id == id);
         match file {
             Ok(file) => {
+                self.downloads.remove(&id);
                 for c in self.library.iter_mut().flat_map(|m| &mut m.chapters).filter(|c| c.path == id) {
                     c.file.get_or_insert_with(|| file.clone());
                 }
-                self.saved.insert(id, file);
+                self.saved.insert(id.clone(), file);
                 if self.downloads.is_empty() {
                     self.rescan();
                 }
             }
-            Err(e) if wanted => self.say(format!("Not downloaded: {e}")),
-            Err(_) => {}
+            // Stopped by the pause; it goes on later.
+            Err(_) if self.store.paused && queued => {
+                self.downloads.insert(id.clone(), (0, 0));
+                return;
+            }
+            Err(e) => {
+                if self.downloads.remove(&id).is_some() {
+                    self.say(format!("Not downloaded: {e}"));
+                }
+            }
         }
+        self.store.queue.retain(|d| d.id != id);
+        self.store.touch();
+        self.store.save();
     }
 
     fn open_panel(&mut self, panel: Panel) {
@@ -1444,6 +1595,9 @@ impl App {
     pub fn tick(&mut self, now: f64) {
         let dt = (now - self.now).clamp(0.0, 0.05) as f32;
         self.now = now;
+        if self.started && self.next_check > 0 && unix_now() >= self.next_check && self.reader.is_none() {
+            self.check_due();
+        }
         if self.message.as_ref().is_some_and(|m| now > m.1) {
             self.message = None;
         }
@@ -1505,6 +1659,7 @@ impl App {
                 Tab::History => self.draw_history(&mut p),
                 Tab::More => self.draw_more(&mut p),
                 Tab::Browse => self.draw_browse(&mut p),
+                Tab::Updates => self.draw_updates(&mut p),
             }
             self.draw_tabs(&mut p);
         }
@@ -1696,6 +1851,7 @@ impl App {
         let mut rows: Vec<Line> = Vec::new();
         let mut doomed_row = None;
         let title = match panel {
+            Panel::Downloads => return self.draw_downloads(p),
             Panel::Backups(found) => {
                 if self.desktop {
                     let detail = "A .tachibk file from Mihon, Suwayomi or Aniyomi".into();
@@ -1840,6 +1996,7 @@ impl App {
         let dp = self.dp;
         let tabs = [
             (Tab::Library, "Library", Icon::Library),
+            (Tab::Updates, "Updates", Icon::NewReleases),
             (Tab::History, "History", Icon::History),
             (Tab::Browse, "Browse", Icon::Browse),
             (Tab::More, "More", Icon::More),
@@ -1851,7 +2008,9 @@ impl App {
             let y = self.tabs_top();
             p.fill(Rect::new(0.0, y, self.w, self.h - y), BAR);
         }
-        let tw = self.w / 4.0;
+        let tw = self.w / tabs.len() as f32;
+        // Chapters found since the updates were last looked at.
+        let fresh = self.updates().iter().filter(|(t, m, c)| *t > self.store.seen && !self.store.progress(&key(&self.library[*m].chapters[*c].path)).read).count();
         for (i, (t, name, icon)) in tabs.into_iter().enumerate() {
             let r = if rail {
                 Rect::new(0.0, self.top + 24.0 * dp + i as f32 * 72.0 * dp, self.left, 72.0 * dp)
@@ -1864,6 +2023,13 @@ impl App {
                 p.round_rect(Rect::new(cx - 32.0 * dp, cy - 16.0 * dp, 64.0 * dp, 32.0 * dp), 16.0 * dp, PRIMARY_BOX);
             }
             p.icon(icon, cx, cy, 24.0 * dp, if on { ON_PRIMARY_BOX } else { DIM });
+            if t == Tab::Updates && fresh > 0 && !on {
+                let text = if fresh > 99 { "99+".to_string() } else { fresh.to_string() };
+                let bw = (p.fonts.width(&text, 11.0 * dp) + 8.0 * dp).max(16.0 * dp);
+                let b = Rect::new(cx + 6.0 * dp, cy - 18.0 * dp, bw, 16.0 * dp);
+                p.round_rect(b, 8.0 * dp, ERROR);
+                p.centered(&text, 11.0 * dp, b, hex(0x690005));
+            }
             p.fonts.bold = on;
             p.centered(name, 12.0 * dp, Rect::new(r.x, cy + 20.0 * dp, r.w, 16.0 * dp), if on { TEXT } else { DIM });
             p.fonts.bold = false;
@@ -2166,7 +2332,6 @@ impl App {
         if manga.chapters.is_empty() && !looking {
             p.centered("No chapters", 15.0 * dp, Rect::new(0.0, y0 + list, w, 60.0 * dp), DIM);
         }
-        let own = self.loader.library().map(|l| l.join("downloads"));
 
         // Newest first, like Mihon.
         for (i, (c, chapter)) in manga.chapters.iter().enumerate().rev().enumerate() {
@@ -2202,42 +2367,7 @@ impl App {
             if chapter.url.is_none() {
                 continue;
             }
-            // State of the download, for chapters of a site.
-            let (cx, cy) = (w - 36.0 * dp, y + row / 2.0);
-            let mine = |f: &PathBuf| own.as_ref().is_some_and(|o| f.starts_with(o));
-            let cmd = match (self.downloads.get(&chapter.path), &chapter.file) {
-                (Some((_, 0)), _) => {
-                    p.ring(cx, cy, 11.0 * dp, 2.0 * dp, LINE, 1.0);
-                    p.icon(Icon::Waiting, cx, cy, 16.0 * dp, DIM);
-                    Cmd::StopDownload(m, c)
-                }
-                (Some((n, all)), _) => {
-                    p.ring(cx, cy, 11.0 * dp, 2.0 * dp, LINE, 1.0);
-                    p.ring(cx, cy, 11.0 * dp, 2.0 * dp, PRIMARY, *n as f32 / *all as f32);
-                    p.icon(Icon::ArrowDown, cx, cy, 14.0 * dp, PRIMARY);
-                    Cmd::StopDownload(m, c)
-                }
-                (_, None) => {
-                    p.ring(cx, cy, 11.0 * dp, 1.8 * dp, detail_ink, 1.0);
-                    p.icon(Icon::ArrowDown, cx, cy, 15.0 * dp, detail_ink);
-                    Cmd::Download(m, c)
-                }
-                // Files of other apps are not this one's to delete.
-                (_, Some(f)) if !mine(f) => {
-                    p.icon(Icon::Downloaded, cx, cy, 24.0 * dp, FAINT);
-                    Cmd::Nothing
-                }
-                _ if self.doomed.as_ref() == Some(&chapter.path) => {
-                    p.circle(cx, cy, 16.0 * dp, ERROR);
-                    p.icon(Icon::Delete, cx, cy, 20.0 * dp, BLACK);
-                    Cmd::Delete(m, c)
-                }
-                _ => {
-                    p.icon(Icon::Downloaded, cx, cy, 24.0 * dp, detail_ink);
-                    Cmd::Delete(m, c)
-                }
-            };
-            self.hits.push((Rect::new(cx - 28.0 * dp, y, 56.0 * dp, row), cmd, None));
+            self.download_state(p, m, c, Rect::new(w - 64.0 * dp, y, 56.0 * dp, row), detail_ink);
         }
 
         // Mihon's floating button.
@@ -2271,6 +2401,204 @@ impl App {
         }
         if manga.online.is_some() {
             self.actions(p, &[(Icon::Refresh, Cmd::LookAgain(m))]);
+        }
+    }
+
+    /// The download button of a site's chapter, drawn in the middle of `r`.
+    fn download_state(&mut self, p: &mut Painter, m: usize, c: usize, r: Rect, ink: u32) {
+        let dp = self.dp;
+        let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        let chapter = &self.library[m].chapters[c];
+        let own = self.loader.library().map(|l| l.join("downloads"));
+        let mine = |f: &PathBuf| own.as_ref().is_some_and(|o| f.starts_with(o));
+        let cmd = match (self.downloads.get(&chapter.path), &chapter.file) {
+            (Some((_, 0)), _) => {
+                p.ring(cx, cy, 11.0 * dp, 2.0 * dp, LINE, 1.0);
+                let icon = if self.store.paused { Icon::Pause } else { Icon::Waiting };
+                p.icon(icon, cx, cy, 16.0 * dp, DIM);
+                Cmd::StopDownload(m, c)
+            }
+            (Some((n, all)), _) => {
+                p.ring(cx, cy, 11.0 * dp, 2.0 * dp, LINE, 1.0);
+                p.ring(cx, cy, 11.0 * dp, 2.0 * dp, PRIMARY, *n as f32 / *all as f32);
+                p.icon(Icon::ArrowDown, cx, cy, 14.0 * dp, PRIMARY);
+                Cmd::StopDownload(m, c)
+            }
+            (_, None) => {
+                p.ring(cx, cy, 11.0 * dp, 1.8 * dp, ink, 1.0);
+                p.icon(Icon::ArrowDown, cx, cy, 15.0 * dp, ink);
+                Cmd::Download(m, c)
+            }
+            // Files of other apps are not this one's to delete.
+            (_, Some(f)) if !mine(f) => {
+                p.icon(Icon::Downloaded, cx, cy, 24.0 * dp, FAINT);
+                Cmd::Nothing
+            }
+            _ if self.doomed.as_ref() == Some(&chapter.path) => {
+                p.circle(cx, cy, 16.0 * dp, ERROR);
+                p.icon(Icon::Delete, cx, cy, 20.0 * dp, BLACK);
+                Cmd::Delete(m, c)
+            }
+            _ => {
+                p.icon(Icon::Downloaded, cx, cy, 24.0 * dp, ink);
+                Cmd::Delete(m, c)
+            }
+        };
+        self.hits.push((r, cmd, None));
+    }
+
+    /// Chapters found by looking for news, newest first.
+    fn updates(&self) -> Vec<(u64, usize, usize)> {
+        let mut items = Vec::new();
+        for (m, manga) in self.library.iter().enumerate() {
+            if manga.online.as_ref().is_some_and(|o| o.kept) {
+                items.extend(manga.chapters.iter().enumerate().filter(|(_, c)| c.found > 0).map(|(c, ch)| (ch.found, m, c)));
+            }
+        }
+        items.sort_by(|a, b| b.cmp(a));
+        items.truncate(300);
+        items
+    }
+
+    fn draw_updates(&mut self, p: &mut Painter) {
+        let dp = self.dp;
+        let (l, top, end) = (self.left, self.top + 64.0 * dp, self.tabs_top());
+        let (row, head) = (80.0 * dp, 44.0 * dp);
+        let items = self.updates();
+        let now = unix_now();
+        let last = self.store.shelf.titles.iter().map(|t| t.checked).max().unwrap_or(0);
+        let state = match (self.refreshing, last) {
+            (n, _) if n > 0 => format!("Looking for new chapters of {n} titles…"),
+            (_, 0) => "Not looked for new chapters yet".into(),
+            (_, t) => format!("Last looked for new chapters: {}", ago(now.saturating_sub(t)).to_lowercase()),
+        };
+        if items.is_empty() {
+            self.empty(p, &["No recent updates.", "New chapters of titles in your", "library will show up here."]);
+        }
+        // Rows grouped under the day they were found, under a line about the last look.
+        let mut lines: Vec<(Option<String>, f32)> = Vec::new();
+        let mut group = None;
+        let mut y = 40.0 * dp;
+        for (t, ..) in &items {
+            let label = when(now.saturating_sub(*t));
+            if group.as_ref() != Some(&label) {
+                lines.push((Some(label.clone()), y));
+                y += head;
+                group = Some(label);
+            }
+            lines.push((None, y));
+            y += row;
+        }
+        let s = &mut self.scroll[6];
+        s.max = (y + 8.0 * dp - (end - top)).max(0.0);
+        s.by(0.0);
+        let scroll = s.y;
+        let state = p.fonts.fit(&state, 13.0 * dp, self.w - l - 32.0 * dp);
+        p.text(&state, 13.0 * dp, l + 16.0 * dp, top + 26.0 * dp - scroll, FAINT);
+        let mut items = items.into_iter();
+        for (label, at) in lines {
+            let y = top + at - scroll;
+            if let Some(label) = label {
+                if y + head > top && y < end {
+                    p.fonts.bold = true;
+                    p.text(&label, 14.0 * dp, l + 16.0 * dp, y + 28.0 * dp, DIM);
+                    p.fonts.bold = false;
+                }
+                continue;
+            }
+            let Some((_, m, c)) = items.next() else { break };
+            if y + row < top || y > end {
+                continue;
+            }
+            let manga = &self.library[m];
+            let chapter = &manga.chapters[c];
+            let g = self.store.progress(&key(&chapter.path));
+            let (ink, detail) = if g.read { (READ, READ) } else { (TEXT, DIM) };
+            let cover = Rect::new(l + 16.0 * dp, y + 8.0 * dp, 43.0 * dp, 64.0 * dp);
+            self.cover(p, &manga.path, cover, 6.0 * dp);
+            let (x, width) = (l + 75.0 * dp, self.w - l - 75.0 * dp - 64.0 * dp);
+            p.fonts.bold = true;
+            let title = p.fonts.fit(&manga.title, 15.0 * dp, width);
+            p.text(&title, 15.0 * dp, x, y + 33.0 * dp, ink);
+            p.fonts.bold = false;
+            let mut cx = x;
+            if !g.read {
+                p.circle(cx + 4.0 * dp, y + 50.0 * dp, 4.0 * dp, PRIMARY);
+                cx += 14.0 * dp;
+            }
+            let name = match g {
+                Progress { read: false, page, total, .. } if page > 0 && total > 0 => format!("{}  ·  Page {} of {total}", chapter.name, page + 1),
+                _ => chapter.name.clone(),
+            };
+            let name = p.fonts.fit(&name, 13.0 * dp, width - (cx - x));
+            p.text(&name, 13.0 * dp, cx, y + 55.0 * dp, detail);
+            self.hits.push((Rect::new(l, y, self.w - l, row), Cmd::Read(m, c), Some(Cmd::Open(m))));
+            self.hits.push((cover, Cmd::Open(m), None));
+            self.download_state(p, m, c, Rect::new(self.w - 64.0 * dp, y, 56.0 * dp, row), detail);
+        }
+        self.bar(p, "Updates", false);
+        self.actions(p, &[(Icon::Refresh, Cmd::Rescan)]);
+    }
+
+    fn draw_downloads(&mut self, p: &mut Painter) {
+        let dp = self.dp;
+        let (top, row) = (self.top + 64.0 * dp, 76.0 * dp);
+        let queue = self.store.queue.clone();
+        if queue.is_empty() {
+            self.empty(p, &["No downloads."]);
+        }
+        let s = &mut self.scroll[4];
+        s.max = (queue.len() as f32 * row + 88.0 * dp - (self.h - self.bottom - top)).max(0.0);
+        s.by(0.0);
+        let scroll = s.y;
+        for (i, d) in queue.iter().enumerate() {
+            let y = top + i as f32 * row - scroll;
+            if y + row < top || y > self.h {
+                continue;
+            }
+            // The chapter's own name where the library still has it.
+            let chapter = self.library.iter().flat_map(|m| &m.chapters).find(|c| c.path == d.id);
+            let name = chapter.map_or(d.name.as_str(), |c| c.name.as_str());
+            let width = self.w - 88.0 * dp;
+            p.fonts.bold = true;
+            let title = p.fonts.fit(&d.title, 15.0 * dp, width);
+            p.text(&title, 15.0 * dp, 16.0 * dp, y + 24.0 * dp, TEXT);
+            p.fonts.bold = false;
+            let (done, all) = self.downloads.get(&d.id).copied().unwrap_or((0, 0));
+            let state = match (self.store.paused, all) {
+                (true, _) => "Paused".to_string(),
+                (_, 0) => "Waiting".into(),
+                _ => format!("{done} of {all} pages"),
+            };
+            let line = p.fonts.fit(&format!("{name}  ·  {state}"), 13.0 * dp, width);
+            p.text(&line, 13.0 * dp, 16.0 * dp, y + 44.0 * dp, DIM);
+            let track = Rect::new(16.0 * dp, y + 56.0 * dp, width, 4.0 * dp);
+            p.round_rect(track, 2.0 * dp, LINE);
+            if all > 0 && done > 0 {
+                p.round_rect(Rect { w: track.w * done as f32 / all as f32, ..track }, 2.0 * dp, PRIMARY);
+            }
+            self.icon_button(p, self.w - 36.0 * dp, y + row / 2.0, Icon::Close, DIM, Cmd::Unqueue(i));
+        }
+        if !queue.is_empty() {
+            // A floating button to pause and go on, as in Mihon.
+            let (icon, label) = if self.store.paused { (Icon::Play, "Resume") } else { (Icon::Pause, "Pause") };
+            p.fonts.bold = true;
+            let fw = p.fonts.width(label, 15.0 * dp) + 68.0 * dp;
+            let r = Rect::new(self.w - 16.0 * dp - fw, self.h - self.bottom - 72.0 * dp, fw, 56.0 * dp);
+            p.round_rect(Rect { y: r.y + 2.0 * dp, ..r }, 16.0 * dp, SHADOW);
+            p.round_rect(r, 16.0 * dp, PRIMARY_BOX);
+            p.icon(icon, r.x + 30.0 * dp, r.y + r.h / 2.0, 24.0 * dp, ON_PRIMARY_BOX);
+            p.text(label, 15.0 * dp, r.x + 50.0 * dp, r.y + 33.0 * dp, ON_PRIMARY_BOX);
+            p.fonts.bold = false;
+            self.hits.push((r, Cmd::PauseDownloads, None));
+        }
+        let title = match queue.len() {
+            0 => "Downloads".to_string(),
+            n => format!("Downloads ({n})"),
+        };
+        self.bar(p, &title, true);
+        if !queue.is_empty() {
+            self.actions(p, &[(Icon::Delete, Cmd::ClearDownloads)]);
         }
     }
 
@@ -2459,11 +2787,18 @@ impl App {
             (_, 0) => found,
             (_, n) => format!("Asking about {n} titles…"),
         };
-        let downloads = match (self.downloads.len(), self.loader.library()) {
+        let downloads = match (self.store.queue.len(), self.loader.library()) {
             (_, None) => "Not possible here".into(),
             (0, Some(l)) => format!("Kept in {}", l.join("downloads").display()),
+            (n, _) if self.store.paused => format!("{} waiting, paused", chapters(n)),
             (n, _) => format!("{} left", chapters(n)),
         };
+        let every = match self.store.check_hours {
+            0 => "Off".to_string(),
+            168 => "Once a week".into(),
+            h => format!("Every {h} hours"),
+        };
+        let fetch = if self.store.fetch_new { "On" } else { "Off" };
         let categories = match self.store.categories.len() {
             0 => "None yet, tap to add".into(),
             _ => self.store.categories.join(", "),
@@ -2474,14 +2809,16 @@ impl App {
             (Icon::Label, "Categories".into(), categories, Cmd::Categories),
             (Icon::Restore, "Import from Mihon".into(), "Online titles, reading progress and categories".into(), Cmd::Backups),
             (Icon::Refresh, "Refresh library".into(), state, Cmd::Rescan),
-            (Icon::Download, "Downloads".into(), downloads, Cmd::Nothing),
+            (Icon::Download, "Download queue".into(), downloads, Cmd::Downloads),
+            (Icon::Update, "Look for new chapters".into(), every, Cmd::CheckEvery),
+            (Icon::Downloaded, "Download new chapters".into(), fetch.into(), Cmd::FetchNew),
             (Icon::Folder, "Folders".into(), if folders.is_empty() { "None found".into() } else { folders }, folder),
             (Icon::Storage, "Unsupported files".into(), format!("{} skipped (PDF, MOBI, AVIF)", self.skipped), Cmd::Nothing),
             (Icon::Info, "About".into(), "Based on Mihon (Apache 2.0). Not affiliated.".into(), Cmd::Nothing),
         ];
         if self.desktop {
             let keys = "Arrows or Space: pages · M: menu · V: reading mode · D: two pages · Ctrl+F: search · F11: full screen · Esc: back";
-            rows.insert(8, (Icon::Keyboard, "Keyboard".into(), keys.into(), Cmd::Nothing));
+            rows.insert(10, (Icon::Keyboard, "Keyboard".into(), keys.into(), Cmd::Nothing));
         }
         let (row, logo) = (72.0 * dp, 160.0 * dp);
         let top = self.top;

@@ -271,6 +271,7 @@ impl Backup {
                 url: site.address(&c.url),
                 name: c.name.clone(),
                 group: c.group.clone(),
+                found: 0,
             });
             t.chapters = chapters.collect();
             titles.push(t);

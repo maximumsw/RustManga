@@ -56,7 +56,9 @@ impl Internet {
             let mut next = self.next.lock().unwrap();
             let slot = next.entry(host(url).to_string()).or_insert_with(Instant::now);
             let at = (*slot).max(Instant::now());
-            *slot = at + PAUSE;
+            // As slow as the site's Mihon extension asks for.
+            let pause = if host(url) == "weebcentral.com" { Duration::from_secs(2) } else { PAUSE };
+            *slot = at + pause;
             at
         };
         std::thread::sleep(at.saturating_duration_since(Instant::now()));

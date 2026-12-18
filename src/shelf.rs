@@ -38,7 +38,8 @@ impl Shelf {
 
 fn read(v: &Value) -> Option<Title> {
     let text = |v: &Value| v.as_str().unwrap_or("").to_string();
-    let chapter = |c: &Value| Entry { url: text(&c[0]), name: text(&c[1]), group: text(&c[2]) };
+    let chapter =
+        |c: &Value| Entry { url: text(&c[0]), name: text(&c[1]), group: text(&c[2]), found: c[3].as_u64().unwrap_or(0) };
     Some(Title {
         site: Site::by_domain(v["site"].as_str()?)?,
         url: v["url"].as_str()?.to_string(),
@@ -51,7 +52,11 @@ fn read(v: &Value) -> Option<Title> {
 }
 
 fn write(t: &Title) -> Value {
-    let chapters: Vec<Value> = t.chapters.iter().map(|c| json!([c.url, c.name, c.group])).collect();
+    let chapter = |c: &Entry| match c.found {
+        0 => json!([c.url, c.name, c.group]),
+        f => json!([c.url, c.name, c.group, f]),
+    };
+    let chapters: Vec<Value> = t.chapters.iter().map(chapter).collect();
     json!({
         "site": t.site.domain(), "url": t.url, "name": t.name, "cover": t.cover,
         "about": t.about, "checked": t.checked, "chapters": chapters,
@@ -66,7 +71,8 @@ mod tests {
     fn survives_a_restart() {
         let file = std::env::temp_dir().join(format!("rustmanga-shelf-{}.json", std::process::id()));
         let mut t = Title::new(Site::Zenko, "/titles/1", "Назва \"у лапках\"", "https://a/b");
-        t.chapters.push(Entry { url: "/titles/1/2".into(), name: "Розділ 1".into(), group: "Т".into() });
+        t.chapters.push(Entry { url: "/titles/1/2".into(), name: "Розділ 1".into(), group: "Т".into(), found: 0 });
+        t.chapters.push(Entry { url: "/titles/1/3".into(), name: "Розділ 2".into(), group: "".into(), found: 9 });
         t.checked = 5;
         let shelf = Shelf { file: Some(file.clone()), titles: vec![t.clone()] };
         shelf.save();

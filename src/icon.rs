@@ -57,6 +57,8 @@ icons! {
     Update = "update",
     Stop = "stop_circle",
     Book = "auto_stories",
+    Pause = "pause",
+    NewReleases = "new_releases",
 }
 
 static DATA: &[u8] = include_bytes!("../assets/icons.bin");

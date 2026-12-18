@@ -543,7 +543,7 @@ fn online_titles() {
     let mut title = rustmanga::source::Title::new(Site::Zenko, "/titles/7", "Гамма", "");
     for (url, group) in [("/a", "Інші"), ("/b", "Т"), ("/c", "Т")] {
         let name = format!("Том 1 Розділ {}", if url == "/c" { 2 } else { 1 });
-        title.chapters.push(rustmanga::source::Entry { url: url.into(), name, group: group.into() });
+        title.chapters.push(rustmanga::source::Entry { url: url.into(), name, group: group.into(), found: 0 });
     }
     let joined = library::join(&scan(), &[title], None, &Default::default()).0;
     let gamma = joined.iter().find(|m| m.title == "Гамма").unwrap();
@@ -665,4 +665,50 @@ fn backups_bring_online_titles() {
     let state = d.state(&t);
     assert!(state.contains("\t1\t") && state.contains("online:zenko.online/titles/7/10"), "{state}");
     assert!(!state.contains("titles/7/20"), "{state}");
+}
+
+#[test]
+fn updates_and_the_download_queue() {
+    let t = fixture("updates");
+    let web = FakeWeb::default();
+    let mut d = Driver::online(&t, web.clone());
+    let count = |d: &mut Driver, prefix: &str| {
+        d.app.render();
+        d.app.targets().iter().filter(|t| t.0.starts_with(prefix)).count()
+    };
+    d.press("Tab(Browse)");
+    d.press("Site(Zenko)");
+    d.press("Result(0)");
+    d.press_like(|c| c.starts_with("Keep("));
+    assert!(d.app.back() && d.app.back() && d.app.back());
+    d.settle();
+    d.press("Tab(Updates)");
+    assert_eq!(count(&mut d, "Read("), 0, "what came with the title is not news");
+
+    // New chapters are downloaded as they are found, if the user wants.
+    d.press("Tab(More)");
+    d.app.key(Key::End);
+    d.press("FetchNew");
+    web.more.store(true, Ordering::Relaxed);
+    d.press("Tab(Updates)");
+    d.press("Rescan");
+    assert_eq!(count(&mut d, "Read("), 1);
+    let own = t.0.join("own/downloads/Zenko (UK)/Гамма");
+    let hash = |c: &str| Site::Zenko.hashes("/titles/7", c).remove(0);
+    assert!(own.join(format!("Т_Том 1 Розділ 3_{}.cbz", hash("/titles/7/30"))).is_file());
+
+    // A paused queue waits through a restart, and goes on when asked.
+    d.app.save();
+    let name = format!("Т_Том 1 Розділ 2_{}", hash("/titles/7/20"));
+    let line = format!("paused\t1\ndl\tzenko.online\t/titles/7/20\tГамма\t{name}\tonline:zenko.online/titles/7/20\n");
+    fs::OpenOptions::new().append(true).open(t.0.join("private/state.tsv")).unwrap().write_all(line.as_bytes()).unwrap();
+    let mut d = Driver::online(&t, web.clone());
+    d.press("Tab(More)");
+    d.press("Downloads");
+    assert_eq!(count(&mut d, "Unqueue("), 1);
+    assert!(!own.join(format!("{name}.cbz")).exists());
+    d.press("PauseDownloads");
+    assert!(own.join(format!("{name}.cbz")).is_file());
+    assert_eq!(count(&mut d, "Unqueue("), 0);
+    assert!(!d.state(&t).contains("\ndl\t"), "{}", d.state(&t));
 }
