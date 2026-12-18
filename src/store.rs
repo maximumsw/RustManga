@@ -181,6 +181,10 @@ pub struct Store {
     pub version: String,
     /// Whether nothing was stored yet: the app is new here.
     pub fresh: bool,
+    /// Whether new versions of the app are looked for by themselves, and
+    /// when that was last done.
+    pub auto_update: bool,
+    pub update_checked: u64,
     /// Domains of the sites shown in Browse; `None` until the user picks,
     /// which shows the sites built in.
     installed: Option<BTreeSet<String>>,
@@ -235,6 +239,8 @@ impl Store {
             seen: 0,
             version: String::new(),
             fresh: false,
+            auto_update: true,
+            update_checked: 0,
             installed: None,
             repos: Vec::new(),
             unread_lists: Vec::new(),
@@ -262,6 +268,8 @@ impl Store {
                 ["paused", v] => s.paused = v == "1",
                 ["seen", v] => s.seen = v.parse().unwrap_or(0),
                 ["version", v] => s.version = v.into(),
+                ["autoupdate", v] => s.auto_update = v == "1",
+                ["updatechecked", v] => s.update_checked = v.parse().unwrap_or(0),
                 ["sites", picked] => {
                     let set = s.installed.get_or_insert_with(BTreeSet::new);
                     set.extend(picked.split(' ').filter(|d| !d.is_empty()).map(str::to_string));
@@ -486,6 +494,7 @@ impl Store {
         if !self.version.is_empty() && !self.version.contains(['\t', '\n']) {
             out += &format!("version\t{}\n", self.version);
         }
+        out += &format!("autoupdate\t{}\nupdatechecked\t{}\n", self.auto_update as u8, self.update_checked);
         out += &format!("look\t{}\n", self.look.code());
         out += &format!("delafter\t{}\nahead\t{}\nchview\t{}\n", self.delete_after, self.ahead, self.chapter_view);
         for k in self.bookmarks.iter().filter(|k| plain(k)) {

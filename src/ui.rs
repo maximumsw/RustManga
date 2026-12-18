@@ -141,6 +141,90 @@ fn clipboard(app: &AndroidApp) -> Option<String> {
     .flatten()
 }
 
+const APK: &str = "application/vnd.android.package-archive";
+
+/// Opens an address, or content, with whatever app handles it.
+fn view(env: &mut JNIEnv, activity: &JObject, uri: &JObject, mime: Option<&str>) -> jni::errors::Result<()> {
+    let action = env.new_string("android.intent.action.VIEW")?;
+    let intent = env.new_object("android/content/Intent", "(Ljava/lang/String;)V", &[JValue::Object(&action)])?;
+    if let Some(mime) = mime {
+        let mime = env.new_string(mime)?;
+        env.call_method(
+            &intent,
+            "setDataAndType",
+            "(Landroid/net/Uri;Ljava/lang/String;)Landroid/content/Intent;",
+            &[JValue::Object(uri), JValue::Object(&mime)],
+        )?;
+    } else {
+        env.call_method(&intent, "setData", "(Landroid/net/Uri;)Landroid/content/Intent;", &[JValue::Object(uri)])?;
+    }
+    // FLAG_GRANT_READ_URI_PERMISSION | FLAG_ACTIVITY_NEW_TASK
+    env.call_method(&intent, "addFlags", "(I)Landroid/content/Intent;", &[JValue::Int(0x1000_0001)])?;
+    env.call_method(activity, "startActivity", "(Landroid/content/Intent;)V", &[JValue::Object(&intent)])?;
+    Ok(())
+}
+
+fn open_page(app: &AndroidApp, url: &str) -> bool {
+    java(app, |env, activity| {
+        let url = env.new_string(url)?;
+        let uri = env
+            .call_static_method("android/net/Uri", "parse", "(Ljava/lang/String;)Landroid/net/Uri;", &[JValue::Object(&url)])?
+            .l()?;
+        view(env, activity, &uri, None)
+    })
+    .is_some()
+}
+
+/// Copies a downloaded package to Downloads, where the installer may read
+/// it, and opens Android's dialog that installs it. Earlier copies go.
+fn install(app: &AndroidApp, file: &std::path::Path) -> bool {
+    let Ok(data) = std::fs::read(file) else { return false };
+    java(app, |env, activity| {
+        let resolver = env.call_method(activity, "getContentResolver", "()Landroid/content/ContentResolver;", &[])?.l()?;
+        let downloads = env
+            .get_static_field("android/provider/MediaStore$Downloads", "EXTERNAL_CONTENT_URI", "Landroid/net/Uri;")?
+            .l()?;
+        let old = env.new_string("_display_name LIKE 'RustManga-update%'")?;
+        let none = JObject::null();
+        let _ = env.call_method(
+            &resolver,
+            "delete",
+            "(Landroid/net/Uri;Ljava/lang/String;[Ljava/lang/String;)I",
+            &[JValue::Object(&downloads), JValue::Object(&old), JValue::Object(&none)],
+        );
+        if env.exception_check()? {
+            env.exception_clear()?;
+        }
+        let values = env.new_object("android/content/ContentValues", "()V", &[])?;
+        for (k, v) in [("_display_name", "RustManga-update.apk"), ("mime_type", APK)] {
+            let (k, v) = (env.new_string(k)?, env.new_string(v)?);
+            env.call_method(&values, "put", "(Ljava/lang/String;Ljava/lang/String;)V", &[JValue::Object(&k), JValue::Object(&v)])?;
+        }
+        let uri = env
+            .call_method(
+                &resolver,
+                "insert",
+                "(Landroid/net/Uri;Landroid/content/ContentValues;)Landroid/net/Uri;",
+                &[JValue::Object(&downloads), JValue::Object(&values)],
+            )?
+            .l()?;
+        if uri.is_null() {
+            return Err(jni::errors::Error::NullPtr("insert"));
+        }
+        let out = env
+            .call_method(&resolver, "openOutputStream", "(Landroid/net/Uri;)Ljava/io/OutputStream;", &[JValue::Object(&uri)])?
+            .l()?;
+        for part in data.chunks(1 << 20) {
+            let bytes = env.byte_array_from_slice(part)?;
+            env.call_method(&out, "write", "([B)V", &[JValue::Object(&bytes)])?;
+            env.delete_local_ref(bytes)?;
+        }
+        env.call_method(&out, "close", "()V", &[])?;
+        view(env, activity, &uri, Some(APK))
+    })
+    .is_some()
+}
+
 fn perform(android: &AndroidApp, app: &mut App) {
     for action in std::mem::take(&mut app.actions) {
         match action {
@@ -154,8 +238,19 @@ fn perform(android: &AndroidApp, app: &mut App) {
                 Some(text) if !text.trim().is_empty() => app.text(text.split_whitespace().collect::<Vec<_>>().join(" ").as_str()),
                 _ => app.say("Nothing to paste"),
             },
-            // Android finds the library and the backups by itself.
-            Action::ChooseFolder | Action::ChooseBackup => {}
+            Action::Install(file) => {
+                if !install(android, &file) {
+                    app.say("Cannot open the installer");
+                }
+            }
+            Action::Open(url) => {
+                if !open_page(android, url) {
+                    app.say("No browser found");
+                }
+            }
+            // Android finds the library and the backups by itself; an
+            // update installs as a new start.
+            Action::ChooseFolder | Action::ChooseBackup | Action::Restart => {}
             Action::KeepScreenOn(on) => {
                 let flag = WindowManagerFlags::KEEP_SCREEN_ON;
                 let none = WindowManagerFlags::empty();

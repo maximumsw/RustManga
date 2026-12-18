@@ -10,6 +10,7 @@ use crate::paint::*;
 use crate::reader::{Reader, Step};
 use crate::source::{Found, Site, Title};
 use crate::store::{Mode, Progress, Store};
+use crate::update;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -129,6 +130,13 @@ enum Cmd {
     Changes,
     /// Closes the news.
     GotIt,
+    /// Shows the new version, or looks for one.
+    Updates,
+    AutoUpdate,
+    GetUpdate,
+    /// Opens Android's installer again, or restarts the program.
+    InstallUpdate,
+    ReleasePage,
     /// Asks for the clipboard's text, or offers to (a long press on a text field).
     Paste,
     PasteMenu,
@@ -210,6 +218,19 @@ enum Panel {
     DownloadSettings,
     /// What changed, by version, newest first.
     News(News, Vec<(String, Vec<String>)>),
+    /// A new version of the app.
+    Update,
+}
+
+/// Where getting a new version of the app stands.
+#[derive(Clone, PartialEq, Debug)]
+enum Updating {
+    Idle,
+    Checking,
+    Getting,
+    /// In place; on Android, the package waiting to be installed.
+    Ready(Option<PathBuf>),
+    Failed(String),
 }
 
 /// Why the changes are shown, as Mihon does after an update.
@@ -305,7 +326,7 @@ struct Opening {
 }
 
 /// Things only the platform can do.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub enum Action {
     AskPermission,
     ChooseFolder,
@@ -313,6 +334,12 @@ pub enum Action {
     KeepScreenOn(bool),
     /// Types what the clipboard holds, through `App::text`.
     Paste,
+    /// Shows Android's dialog that installs this package.
+    Install(PathBuf),
+    /// Starts the program again, after it was replaced.
+    Restart,
+    /// Opens a web page in the browser.
+    Open(&'static str),
 }
 
 /// Keyboard commands, named after what they usually do.
@@ -430,6 +457,11 @@ pub struct App {
     to_delete: Vec<PathBuf>,
     /// Covers that have been asked for.
     awaited: HashSet<PathBuf>,
+    /// A newer version of the app, once found.
+    release: Option<update::Release>,
+    updating: Updating,
+    /// Whether the new version was shown without being asked for.
+    update_offered: bool,
     store: Store,
     loader: Loader,
     fonts: Fonts,
@@ -503,6 +535,9 @@ impl App {
             last_down: (0.0, 0.0),
             to_delete: Vec::new(),
             awaited: HashSet::new(),
+            release: None,
+            updating: Updating::Idle,
+            update_offered: false,
             store,
             loader,
             fonts: Fonts::load(),
@@ -601,6 +636,16 @@ impl App {
         self.scanned && covers && online && self.reader.as_ref().is_none_or(|r| !r.loading())
     }
 
+    fn update_detail(&self) -> String {
+        match (&self.updating, &self.release) {
+            (Updating::Checking, _) => "Looking for a new version…".into(),
+            (Updating::Getting, _) => "Downloading…".into(),
+            (Updating::Ready(_), Some(r)) => format!("Version {} is downloaded", r.version),
+            (_, Some(r)) => format!("Version {} is out, tap to update", r.version),
+            _ => "Tap to look for a new version".into(),
+        }
+    }
+
     pub fn say(&mut self, text: impl Into<String>) {
         self.message = Some((text.into(), self.now + 2.5));
     }
@@ -646,6 +691,8 @@ impl App {
                 }
                 Done::Download(id, file) => self.downloaded(id, file),
                 Done::Repo(url, text) => self.list_found(&url, text),
+                Done::Update(asked, found) => self.update_found(asked, found),
+                Done::Updated(result) => self.update_got(result),
                 Done::Cover(path, b) => {
                     self.awaited.remove(&path);
                     self.covers.insert(path, b);
@@ -660,6 +707,44 @@ impl App {
         changed
     }
 
+    fn update_found(&mut self, asked: bool, found: Result<Option<update::Release>, String>) {
+        self.store.update_checked = unix_now();
+        self.store.touch();
+        self.updating = Updating::Idle;
+        match found {
+            Ok(Some(release)) => {
+                let version = release.version.clone();
+                self.release = Some(release);
+                if asked || (self.panel.is_none() && self.reader.is_none()) {
+                    self.update_offered = true;
+                    self.open_panel(Panel::Update);
+                } else {
+                    self.say(format!("Version {version} is out: see More"));
+                }
+            }
+            Ok(None) => {
+                self.release = None;
+                if asked {
+                    self.say("You have the newest version");
+                }
+            }
+            Err(e) if asked => self.say(e),
+            Err(_) => {}
+        }
+    }
+
+    fn update_got(&mut self, result: Result<Option<PathBuf>, String>) {
+        match result {
+            Ok(file) => {
+                if let Some(f) = &file {
+                    self.actions.push(Action::Install(f.clone()));
+                }
+                self.updating = Updating::Ready(file);
+            }
+            Err(e) => self.updating = Updating::Failed(e),
+        }
+    }
+
     fn set_library(&mut self, scan: library::Scan) {
         self.local = scan.manga;
         self.bases = scan.bases;
@@ -670,6 +755,11 @@ impl App {
         if !std::mem::replace(&mut self.started, true) {
             self.resume_queue();
             self.check_due();
+            let due = unix_now().saturating_sub(self.store.update_checked) >= 20 * 3600;
+            if self.store.auto_update && due {
+                self.updating = Updating::Checking;
+                self.loader.push(Job::CheckUpdate(false));
+            }
         }
     }
 
@@ -1009,7 +1099,46 @@ impl App {
             Cmd::Download(m, c) => self.download(m, c),
             Cmd::ClosePopup => {}
             Cmd::Changes => self.open_panel(Panel::News(News::All, changes("0"))),
-            Cmd::GotIt => self.panel = None,
+            Cmd::GotIt => {
+                // A new version found while the news were shown comes next.
+                let news = matches!(self.panel, Some(Panel::News(..)));
+                self.panel = None;
+                if news && self.release.is_some() && !std::mem::replace(&mut self.update_offered, true) {
+                    self.open_panel(Panel::Update);
+                }
+            }
+            Cmd::Updates => {
+                if self.release.is_some() {
+                    self.open_panel(Panel::Update);
+                } else if self.updating != Updating::Checking {
+                    self.updating = Updating::Checking;
+                    self.loader.push(Job::CheckUpdate(true));
+                }
+            }
+            Cmd::AutoUpdate => {
+                self.store.auto_update = !self.store.auto_update;
+                self.store.touch();
+                self.store.save();
+            }
+            Cmd::GetUpdate => {
+                match self.release.as_ref().and_then(|r| r.file.clone()) {
+                    Some(url) if !matches!(self.updating, Updating::Getting) => {
+                        self.updating = Updating::Getting;
+                        self.loader.push(Job::GetUpdate(url));
+                    }
+                    Some(_) => {}
+                    None => self.actions.push(Action::Open(update::PAGE)),
+                }
+            }
+            Cmd::InstallUpdate => match &self.updating {
+                Updating::Ready(Some(file)) => self.actions.push(Action::Install(file.clone())),
+                Updating::Ready(None) => {
+                    self.save();
+                    self.actions.push(Action::Restart);
+                }
+                _ => {}
+            },
+            Cmd::ReleasePage => self.actions.push(Action::Open(update::PAGE)),
             Cmd::Paste => self.actions.push(Action::Paste),
             Cmd::PasteMenu => {
                 let (x, y) = self.last_down;
@@ -2440,6 +2569,7 @@ impl App {
             Panel::Downloads => return self.draw_downloads(p),
             Panel::Extensions => return self.draw_extensions(p),
             Panel::News(kind, items) => return self.draw_news(p, *kind, items),
+            Panel::Update => return self.draw_update(p),
             Panel::DownloadSettings => {
                 for (icon, name, value, _) in self.download_rows() {
                     let cmd = match icon {
@@ -2559,21 +2689,60 @@ impl App {
 
     /// What is new, as Mihon shows it after an update.
     fn draw_news(&mut self, p: &mut Painter, kind: News, items: &[(String, Vec<String>)]) {
+        let intro: &[&str] = if kind == News::Welcome {
+            &[
+                "A fast manga reader for your own files and for online sites.",
+                "Your manga folder is only read, never changed. Online sites come from lists of sites: add one in Browse, \"Add sites\".",
+            ]
+        } else {
+            &[]
+        };
+        let buttons: &[(&str, Cmd, bool)] = if kind == News::All { &[] } else { &[("Got it", Cmd::GotIt, true)] };
+        let title = match kind {
+            News::Welcome => "Welcome to RustManga".to_string(),
+            News::Update => format!("What's new in {}", env!("CARGO_PKG_VERSION")),
+            News::All => "Changes".into(),
+        };
+        self.notes_page(p, &title, intro, items, buttons);
+    }
+
+    /// A new version of the app, and what can be done about it.
+    fn draw_update(&mut self, p: &mut Painter) {
+        let Some(release) = self.release.clone() else {
+            return self.notes_page(p, "App updates", &["You have the newest version."], &[], &[]);
+        };
+        let state = match &self.updating {
+            Updating::Getting => format!("Downloading version {}…", release.version),
+            Updating::Ready(Some(_)) => "Downloaded. Confirm the installation in the window Android shows.".into(),
+            Updating::Ready(None) => "Installed. It starts the next time; restart now to use it.".into(),
+            Updating::Failed(e) => format!("The update failed: {e}"),
+            _ if release.file.is_none() => "There is no download for this system: get it from the release page.".into(),
+            _ => format!("Version {} is out; you have {}.", release.version, env!("CARGO_PKG_VERSION")),
+        };
+        let items = [(release.version.clone(), release.notes.clone())];
+        let main = match &self.updating {
+            Updating::Getting => ("Downloading…", Cmd::Nothing),
+            Updating::Ready(Some(_)) => ("Install", Cmd::InstallUpdate),
+            Updating::Ready(None) => ("Restart", Cmd::InstallUpdate),
+            Updating::Failed(_) => ("Release page", Cmd::ReleasePage),
+            _ if release.file.is_none() => ("Release page", Cmd::ReleasePage),
+            _ => ("Update", Cmd::GetUpdate),
+        };
+        let buttons = [("Not now", Cmd::GotIt, false), (main.0, main.1, true)];
+        self.notes_page(p, "App update", &[state.as_str()], &items, &buttons);
+    }
+
+    /// Text that scrolls, by version, with buttons at the bottom.
+    fn notes_page(&mut self, p: &mut Painter, title: &str, intro: &[&str], items: &[(String, Vec<String>)], buttons: &[(&str, Cmd, bool)]) {
         let dp = self.dp;
         let (l, top) = (self.left, self.top + 64.0 * dp);
         let (x, width) = (l + 24.0 * dp, (self.w - l - 48.0 * dp).min(680.0 * dp));
         let (size, gap) = (15.0 * dp, 22.0 * dp);
         // Heading or not, then the line.
         let mut lines: Vec<(u8, String)> = Vec::new();
-        if kind == News::Welcome {
-            let intro = [
-                "A fast manga reader for your own files and for online sites.",
-                "Your manga folder is only read, never changed. Online sites come from lists of sites: add one in Browse, \"Add sites\".",
-            ];
-            for text in intro {
-                lines.extend(p.fonts.wrap(text, size, width, 20).into_iter().map(|l| (0, l)));
-                lines.push((0, String::new()));
-            }
+        for text in intro {
+            lines.extend(p.fonts.wrap(text, size, width, 20).into_iter().map(|l| (0, l)));
+            lines.push((0, String::new()));
         }
         for (version, changes) in items {
             lines.push((1, format!("Version {version}")));
@@ -2584,7 +2753,7 @@ impl App {
             }
             lines.push((0, String::new()));
         }
-        let button = kind != News::All;
+        let button = !buttons.is_empty();
         let bottom = self.h - self.bottom - if button { 88.0 } else { 16.0 } * dp;
         let height = lines.iter().map(|(k, _)| if *k == 1 { 40.0 * dp } else { gap }).sum::<f32>();
         let s = &mut self.scroll[4];
@@ -2613,15 +2782,17 @@ impl App {
         }
         if button {
             p.fill(Rect::new(0.0, bottom, self.w, self.h - bottom), BG);
-            let r = Rect::new(self.w / 2.0 - 80.0 * dp, bottom + 20.0 * dp, 160.0 * dp, 48.0 * dp);
-            self.button(p, r, "Got it", PRIMARY, ON_PRIMARY, Cmd::GotIt);
+            let (bw, space) = (160.0 * dp, 12.0 * dp);
+            let total = buttons.len() as f32 * (bw + space) - space;
+            let mut bx = l + (self.w - l - total) / 2.0;
+            for (text, cmd, primary) in buttons {
+                let r = Rect::new(bx, bottom + 20.0 * dp, bw, 48.0 * dp);
+                let (color, ink) = if *primary { (PRIMARY, ON_PRIMARY) } else { (CARD, PRIMARY) };
+                self.button(p, r, text, color, ink, *cmd);
+                bx += bw + space;
+            }
         }
-        let title = match kind {
-            News::Welcome => "Welcome to RustManga".to_string(),
-            News::Update => format!("What's new in {}", env!("CARGO_PKG_VERSION")),
-            News::All => "Changes".into(),
-        };
-        self.bar(p, &title, true);
+        self.bar(p, title, true);
     }
 
     /// Category tabs below the top bar; returns the height they take.
@@ -3639,11 +3810,13 @@ impl App {
             (Icon::Downloaded, "Downloads".into(), fetch, Cmd::DownloadSettings),
             (Icon::Folder, "Folders".into(), if folders.is_empty() { "None found".into() } else { folders }, folder),
             (Icon::Storage, "Unsupported files".into(), format!("{} skipped (PDF, MOBI, AVIF)", self.skipped), Cmd::Nothing),
+            (Icon::NewReleases, "App updates".into(), self.update_detail(), Cmd::Updates),
+            (Icon::Update, "Look for app updates".into(), if self.store.auto_update { "Once a day, when the app starts" } else { "Off" }.into(), Cmd::AutoUpdate),
             (Icon::Info, format!("About · version {}", env!("CARGO_PKG_VERSION")), "Based on Mihon (Apache 2.0). Not affiliated. Tap for the changes.".into(), Cmd::Changes),
         ];
         if self.desktop {
             let keys = "Arrows or Space: pages · M: menu · V: reading mode · D: two pages · Ctrl+F: search · F11: full screen · Esc: back";
-            rows.insert(11, (Icon::Keyboard, "Keyboard".into(), keys.into(), Cmd::Nothing));
+            rows.insert(13, (Icon::Keyboard, "Keyboard".into(), keys.into(), Cmd::Nothing));
         }
         let (row, logo) = (72.0 * dp, 160.0 * dp);
         let top = self.top;

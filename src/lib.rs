@@ -13,6 +13,7 @@ pub mod reader;
 pub mod shelf;
 pub mod source;
 pub mod store;
+pub mod update;
 pub mod web;
 #[cfg(target_os = "android")]
 mod ui;

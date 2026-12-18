@@ -4,6 +4,7 @@
 use crate::bitmap::Bitmap;
 use crate::library::{self, Manga, Page, Root, Scan};
 use crate::source::{Found, Remote, Site, Title};
+use crate::update::{self, Release};
 use crate::web::{self, Web};
 use std::collections::HashSet;
 use std::fs;
@@ -63,6 +64,10 @@ pub enum Job {
     Download(Download),
     /// A list of sites, by its address.
     Repo(String),
+    /// Looks for a newer version; true when the user asked.
+    CheckUpdate(bool),
+    /// Fetches a new version from this address and puts it in place.
+    GetUpdate(String),
 }
 
 pub struct PageImage {
@@ -85,6 +90,9 @@ pub enum Done {
     Progress(PathBuf, usize, usize),
     Download(PathBuf, Result<PathBuf, String>),
     Repo(String, Result<String, String>),
+    Update(bool, Result<Option<Release>, String>),
+    /// The new version is in place, or, on Android, the package to install.
+    Updated(Result<Option<PathBuf>, String>),
 }
 
 /// Slow servers must not keep local files waiting, nor downloads reading.
@@ -101,7 +109,7 @@ impl Job {
             Job::Page(PageJob { page: Page::Online(_), .. }) => Kind::Net,
             Job::Cover(m) if library::remote_cover(m).is_some() => Kind::Net,
             Job::Scan(_) | Job::Cover(_) | Job::Page(_) => Kind::Disk,
-            Job::Pages(..) | Job::Search(..) | Job::Title(..) | Job::Repo(_) => Kind::Net,
+            Job::Pages(..) | Job::Search(..) | Job::Title(..) | Job::Repo(_) | Job::CheckUpdate(_) | Job::GetUpdate(_) => Kind::Net,
             Job::Download(_) => Kind::Download,
         }
     }
@@ -127,11 +135,14 @@ pub struct Places {
     pub pages: Option<PathBuf>,
     /// Laid out like Mihon's folder, with `downloads` in it.
     pub library: Option<PathBuf>,
+    /// Where a new version of the app is put before it is installed.
+    pub updates: Option<PathBuf>,
 }
 
 impl Places {
     pub fn new(private: Option<&Path>, library: Option<PathBuf>) -> Places {
-        Places { covers: private.map(|p| p.join("covers")), pages: private.map(|p| p.join("pages")), library }
+        let updates = private.map(|p| p.join("update"));
+        Places { covers: private.map(|p| p.join("covers")), pages: private.map(|p| p.join("pages")), library, updates }
     }
 }
 
@@ -321,6 +332,11 @@ fn run(job: Job, shared: &Shared, tx: &Sender<Done>, wake: &dyn Fn()) -> Option<
             let text = web.text(&url, web::Send::Nothing);
             Done::Repo(url, text)
         }
+        Job::CheckUpdate(asked) => {
+            let found = web.text(update::RELEASES, web::Send::Nothing);
+            Done::Update(asked, found.and_then(|j| update::parse(&j, env!("CARGO_PKG_VERSION"), update::wanted())))
+        }
+        Job::GetUpdate(url) => Done::Updated(guarded(|| get_update(shared, &url))),
         Job::Search(n, site, query, page) => Done::Search(n, guarded(|| site.search(web, &query, page))),
         Job::Title(site, url) => {
             let title = guarded(|| site.title(web, &url));
@@ -335,6 +351,22 @@ fn run(job: Job, shared: &Shared, tx: &Sender<Done>, wake: &dyn Fn()) -> Option<
             Done::Download(d.id, file)
         }
     })
+}
+
+/// Downloads a new version. Android installs the package by itself; on a
+/// computer the program is replaced, to start next time.
+fn get_update(shared: &Shared, url: &str) -> Result<Option<PathBuf>, String> {
+    let data = shared.web.fetch(url, web::Send::Nothing, "", &|| false)?;
+    if cfg!(target_os = "android") {
+        let dir = shared.places.updates.as_ref().ok_or("Nowhere to keep the download")?;
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let file = dir.join("RustManga.apk");
+        std::fs::write(&file, data).map_err(|e| e.to_string())?;
+        Ok(Some(file))
+    } else {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        update::replace(&exe, &data).map(|_| None)
+    }
 }
 
 /// A damaged file must not take the app down, even if a decoder panics.

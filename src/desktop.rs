@@ -50,6 +50,14 @@ pub fn run() {
     let store = Store::load(data.as_ref().map(|d| d.join("state.tsv")));
     // A folder given on the command line is used once, without saving it.
     let folder = std::env::args_os().nth(1).map(PathBuf::from).or_else(|| store.folder.clone());
+    // What an update replaced; Windows lets it go once it has stopped.
+    if let Ok(exe) = std::env::current_exe() {
+        std::thread::spawn(move || {
+            crate::update::tidy(&exe);
+            std::thread::sleep(Duration::from_secs(10));
+            crate::update::tidy(&exe);
+        });
+    }
     let waker = events.create_proxy();
     let wake = move || drop(waker.send_event(Wake::Loaded));
     let loader = Loader::new(Places::new(data.as_deref(), data.clone()), Internet::new(), wake);
@@ -67,6 +75,28 @@ pub fn run() {
         eprintln!("{e}");
     }
     desktop.app.save();
+}
+
+/// Starts the program anew, as an update replaced it, and ends this one.
+fn restart() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    if std::process::Command::new(exe).args(std::env::args_os().skip(1)).spawn().is_ok() {
+        std::process::exit(0);
+    }
+}
+
+/// Opens a web page in the usual browser.
+fn open(url: &str) {
+    let mut command = if cfg!(windows) {
+        let mut c = std::process::Command::new("rundll32");
+        c.arg("url.dll,FileProtocolHandler");
+        c
+    } else if cfg!(target_os = "macos") {
+        std::process::Command::new("open")
+    } else {
+        std::process::Command::new("xdg-open")
+    };
+    let _ = command.arg(url).spawn();
 }
 
 fn icon() -> Option<Icon> {
@@ -140,7 +170,9 @@ impl Desktop {
             match action {
                 Action::ChooseFolder => self.choose(false),
                 Action::ChooseBackup => self.choose(true),
-                Action::AskPermission | Action::KeepScreenOn(_) | Action::Paste => {}
+                Action::Restart => restart(),
+                Action::Open(url) => open(url),
+                Action::AskPermission | Action::KeepScreenOn(_) | Action::Paste | Action::Install(_) => {}
             }
         }
         let typing = self.app.typing();

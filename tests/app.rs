@@ -85,6 +85,8 @@ struct FakeWeb {
     offline: Arc<AtomicBool>,
     /// Whether the third chapter is out.
     more: Arc<AtomicBool>,
+    /// Whether a new version of the app is out.
+    release: Arc<AtomicBool>,
 }
 
 impl Web for FakeWeb {
@@ -117,6 +119,16 @@ impl Web for FakeWeb {
             "https://madara.example/wp-admin/admin-ajax.php" => {
                 r#"<div class="page-item-detail"><div class="post-title"><a href="https://madara.example/manga/a/">Альфа</a></div><img data-src="https://madara.example/a-175x238.jpg"></div>"#.into()
             }
+            rustmanga::update::RELEASES if self.release.load(Ordering::Relaxed) => {
+                let asset = |n: &str| format!(r#"{{"name":"RustManga-99.0.0-{n}","browser_download_url":"https://dl.example/{n}"}}"#);
+                format!(
+                    r#"{{"tag_name":"v99.0.0","body":"- Faster\n- Smaller","assets":[{},{},{}]}}"#,
+                    asset("linux-x64.tar.gz"),
+                    asset("windows-x64.zip"),
+                    asset("android.apk")
+                )
+            }
+            rustmanga::update::RELEASES => r#"{"tag_name":"v0.0.1","assets":[]}"#.into(),
             _ => return Err(format!("unexpected request: {url}")),
         };
         Ok(reply.into_bytes())
@@ -1003,4 +1015,49 @@ fn reader_settings() {
     d.press("ReaderSettings");
     d.press("Background");
     assert!(d.state(&t).contains("look\t1 1 0 10 1 1 2 2 0\n"), "{}", d.state(&t));
+}
+
+#[test]
+fn app_updates() {
+    let t = fixture("update");
+    let web = FakeWeb::default();
+    web.release.store(true, Ordering::Relaxed);
+    let mut d = Driver::online(&t, web.clone());
+    // Looked for by itself on the first start, and offered, after the news
+    // or from More.
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        d.settle();
+        d.app.render();
+        if d.app.targets().iter().any(|t| (t.0 == "GetUpdate" || t.0 == "ReleasePage")) {
+            break;
+        }
+        if d.app.targets().iter().any(|t| t.0 == "Tab(More)") {
+            d.press("Tab(More)");
+            d.app.key(Key::End);
+            d.press("Updates");
+        }
+        assert!(Instant::now() < until, "no update offered");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    d.press("GotIt");
+    d.app.render();
+    assert!(!d.app.targets().iter().any(|t| (t.0 == "GetUpdate" || t.0 == "ReleasePage")));
+    // Offered again from More; the daily look can be turned off.
+    d.press("Tab(More)");
+    d.app.key(Key::End);
+    d.press("Updates");
+    d.app.render();
+    assert!(d.app.targets().iter().any(|t| (t.0 == "GetUpdate" || t.0 == "ReleasePage")));
+    d.press("GotIt");
+    d.app.key(Key::End);
+    d.press("AutoUpdate");
+    d.app.save();
+    let state = fs::read_to_string(t.0.join("private/state.tsv")).unwrap();
+    assert!(state.contains("autoupdate\t0\n") && !state.contains("updatechecked\t0\n"), "{state}");
+    // Not looked for again while it is off.
+    let mut d = Driver::online(&t, web);
+    d.settle();
+    d.app.render();
+    assert!(!d.app.targets().iter().any(|t| (t.0 == "GetUpdate" || t.0 == "ReleasePage")));
 }

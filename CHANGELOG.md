@@ -1,5 +1,18 @@
 # Changes
 
+## 0.11.0
+
+- Updates of the app: once a day, when the app starts, it looks for a new
+  version on GitHub and offers it. More, "App updates" looks at once; "Look
+  for app updates" turns the daily look off
+- Android: "Update" downloads the new package and opens Android's install
+  dialog (Android asks once to allow installs from RustManga)
+- Linux and Windows: "Update" downloads the new version and puts it in place
+  of the program; "Restart" starts it
+- What's new: shown once after an update, and a welcome on the first start.
+  More, "About" shows every version's changes
+- Android: asks for the display's highest refresh rate, such as 120 Hz
+
 ## 0.10.2
 
 - Android: asks for the display's highest refresh rate, such as 120 Hz;
