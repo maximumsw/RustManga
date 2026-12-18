@@ -695,7 +695,9 @@ fn updates_and_the_download_queue() {
     // New chapters are downloaded as they are found, if the user wants.
     d.press("Tab(More)");
     d.app.key(Key::End);
+    d.press("DownloadSettings");
     d.press("FetchNew");
+    assert!(d.app.back());
     web.more.store(true, Ordering::Relaxed);
     d.press("Tab(Updates)");
     d.press("Rescan");
@@ -718,6 +720,93 @@ fn updates_and_the_download_queue() {
     assert!(own.join(format!("{name}.cbz")).is_file());
     assert_eq!(count(&mut d, "Unqueue("), 0);
     assert!(!d.state(&t).contains("\ndl\t"), "{}", d.state(&t));
+}
+
+#[test]
+fn chapter_menus_and_downloads() {
+    let t = fixture("chapters");
+    let web = FakeWeb::default();
+    web.more.store(true, Ordering::Relaxed);
+    let mut d = Driver::online(&t, web.clone());
+    let own = t.0.join("own/downloads/Zenko (UK)/Гамма");
+    let file = |n: u32| own.join(format!("Т_Том 1 Розділ {n}_{}.cbz", Site::Zenko.hashes("/titles/7", &format!("/titles/7/{n}0")).remove(0)));
+    let rows = |d: &mut Driver| {
+        d.app.render();
+        d.app.targets().iter().filter(|t| t.0.starts_with("Read(")).count()
+    };
+    d.press("Tab(Browse)");
+    d.press("Site(Zenko)");
+    d.press("Result(0)");
+    d.press_like(|c| c.starts_with("Keep("));
+    assert_eq!(rows(&mut d), 3);
+
+    // Mihon's download menu.
+    d.press_like(|c| c.starts_with("DownloadMenu("));
+    d.press_like(|c| c.starts_with("DownloadNext(") && c.ends_with(", 1)"));
+    d.settle();
+    assert!(file(1).is_file() && !file(2).exists());
+
+    // Only downloaded chapters, then all again; the oldest can come first.
+    d.press("ChapterView");
+    d.press("ChapterFilter(2)");
+    assert!(d.app.back(), "the menu closes first");
+    assert_eq!(rows(&mut d), 1);
+    d.press("ChapterView");
+    d.press("ChapterFilter(2)");
+    d.press("ChapterFilter(8)");
+    d.press("ClosePopup");
+    assert_eq!(rows(&mut d), 3);
+    let top = d.chapter_row(0);
+    assert!(d.app.targets().iter().any(|t| t.0.starts_with("Read(") && t.0.ends_with(", 0)") && t.2 == top), "oldest first");
+    d.press("ChapterView");
+    d.press("ChapterFilter(8)");
+    d.press("ClosePopup");
+
+    // Delete the last read chapter, and download two ahead.
+    assert!(d.app.back() && d.app.back() && d.app.back());
+    d.press("Tab(More)");
+    d.app.key(Key::End);
+    d.press("DownloadSettings");
+    d.press("DeleteAfter");
+    d.press("Ahead");
+    let state = d.state(&t);
+    assert!(state.contains("delafter\t1\n") && state.contains("ahead\t2\n"), "{state}");
+    assert!(d.app.back());
+    d.press("Tab(Library)");
+    d.press_like(|c| c.starts_with("Open("));
+    d.read_row(2);
+    assert!(d.app.is_reading());
+    d.settle();
+    assert!(file(2).is_file() && file(3).is_file(), "downloaded ahead");
+    d.app.key(Key::End);
+    d.settle();
+    assert!(file(1).is_file(), "not while it is open");
+    assert!(d.app.back());
+    d.settle();
+    assert!(!file(1).exists(), "deleted after reading");
+
+    // The chapter menu: a bookmark keeps a chapter from being deleted.
+    let y = d.chapter_row(1);
+    d.app.secondary(100.0, y);
+    d.press_like(|c| c.starts_with("Bookmark("));
+    assert!(d.state(&t).contains("\nbm\t"));
+    d.read_row(1);
+    d.app.key(Key::End);
+    d.settle();
+    assert!(d.app.back());
+    d.settle();
+    assert!(file(2).is_file(), "bookmarked");
+
+    // Mark the ones before as read, and show the unread ones only.
+    let y = d.chapter_row(0);
+    d.app.secondary(100.0, y);
+    d.press_like(|c| c.starts_with("ToggleRead("));
+    d.app.secondary(100.0, y);
+    d.press_like(|c| c.starts_with("ReadBefore("));
+    d.press("ChapterView");
+    d.press("ChapterFilter(1)");
+    d.press("ClosePopup");
+    assert_eq!(rows(&mut d), 0);
 }
 
 #[test]

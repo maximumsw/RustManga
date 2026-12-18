@@ -67,7 +67,6 @@ enum Cmd {
     /// Puts an online title into the library or takes it out.
     Keep(usize),
     Download(usize, usize),
-    DownloadUnread(usize),
     StopDownload(usize, usize),
     /// Deletes a download of this app, after a second tap.
     Delete(usize, usize),
@@ -105,6 +104,27 @@ enum Cmd {
     Taps,
     Dim,
     Volume,
+    /// Shows the ways to download a title's chapters.
+    DownloadMenu(usize),
+    /// Downloads this many of the next unread chapters; `usize::MAX` for all of them.
+    DownloadNext(usize, usize),
+    DownloadAll(usize),
+    /// Shows what can be done with one chapter.
+    ChapterMenu(usize, usize),
+    Bookmark(usize, usize),
+    /// Marks every chapter before this one as read.
+    ReadBefore(usize, usize),
+    /// Deletes a download of this app without asking.
+    DeleteNow(usize, usize),
+    /// Shows which chapters a manga's page lists, and in which order.
+    ChapterView,
+    /// Turns one of the `crate::store::UNREAD`… bits on or off.
+    ChapterFilter(u8),
+    DownloadSettings,
+    DeleteAfter,
+    Ahead,
+    /// Closes the menu that is open.
+    ClosePopup,
     /// Swallows taps on bars that are not buttons.
     Nothing,
 }
@@ -181,6 +201,15 @@ enum Panel {
     /// Address of a list of sites being typed.
     Repo(String),
     Look,
+    DownloadSettings,
+}
+
+/// A small menu over everything else, as Mihon's drop-down menus.
+struct Popup {
+    /// Text, a check mark (`Some(on)`) or none, and what a tap does.
+    items: Vec<(String, Option<bool>, Cmd)>,
+    /// Top right corner.
+    at: (f32, f32),
 }
 
 /// One site, with what it was asked for.
@@ -322,6 +351,11 @@ pub struct App {
     quiet: bool,
     /// The reader's settings are shown over its menu.
     sheet: bool,
+    popup: Option<Popup>,
+    /// Where the last finger or click came down.
+    last_down: (f32, f32),
+    /// Downloads to delete once the reader has left them.
+    to_delete: Vec<PathBuf>,
     /// Covers that have been asked for.
     awaited: HashSet<PathBuf>,
     store: Store,
@@ -393,6 +427,9 @@ impl App {
             next_check: 0,
             quiet: false,
             sheet: false,
+            popup: None,
+            last_down: (0.0, 0.0),
+            to_delete: Vec::new(),
             awaited: HashSet::new(),
             store,
             loader,
@@ -695,8 +732,30 @@ impl App {
         reader.crop = self.store.look.crop;
         reader.gap = if self.store.look.gap { 16.0 * self.dp } else { 0.0 };
         archive::keep_only(manga.chapters[c].file.as_deref());
+        let open = manga.chapters[c].file.clone();
         self.reader = Some(reader);
         self.waiting_tap = None;
+        // Chapters read before go now that they are not open.
+        let (kept, doomed) = std::mem::take(&mut self.to_delete).into_iter().partition(|f| Some(f) == open.as_ref());
+        self.to_delete = kept;
+        self.delete_files(doomed);
+        self.download_ahead(m, c);
+    }
+
+    /// Queues the next chapters of a title in the library, as set in the settings.
+    fn download_ahead(&mut self, m: usize, c: usize) {
+        let ahead = self.store.ahead as usize;
+        if ahead == 0 || !self.library[m].online.as_ref().is_some_and(|o| o.kept) {
+            return;
+        }
+        let next: Vec<usize> = (c + 1..self.library[m].chapters.len())
+            .filter(|i| !self.store.progress(&key(&self.library[m].chapters[*i].path)).read)
+            .take(ahead)
+            .filter(|i| self.can_download(m, *i))
+            .collect();
+        for i in next {
+            self.download(m, i);
+        }
     }
 
     /// Moves to the next or previous chapter in reading order.
@@ -720,6 +779,8 @@ impl App {
         self.reader = None;
         self.loader.next_epoch();
         archive::keep_only(None);
+        let doomed = std::mem::take(&mut self.to_delete);
+        self.delete_files(doomed);
         self.actions.push(Action::KeepScreenOn(false));
         self.store.save();
         self.sort();
@@ -732,8 +793,18 @@ impl App {
         let old = self.store.progress(&k);
         let page = r.shown().min(r.pages.len() - 1);
         let read = old.read || r.finished();
+        let (m, at) = (r.manga, r.chapter);
         if (old.page, old.total, old.read) != (page, r.pages.len(), read) {
             self.store.set_progress(&k, Progress { page, total: r.pages.len(), read, time: unix_now() });
+        }
+        // Mihon's "delete after reading": the last read chapter, or one before it.
+        let n = self.store.delete_after as usize;
+        if read && !old.read && n > 0 && at + 1 >= n {
+            let gone = at + 1 - n;
+            let bookmarked = self.store.bookmarked(&key(&self.library[m].chapters[gone].path));
+            if let Some(file) = self.own_download(m, gone).filter(|f| !bookmarked && !self.to_delete.contains(f)) {
+                self.to_delete.push(file);
+            }
         }
     }
 
@@ -749,7 +820,9 @@ impl App {
         self.hits.clear();
         self.slider = None;
         self.doomed = None;
-        if self.opening.take().is_some() && self.reader.is_none() {
+        if self.popup.take().is_some() {
+            // Only the menu closes.
+        } else if self.opening.take().is_some() && self.reader.is_none() {
             // Only the wait ends.
         } else if self.reader.is_some() && self.sheet {
             self.sheet = false;
@@ -783,6 +856,9 @@ impl App {
     }
 
     fn run(&mut self, cmd: Cmd) {
+        if cmd != Cmd::Nothing {
+            self.popup = None;
+        }
         match cmd {
             Cmd::Nothing => {}
             Cmd::Tab(t) => {
@@ -843,20 +919,108 @@ impl App {
                 self.say(mode.label());
             }
             Cmd::Download(m, c) => self.download(m, c),
-            Cmd::DownloadUnread(m) => {
-                let wanted = |c: &&usize| {
-                    let c = &self.library[m].chapters[**c];
-                    let open = c.file.is_none() && !self.downloads.contains_key(&c.path);
-                    open && c.url.is_some() && !self.store.progress(&key(&c.path)).read
+            Cmd::ClosePopup => {}
+            Cmd::DownloadMenu(m) => {
+                let items = [
+                    ("Next chapter", Cmd::DownloadNext(m, 1)),
+                    ("Next 5 chapters", Cmd::DownloadNext(m, 5)),
+                    ("Next 10 chapters", Cmd::DownloadNext(m, 10)),
+                    ("Next 25 chapters", Cmd::DownloadNext(m, 25)),
+                    ("Unread", Cmd::DownloadNext(m, usize::MAX)),
+                    ("All", Cmd::DownloadAll(m)),
+                ];
+                let items = items.into_iter().map(|(t, c)| (t.to_string(), None, c)).collect();
+                self.popup = Some(Popup { items, at: (self.w - 8.0 * self.dp, self.top + 8.0 * self.dp) });
+            }
+            Cmd::DownloadNext(m, n) => {
+                let wanted: Vec<usize> = (0..self.library[m].chapters.len())
+                    .filter(|c| !self.store.progress(&key(&self.library[m].chapters[*c].path)).read)
+                    .filter(|c| self.can_download(m, *c))
+                    .take(n)
+                    .collect();
+                self.download_some(m, wanted);
+            }
+            Cmd::DownloadAll(m) => {
+                let wanted: Vec<usize> = (0..self.library[m].chapters.len()).filter(|c| self.can_download(m, *c)).collect();
+                self.download_some(m, wanted);
+            }
+            Cmd::ChapterMenu(m, c) => {
+                let chapter = &self.library[m].chapters[c];
+                let k = key(&chapter.path);
+                let read = self.store.progress(&k).read;
+                let mut items = vec![
+                    (if read { "Mark as unread" } else { "Mark as read" }.to_string(), None, Cmd::ToggleRead(m, c)),
+                    (if self.store.bookmarked(&k) { "Remove bookmark" } else { "Bookmark" }.into(), None, Cmd::Bookmark(m, c)),
+                ];
+                if c > 0 {
+                    items.push(("Mark previous as read".into(), None, Cmd::ReadBefore(m, c)));
+                }
+                if self.can_download(m, c) {
+                    items.push(("Download".into(), None, Cmd::Download(m, c)));
+                } else if self.own_download(m, c).is_some() {
+                    items.push(("Delete download".into(), None, Cmd::DeleteNow(m, c)));
+                }
+                let y = self.pointers.first().map_or(self.h / 2.0, |p| p.2).max(self.last_down.1);
+                self.popup = Some(Popup { items, at: (self.w - 16.0 * self.dp, y) });
+            }
+            Cmd::Bookmark(m, c) => {
+                let k = key(&self.library[m].chapters[c].path);
+                let on = !self.store.bookmarked(&k);
+                self.store.set_bookmark(&k, on);
+                self.store.save();
+                self.say(if on { "Bookmarked" } else { "Bookmark removed" });
+            }
+            Cmd::ReadBefore(m, c) => {
+                for i in 0..c {
+                    let k = key(&self.library[m].chapters[i].path);
+                    let old = self.store.progress(&k);
+                    if !old.read {
+                        self.store.set_progress(&k, Progress { read: true, page: 0, ..old });
+                    }
+                }
+                self.store.save();
+                self.say("Previous chapters marked as read");
+            }
+            Cmd::DeleteNow(m, c) => {
+                if let Some(file) = self.own_download(m, c) {
+                    self.delete_files(vec![file]);
+                    self.say("Download deleted");
+                }
+            }
+            Cmd::ChapterView => {
+                let v = self.store.chapter_view;
+                let items = [
+                    ("Unread only", crate::store::UNREAD),
+                    ("Downloaded only", crate::store::SAVED),
+                    ("Bookmarked only", crate::store::MARKED),
+                    ("Oldest first", crate::store::OLDEST_FIRST),
+                ];
+                let items = items.into_iter().map(|(t, bit)| (t.to_string(), Some(v & bit != 0), Cmd::ChapterFilter(bit))).collect();
+                self.popup = Some(Popup { items, at: (self.w - 8.0 * self.dp, self.top + 8.0 * self.dp) });
+            }
+            Cmd::ChapterFilter(bit) => {
+                self.store.chapter_view ^= bit;
+                self.store.touch();
+                self.store.save();
+                // The menu stays, as its marks change.
+                self.run(Cmd::ChapterView);
+            }
+            Cmd::DownloadSettings => self.open_panel(Panel::DownloadSettings),
+            Cmd::DeleteAfter => {
+                self.store.delete_after = (self.store.delete_after + 1) % 6;
+                self.store.touch();
+                self.store.save();
+            }
+            Cmd::Ahead => {
+                self.store.ahead = match self.store.ahead {
+                    0 => 2,
+                    2 => 3,
+                    3 => 5,
+                    5 => 10,
+                    _ => 0,
                 };
-                let all: Vec<usize> = (0..self.library[m].chapters.len()).collect();
-                let wanted: Vec<usize> = all.iter().filter(wanted).copied().collect();
-                self.say(if wanted.is_empty() {
-                    "Nothing left to download".into()
-                } else {
-                    format!("Downloading {}", chapters(wanted.len()))
-                });
-                wanted.into_iter().for_each(|c| self.download(m, c));
+                self.store.touch();
+                self.store.save();
             }
             Cmd::StopDownload(m, c) => {
                 let id = self.library[m].chapters[c].path.clone();
@@ -930,22 +1094,15 @@ impl App {
                 self.store.save();
             }
             Cmd::Delete(m, c) => {
-                let chapter = &mut self.library[m].chapters[c];
-                if self.doomed.as_ref() != Some(&chapter.path) {
-                    self.doomed = Some(chapter.path.clone());
+                let path = self.library[m].chapters[c].path.clone();
+                if self.doomed.as_ref() != Some(&path) {
+                    self.doomed = Some(path);
                     return;
                 }
                 self.doomed = None;
-                let own = self.loader.library().map(|l| l.join("downloads"));
-                let Some(file) = chapter.file.clone().filter(|f| own.is_some_and(|o| f.starts_with(o))) else { return };
-                match std::fs::remove_file(&file) {
-                    Ok(()) => {
-                        chapter.file = None;
-                        self.saved.remove(&chapter.path);
-                        self.rescan();
-                        self.say("Download deleted");
-                    }
-                    Err(e) => self.say(format!("Cannot delete: {e}")),
+                if let Some(file) = self.own_download(m, c) {
+                    self.delete_files(vec![file]);
+                    self.say("Download deleted");
                 }
             }
             Cmd::Read(m, c) => self.open_chapter(m, c, false),
@@ -1240,6 +1397,52 @@ impl App {
         self.rebuild();
     }
 
+    /// Whether a chapter is online, not downloaded and not queued.
+    fn can_download(&self, m: usize, c: usize) -> bool {
+        let manga = &self.library[m];
+        let chapter = &manga.chapters[c];
+        manga.online.is_some() && chapter.url.is_some() && chapter.file.is_none() && !self.downloads.contains_key(&chapter.path)
+    }
+
+    /// A chapter's file, if this app downloaded it into its own folder.
+    fn own_download(&self, m: usize, c: usize) -> Option<PathBuf> {
+        let own = self.loader.library()?.join("downloads");
+        self.library[m].chapters[c].file.clone().filter(|f| f.starts_with(&own))
+    }
+
+    /// Deletes downloads of this app; anything else stays.
+    fn delete_files(&mut self, files: Vec<PathBuf>) {
+        let Some(own) = self.loader.library().map(|l| l.join("downloads")) else { return };
+        let mut any = false;
+        for file in files.iter().filter(|f| f.starts_with(&own)) {
+            if let Err(e) = std::fs::remove_file(file) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    self.say(format!("Cannot delete: {e}"));
+                    continue;
+                }
+            }
+            any = true;
+            for c in self.library.iter_mut().flat_map(|m| &mut m.chapters).filter(|c| c.file.as_ref() == Some(file)) {
+                c.file = None;
+            }
+            self.saved.retain(|_, f| f != file);
+        }
+        if any {
+            self.rescan();
+        }
+    }
+
+    fn download_some(&mut self, m: usize, chapters: Vec<usize>) {
+        if chapters.is_empty() {
+            return self.say("Nothing to download");
+        }
+        let n = chapters.len();
+        for c in chapters {
+            self.download(m, c);
+        }
+        self.say(if n == 1 { "1 chapter queued".to_string() } else { format!("{n} chapters queued") });
+    }
+
     fn download(&mut self, m: usize, c: usize) {
         let manga = &self.library[m];
         let chapter = &manga.chapters[c];
@@ -1532,7 +1735,10 @@ impl App {
     pub fn touch(&mut self, kind: Touch, id: i32, x: f32, y: f32, now: f64) {
         self.now = now;
         match kind {
-            Touch::Down => self.down(id, x, y),
+            Touch::Down => {
+                self.last_down = (x, y);
+                self.down(id, x, y)
+            }
             Touch::Move => self.moved(id, x, y),
             Touch::Up => self.up(id, x, y),
             Touch::Cancel => {
@@ -1729,6 +1935,7 @@ impl App {
 
     /// Right click: what a long press does on a touch screen.
     pub fn secondary(&mut self, x: f32, y: f32) {
+        self.last_down = (x, y);
         if let Some((_, Some(long))) = self.hit(x, y) {
             self.run(long);
         }
@@ -1902,6 +2109,10 @@ impl App {
         if self.keyboard && self.typing() {
             self.draw_keyboard(&mut p);
         }
+        if let Some(popup) = self.popup.take() {
+            self.draw_popup(&mut p, &popup);
+            self.popup = Some(popup);
+        }
         let waiting = self.opening.as_ref().map(|_| "Loading chapter…");
         if let Some(text) = waiting.or(self.message.as_ref().map(|m| m.0.as_str())) {
             let dp = self.dp;
@@ -1919,6 +2130,40 @@ impl App {
             self.ask(false);
         }
         &self.frame
+    }
+
+    /// A menu over the screen; a tap anywhere else closes it.
+    fn draw_popup(&mut self, p: &mut Painter, popup: &Popup) {
+        let dp = self.dp;
+        self.hits.push((Rect::new(0.0, 0.0, self.w, self.h), Cmd::ClosePopup, None));
+        let (size, row) = (15.0 * dp, 48.0 * dp);
+        let checks = popup.items.iter().any(|i| i.1.is_some());
+        let text = popup.items.iter().map(|i| p.fonts.width(&i.0, size)).fold(0.0, f32::max);
+        let width = (text + if checks { 76.0 } else { 40.0 } * dp).clamp(160.0 * dp, self.w - 16.0 * dp);
+        let height = popup.items.len() as f32 * row + 16.0 * dp;
+        let x = (popup.at.0 - width).max(8.0 * dp);
+        let y = popup.at.1.min(self.h - self.bottom - height - 8.0 * dp).max(self.top + 8.0 * dp);
+        let r = Rect::new(x, y, width, height);
+        p.round_rect(Rect { y: r.y + 3.0 * dp, ..r }, 8.0 * dp, SHADOW);
+        p.round_rect(r, 8.0 * dp, HIGH);
+        self.hits.push((r, Cmd::Nothing, None));
+        for (i, (name, check, cmd)) in popup.items.iter().enumerate() {
+            let line = Rect::new(x, y + 8.0 * dp + i as f32 * row, width, row);
+            let mut tx = x + 20.0 * dp;
+            if let Some(on) = check {
+                let (cx, cy) = (tx + 9.0 * dp, line.y + row / 2.0);
+                let b = Rect::new(cx - 9.0 * dp, cy - 9.0 * dp, 18.0 * dp, 18.0 * dp);
+                p.round_rect(b, 2.0 * dp, if *on { PRIMARY } else { DIM });
+                if *on {
+                    p.icon(Icon::Check, cx, cy, 16.0 * dp, ON_PRIMARY);
+                } else {
+                    p.round_rect(b.inset(2.0 * dp), 1.0 * dp, HIGH);
+                }
+                tx += 36.0 * dp;
+            }
+            p.text(name, size, tx, line.y + row / 2.0 + 5.0 * dp, TEXT);
+            self.hits.push((line, *cmd, None));
+        }
     }
 
     /// What a tap runs and where, named as `Debug` writes it, for tests.
@@ -2091,6 +2336,17 @@ impl App {
         let title = match panel {
             Panel::Downloads => return self.draw_downloads(p),
             Panel::Extensions => return self.draw_extensions(p),
+            Panel::DownloadSettings => {
+                for (icon, name, value, _) in self.download_rows() {
+                    let cmd = match icon {
+                        Icon::Update => Cmd::FetchNew,
+                        Icon::Delete => Cmd::DeleteAfter,
+                        _ => Cmd::Ahead,
+                    };
+                    rows.push((Lead::Icon(icon), name.to_string(), value, cmd, vec![]));
+                }
+                "Downloads"
+            }
             Panel::Look => {
                 for (icon, name, value, on, cmd) in self.look_rows() {
                     let detail = on.map_or(value, |on| if on { "On" } else { "Off" }.to_string());
@@ -2337,6 +2593,27 @@ impl App {
         }
     }
 
+    /// The download settings: icon, name, value and a short name for More.
+    fn download_rows(&self) -> [(Icon, &'static str, String, &'static str); 3] {
+        let fetch = if self.store.fetch_new { "On" } else { "Off" };
+        let delete = match self.store.delete_after {
+            0 => "Off".to_string(),
+            1 => "Last read chapter".into(),
+            2 => "2nd to last read chapter".into(),
+            3 => "3rd to last read chapter".into(),
+            n => format!("{n}th to last read chapter"),
+        };
+        let ahead = match self.store.ahead {
+            0 => "Off".to_string(),
+            n => format!("{n} chapters"),
+        };
+        [
+            (Icon::Update, "Download new chapters", fetch.to_string(), "New"),
+            (Icon::Delete, "Delete after reading", delete, "Delete after"),
+            (Icon::Download, "Download ahead while reading", ahead, "Ahead"),
+        ]
+    }
+
     fn unread(&self, m: usize) -> usize {
         self.library[m].chapters.iter().filter(|c| !self.store.progress(&key(&c.path)).read).count()
     }
@@ -2506,8 +2783,9 @@ impl App {
         let text_h = if about.is_empty() { 0.0 } else { about.len() as f32 * 20.0 * dp + if longer { 28.0 } else { 12.0 } * dp };
         let list = text_top + text_h + 48.0 * dp;
         let row = 64.0 * dp;
+        let shown = self.shown_chapters(m);
         let s = &mut self.scroll[3];
-        s.max = (list + manga.chapters.len() as f32 * row + 88.0 * dp + self.bottom - self.h).max(0.0);
+        s.max = (list + shown.len() as f32 * row + 88.0 * dp + self.bottom - self.h).max(0.0);
         s.by(0.0);
         let scroll = s.y;
         let y0 = -scroll;
@@ -2545,7 +2823,7 @@ impl App {
         if let Some(o) = &manga.online {
             let (icon, text) = if o.kept { (Icon::Favorite, "In library") } else { (Icon::FavoriteBorder, "Add to library") };
             buttons.push((icon, text.to_string(), o.kept, Cmd::Keep(m)));
-            buttons.push((Icon::Download, "Download unread".into(), false, Cmd::DownloadUnread(m)));
+            buttons.push((Icon::Download, "Download".into(), false, Cmd::DownloadMenu(m)));
         }
         let category = if names.is_empty() { "Categories".into() } else { names.join(", ") };
         buttons.push((Icon::Label, category, !names.is_empty(), Cmd::Categories));
@@ -2579,7 +2857,11 @@ impl App {
         let looking = self.looking.contains(&manga.path);
         let y = y0 + list - 48.0 * dp;
         p.fonts.bold = true;
-        let head = if looking && manga.chapters.is_empty() { "Looking for chapters…".into() } else { chapters(manga.chapters.len()) };
+        let head = match (looking && manga.chapters.is_empty(), shown.len() == manga.chapters.len()) {
+            (true, _) => "Looking for chapters…".into(),
+            (_, true) => chapters(manga.chapters.len()),
+            _ => format!("{} of {}", shown.len(), chapters(manga.chapters.len())),
+        };
         p.text(&head, 16.0 * dp, 16.0 * dp, y + 30.0 * dp, TEXT);
         p.fonts.bold = false;
         if looking && !manga.chapters.is_empty() {
@@ -2591,8 +2873,8 @@ impl App {
             p.centered("No chapters", 15.0 * dp, Rect::new(0.0, y0 + list, w, 60.0 * dp), DIM);
         }
 
-        // Newest first, like Mihon.
-        for (i, (c, chapter)) in manga.chapters.iter().enumerate().rev().enumerate() {
+        for (i, c) in shown.into_iter().enumerate() {
+            let chapter = &manga.chapters[c];
             let y = y0 + list + i as f32 * row;
             if y + row < top || y > self.h {
                 continue;
@@ -2617,11 +2899,15 @@ impl App {
             let parts: Vec<&str> = [state.as_str(), chapter.group.as_str()].into_iter().filter(|s| !s.is_empty()).collect();
             // A single line sits in the middle of the row.
             let lift = if parts.is_empty() { 10.0 * dp } else { 0.0 };
+            if self.store.bookmarked(&key(&chapter.path)) {
+                p.icon(Icon::Bookmark, x + 8.0 * dp, y + 22.0 * dp + lift, 18.0 * dp, PRIMARY);
+                x += 22.0 * dp;
+            }
             let name = p.fonts.fit(&chapter.name, 15.0 * dp, w - x - room);
             p.text(&name, 15.0 * dp, x, y + 27.0 * dp + lift, ink);
             let state = p.fonts.fit(&parts.join("  ·  "), 13.0 * dp, w - 32.0 * dp - room);
             p.text(&state, 13.0 * dp, 16.0 * dp, y + 47.0 * dp, detail_ink);
-            self.hits.push((Rect::new(0.0, y, w, row), Cmd::Read(m, c), Some(Cmd::ToggleRead(m, c))));
+            self.hits.push((Rect::new(0.0, y, w, row), Cmd::Read(m, c), Some(Cmd::ChapterMenu(m, c))));
             if chapter.url.is_none() {
                 continue;
             }
@@ -2657,9 +2943,33 @@ impl App {
             let title = p.fonts.fit(&manga.title, 20.0 * dp, w - 130.0 * dp);
             p.text(&title, 20.0 * dp, 64.0 * dp, self.top + 39.0 * dp, TEXT);
         }
+        let filter = if self.store.chapter_view & !crate::store::OLDEST_FIRST != 0 { PRIMARY } else { DIM };
+        let cx = w - 28.0 * dp - if manga.online.is_some() { 96.0 } else { 0.0 } * dp;
+        self.icon_button(p, cx, self.top + 32.0 * dp, Icon::Filter, filter, Cmd::ChapterView);
         if manga.online.is_some() {
-            self.actions(p, &[(Icon::Refresh, Cmd::LookAgain(m))]);
+            self.actions(p, &[(Icon::Refresh, Cmd::LookAgain(m)), (Icon::Download, Cmd::DownloadMenu(m))]);
         }
+    }
+
+    /// The chapters a manga's page lists, in the order it lists them.
+    fn shown_chapters(&self, m: usize) -> Vec<usize> {
+        use crate::store::{MARKED, OLDEST_FIRST, SAVED, UNREAD};
+        let v = self.store.chapter_view;
+        let manga = &self.library[m];
+        let mut list: Vec<usize> = (0..manga.chapters.len())
+            .filter(|c| {
+                let chapter = &manga.chapters[*c];
+                let k = key(&chapter.path);
+                (v & UNREAD == 0 || !self.store.progress(&k).read)
+                    && (v & SAVED == 0 || chapter.file.is_some())
+                    && (v & MARKED == 0 || self.store.bookmarked(&k))
+            })
+            .collect();
+        // Newest first, like Mihon.
+        if v & OLDEST_FIRST == 0 {
+            list.reverse();
+        }
+        list
     }
 
     /// The download button of a site's chapter, drawn in the middle of `r`.
@@ -3133,7 +3443,7 @@ impl App {
             168 => "Once a week".into(),
             h => format!("Every {h} hours"),
         };
-        let fetch = if self.store.fetch_new { "On" } else { "Off" };
+        let fetch = self.download_rows().iter().map(|r| format!("{}: {}", r.3, r.2)).collect::<Vec<_>>().join(" · ");
         let categories = match self.store.categories.len() {
             0 => "None yet, tap to add".into(),
             _ => self.store.categories.join(", "),
@@ -3147,7 +3457,7 @@ impl App {
             (Icon::Download, "Download queue".into(), downloads, Cmd::Downloads),
             (Icon::Update, "Look for new chapters".into(), every, Cmd::CheckEvery),
             (Icon::ReaderMode, "Reader settings".into(), "Borders, background, taps, brightness".into(), Cmd::ReaderSettings),
-            (Icon::Downloaded, "Download new chapters".into(), fetch.into(), Cmd::FetchNew),
+            (Icon::Downloaded, "Downloads".into(), fetch, Cmd::DownloadSettings),
             (Icon::Folder, "Folders".into(), if folders.is_empty() { "None found".into() } else { folders }, folder),
             (Icon::Storage, "Unsupported files".into(), format!("{} skipped (PDF, MOBI, AVIF)", self.skipped), Cmd::Nothing),
             (Icon::Info, "About".into(), "Based on Mihon (Apache 2.0). Not affiliated.".into(), Cmd::Nothing),

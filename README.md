@@ -30,6 +30,13 @@ and is being extended in stages; it is not a full port.
   for by itself (every 24 hours unless changed in More), and can download
   as soon as they are found
 - A download queue that survives restarts, with pause and cancel
+- Mihon's download menu (next chapter, next 5, 10 or 25, unread, all), deleting
+  a chapter after reading it (the last read one, or up to the 5th before it;
+  bookmarked chapters stay) and downloading 2, 3, 5 or 10 chapters ahead while
+  reading, set in More, "Downloads"
+- A menu on each chapter (long press or right click): read or unread, mark
+  the ones before as read, bookmark, download or delete; the chapter list can
+  show only unread, downloaded or bookmarked chapters, oldest or newest first
 - Looks like Mihon: its dark Material 3 colours and icons, a cover grid with
   unread and download counts, category tabs, a manga page with the cover
   blurred behind it, and tabs at the side on wide windows. All drawn by the
@@ -60,8 +67,8 @@ because Android offers no read-only permission that covers CBZ files.
 
 Browse lists the sites that are added; "Add sites" shows all the sites the app
 knows, by language, with a button to add or remove each. A title opened there can be read at once, added to the
-library, or downloaded by chapter (the arrow in a circle) or as a whole
-("Download unread"). Tapping a chapter that is loading stops it; tapping the
+library, or downloaded by chapter (the arrow in a circle) or several at once
+(the download button: next chapter, next 5, 10 or 25, unread or all). Tapping a chapter that is loading stops it; tapping the
 check mark twice deletes the file.
 
 The app looks for new chapters of the library's online titles when it starts

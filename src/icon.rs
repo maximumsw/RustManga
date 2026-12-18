@@ -59,6 +59,12 @@ icons! {
     Book = "auto_stories",
     Pause = "pause",
     NewReleases = "new_releases",
+    Filter = "filter_list",
+    Bookmark = "bookmark",
+    BookmarkBorder = "bookmark_border",
+    RemoveDone = "remove_done",
+    Palette = "palette",
+    Translate = "translate",
 }
 
 static DATA: &[u8] = include_bytes!("../assets/icons.bin");

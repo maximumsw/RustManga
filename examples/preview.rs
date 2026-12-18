@@ -115,6 +115,12 @@ fn main() {
     s.app.back();
     s.settle();
     s.shot("2manga.png");
+    s.press("ChapterView");
+    s.shot("2filter.png");
+    s.press("ClosePopup");
+    s.app.secondary(w / 2.0, h * 0.8);
+    s.shot("2chapter.png");
+    s.press("ClosePopup");
     s.app.back();
     s.settle();
     s.press("Tab(History)");
@@ -136,6 +142,14 @@ fn main() {
     s.shot("7more.png");
     s.press("Downloads");
     s.shot("7downloads.png");
+    s.app.back();
+    s.settle();
+    s.app.key(Key::End);
+    s.press("DownloadSettings");
+    s.press("DeleteAfter");
+    s.press("DeleteAfter");
+    s.press("Ahead");
+    s.shot("7dlsettings.png");
     s.app.back();
     s.settle();
     s.app.back();

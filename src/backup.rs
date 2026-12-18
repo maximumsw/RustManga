@@ -42,6 +42,7 @@ struct Chapter {
     group: String,
     number: f32,
     read: bool,
+    bookmark: bool,
     page: u64,
     order: u64,
     /// Unix seconds of the last visit.
@@ -231,6 +232,7 @@ impl Chapter {
                 (2, v) => c.name = v.text(),
                 (3, v) => c.group = v.text(),
                 (4, v) => c.read = v.number() != 0,
+                (5, v) => c.bookmark = v.number() != 0,
                 // Negative pages would come out huge.
                 (6, v) => c.page = Some(v.number()).filter(|p| *p < 1 << 31).unwrap_or(0),
                 (9, Value::Float(n)) => c.number = n,
@@ -243,7 +245,7 @@ impl Chapter {
     }
 
     fn touched(&self) -> bool {
-        self.read || self.page > 0 || self.time > 0
+        self.read || self.bookmark || self.page > 0 || self.time > 0
     }
 }
 
@@ -419,6 +421,9 @@ pub fn import(backup: &Backup, library: &[Manga], store: &mut Store) -> Report {
                 continue;
             }
             let k = key(&chapter.path);
+            if twins().any(|c| c.bookmark) {
+                store.set_bookmark(&k, true);
+            }
             let old = store.progress(&k);
             let read = old.read || twins().any(|c| c.read);
             // Other sources split chapters into pages differently.

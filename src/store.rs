@@ -144,6 +144,12 @@ pub struct Progress {
     pub time: u64,
 }
 
+/// Bits of `Store::chapter_view`.
+pub const UNREAD: u8 = 1;
+pub const SAVED: u8 = 2;
+pub const MARKED: u8 = 4;
+pub const OLDEST_FIRST: u8 = 8;
+
 pub struct Store {
     file: Option<PathBuf>,
     pub chapters: HashMap<String, Progress>,
@@ -177,6 +183,15 @@ pub struct Store {
     /// Addresses of lists of sites the user added.
     pub repos: Vec<String>,
     pub look: Look,
+    /// Which read chapter's download goes once a chapter is read: 0 none,
+    /// 1 that one, 2 the one before it, and so on up to 5.
+    pub delete_after: u8,
+    /// Chapters downloaded ahead of the one being read, 0 for none.
+    pub ahead: u8,
+    /// Chapters with a bookmark, by key.
+    bookmarks: BTreeSet<String>,
+    /// Chapters shown on a manga's page: `UNREAD`, `SAVED`, `MARKED` and `OLDEST_FIRST`.
+    pub chapter_view: u8,
     dirty: bool,
 }
 
@@ -213,6 +228,10 @@ impl Store {
             installed: None,
             repos: Vec::new(),
             look: Look::default(),
+            delete_after: 0,
+            ahead: 0,
+            bookmarks: BTreeSet::new(),
+            chapter_view: 0,
             dirty: false,
         };
         let text = s.file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
@@ -236,6 +255,12 @@ impl Store {
                 }
                 ["repo", url] => s.repos.push(url.into()),
                 ["look", code] => s.look = Look::parse(code),
+                ["delafter", v] => s.delete_after = v.parse().unwrap_or(0).min(5),
+                ["ahead", v] => s.ahead = v.parse().unwrap_or(0).min(10),
+                ["chview", v] => s.chapter_view = v.parse().unwrap_or(0),
+                ["bm", key] => {
+                    s.bookmarks.insert(key.into());
+                }
                 ["dl", site, url, title, name, id] => {
                     if let Some(site) = Site::by_domain(site) {
                         let (url, title, name, id) = (url.into(), title.into(), name.into(), id.into());
@@ -374,6 +399,15 @@ impl Store {
         self.dirty |= changed.contains(&true);
     }
 
+    pub fn bookmarked(&self, chapter: &str) -> bool {
+        self.bookmarks.contains(chapter)
+    }
+
+    pub fn set_bookmark(&mut self, chapter: &str, on: bool) {
+        let changed = if on { self.bookmarks.insert(chapter.to_string()) } else { self.bookmarks.remove(chapter) };
+        self.dirty |= changed;
+    }
+
     /// Whether the site is among those shown in Browse.
     pub fn installed(&self, site: Site) -> bool {
         self.installed.as_ref().map_or(site.builtin(), |set| set.contains(site.domain()))
@@ -427,6 +461,10 @@ impl Store {
         out += &format!("check\t{}\nfetchnew\t{}\n", self.check_hours, self.fetch_new as u8);
         out += &format!("paused\t{}\nseen\t{}\n", self.paused as u8, self.seen);
         out += &format!("look\t{}\n", self.look.code());
+        out += &format!("delafter\t{}\nahead\t{}\nchview\t{}\n", self.delete_after, self.ahead, self.chapter_view);
+        for k in self.bookmarks.iter().filter(|k| plain(k)) {
+            out += &format!("bm\t{k}\n");
+        }
         if let Some(set) = &self.installed {
             out += &format!("sites\t{}\n", set.iter().cloned().collect::<Vec<_>>().join(" "));
         }
@@ -490,6 +528,8 @@ mod tests {
         (s.queue, s.paused, s.check_hours, s.fetch_new, s.seen) = (vec![d.clone()], true, 6, true, 77);
         let look = Look { crop: true, background: 2, gap: true, width: 8, counter: false, awake: false, taps: 1, dim: 3, volume: true };
         s.look = look;
+        (s.delete_after, s.ahead, s.chapter_view) = (2, 5, 9);
+        s.set_bookmark("/a/Розділ 1.cbz", true);
         s.save();
         let s = Store::load(Some(file.clone()));
         assert_eq!(s.progress("/a/Розділ 1.cbz"), p);
@@ -499,6 +539,8 @@ mod tests {
         assert_eq!(s.folder, Some("/книги/манга".into()));
         assert_eq!((&s.queue, s.paused, s.check_hours, s.fetch_new, s.seen), (&vec![d], true, 6, true, 77));
         assert_eq!(s.look, look);
+        assert_eq!((s.delete_after, s.ahead, s.chapter_view), (2, 5, 9));
+        assert!(s.bookmarked("/a/Розділ 1.cbz") && !s.bookmarked("/a"));
         assert_eq!(Look::parse("1 9 x"), Look { crop: true, ..Look::default() });
 
         let mut s = s;
