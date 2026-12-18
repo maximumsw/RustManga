@@ -1,0 +1,59 @@
+name: Release
+# Pushing a tag such as v0.10.0 publishes a release with the Linux and
+# Windows apps. The Android app is signed with a key kept off GitHub, so its
+# APK is added to the release by hand.
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          # An older Ubuntu keeps the program usable on older distributions.
+          - { os: ubuntu-22.04, name: linux, file: rustmanga }
+          - { os: windows-latest, name: windows, file: rustmanga.exe }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo test --locked
+      - run: cargo build --release --locked --bin rustmanga
+      - name: Package
+        run: |
+          v=${GITHUB_REF_NAME#v}
+          d=RustManga-${{ matrix.name }}
+          mkdir -p "$d" dist
+          cp LICENSE NOTICE README.md CHANGELOG.md "target/release/${{ matrix.file }}" "$d/"
+          if [ "${{ matrix.name }}" = linux ]; then
+            tar czf "dist/RustManga-$v-linux-x64.tar.gz" "$d"
+          else
+            (cd "$d" && 7z a -tzip "../dist/RustManga-$v-windows-x64.zip" .)
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=${GITHUB_REF_NAME#v}
+          # The part of CHANGELOG.md about this version.
+          awk -v h="## $v" '$0 == h { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md > notes.md
+          printf '\nThe Android app (rustmanga.apk) is added separately.\n' >> notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* --title "RustManga $v" --notes-file notes.md

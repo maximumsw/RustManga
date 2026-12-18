@@ -1,0 +1,62 @@
+# Changes
+
+## 0.10.0
+
+- Mihon's download menu on a site's title: next chapter, next 5, 10 or 25,
+  unread, or all
+- Delete after reading: off, the last read chapter, or up to the 5th before
+  it. Chapters are deleted once the reader has left them; bookmarked chapters
+  stay
+- Download ahead while reading: 2, 3, 5 or 10 chapters, for titles in the
+  library
+- A menu on each chapter (long press or right click): mark as read or unread,
+  mark the ones before as read, bookmark, download or delete
+- Bookmarks, also imported from Mihon backups
+- Chapter filter and order: unread, downloaded or bookmarked only; newest or
+  oldest first
+- More, "Downloads" gathers the download settings
+
+## 0.9.0
+
+- Reader settings: crop borders, background, gap between pages in the strip,
+  strip width, page counter, keep the screen on, tap zones, dimming, volume
+  keys to turn pages
+- Iken and Keyoapp engines; 27 sites in the list that comes with the app
+
+## 0.8.0
+
+- Sites can be added and removed in Browse, "Add sites"
+- Madara and MangaThemesia engines, and lists of sites added by address
+
+## 0.7.0
+
+- Updates tab, with new chapters looked for by the app itself
+- A download queue that survives restarts, with pause and cancel
+- Weeb Central
+
+## 0.6.0
+
+- A design after Mihon: Material 3 colours and icons, cover grid, category
+  tabs, manga page with a blurred cover, tabs at the side on wide windows
+
+## 0.5.0
+
+- Online sites: MANGA/in/UA, HoneyManga, Zenko, MangaKatana, Mangatown
+- Downloads, and online titles from Mihon backups
+
+## 0.4.0
+
+- Two pages side by side on wide windows
+- RAR, 7Z, TAR and EPUB chapters
+
+## 0.3.0
+
+- Search, categories, and import from Mihon backups
+
+## 0.2.0
+
+- A native app for Linux and Windows
+
+## 0.1.0
+
+- An offline manga reader for Android
