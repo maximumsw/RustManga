@@ -650,6 +650,8 @@ fn online_titles() {
 #[test]
 fn backups_bring_online_titles() {
     let t = fixture("online-import");
+    // The backup names the site, which must be known from a list.
+    zenko();
     let chapter = |url: &str, name: &str, read: u64, order: u64| {
         [text(1, url), text(2, name), num(4, read), num(10, order)].concat()
     };
