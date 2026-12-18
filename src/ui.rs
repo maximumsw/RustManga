@@ -29,6 +29,59 @@ fn java<T>(app: &AndroidApp, f: impl FnOnce(&mut JNIEnv, &JObject) -> jni::error
     result.ok()
 }
 
+/// The highest refresh rate the display offers, such as 120 Hz.
+fn fastest_rate(app: &AndroidApp) -> Option<f32> {
+    java(app, |env, activity| {
+        let manager = env.call_method(activity, "getWindowManager", "()Landroid/view/WindowManager;", &[])?.l()?;
+        let display = env.call_method(&manager, "getDefaultDisplay", "()Landroid/view/Display;", &[])?.l()?;
+        let modes = env.call_method(&display, "getSupportedModes", "()[Landroid/view/Display$Mode;", &[])?.l()?;
+        let modes = jni::objects::JObjectArray::from(modes);
+        let mut best = 0.0f32;
+        for i in 0..env.get_array_length(&modes)? {
+            let mode = env.get_object_array_element(&modes, i)?;
+            best = best.max(env.call_method(&mode, "getRefreshRate", "()F", &[])?.f()?);
+        }
+        Ok(best)
+    })
+    .filter(|r| *r > 0.0)
+}
+
+/// Asks Android for the display's highest refresh rate while the app draws:
+/// without this, many phones keep apps at 60 Hz on a 90 or 120 Hz screen.
+fn ask_fast_frames(android: &AndroidApp) {
+    use std::ffi::{c_char, c_int, c_void};
+    extern "C" {
+        fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(lib: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+    type SetRate = unsafe extern "C" fn(*mut c_void, f32, i8) -> i32;
+    type SetRateAlways = unsafe extern "C" fn(*mut c_void, f32, i8, i8) -> i32;
+    let Some(win) = android.native_window() else { return };
+    let rate = fastest_rate(android).unwrap_or(120.0);
+    let window = win.ptr().as_ptr().cast::<c_void>();
+    // Looked up at run time: these exist from Android 11 and 12 on.
+    // SAFETY: libandroid is always loaded in an app; the symbols, when found,
+    // have the signatures of the NDK headers, and the window is alive.
+    unsafe {
+        let lib = dlopen(c"libandroid.so".as_ptr(), 2);
+        if lib.is_null() {
+            return;
+        }
+        let always = dlsym(lib, c"ANativeWindow_setFrameRateWithChangeStrategy".as_ptr());
+        if !always.is_null() {
+            let f: SetRateAlways = std::mem::transmute(always);
+            // Default compatibility; change the display's rate even if it shows.
+            f(window, rate, 0, 1);
+            return;
+        }
+        let plain = dlsym(lib, c"ANativeWindow_setFrameRate".as_ptr());
+        if !plain.is_null() {
+            let f: SetRate = std::mem::transmute(plain);
+            f(window, rate, 0);
+        }
+    }
+}
+
 fn has_permission(app: &AndroidApp) -> bool {
     java(app, |env, _| {
         env.call_static_method("android/os/Environment", "isExternalStorageManager", "()Z", &[])?.z()
@@ -156,12 +209,16 @@ fn android_main(android: AndroidApp) {
         let mut redraw = false;
         let mut quit = false;
         let mut resumed = false;
+        let mut new_window = false;
         android.poll_events(app.next_frame(), |event| {
             if let PollEvent::Main(e) = event {
                 match e {
                     MainEvent::Pause | MainEvent::Stop => app.save(),
-                    MainEvent::InitWindow { .. }
-                    | MainEvent::WindowResized { .. }
+                    MainEvent::InitWindow { .. } => {
+                        new_window = true;
+                        redraw = true;
+                    }
+                    MainEvent::WindowResized { .. }
                     | MainEvent::RedrawNeeded { .. }
                     | MainEvent::ContentRectChanged { .. }
                     | MainEvent::ConfigChanged { .. } => redraw = true,
@@ -171,6 +228,9 @@ fn android_main(android: AndroidApp) {
                 }
             }
         });
+        if new_window {
+            ask_fast_frames(&android);
+        }
         if quit {
             app.save();
             return;

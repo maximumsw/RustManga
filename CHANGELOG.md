@@ -1,5 +1,10 @@
 # Changes
 
+## 0.10.2
+
+- Android: asks for the display's highest refresh rate, such as 120 Hz;
+  without it, many phones keep apps at 60 Hz
+
 ## 0.10.1
 
 - No site comes with the app any more: all sites, with their addresses, come
