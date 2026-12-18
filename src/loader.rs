@@ -4,7 +4,7 @@
 use crate::bitmap::Bitmap;
 use crate::library::{self, Manga, Page, Root, Scan};
 use crate::source::{Found, Remote, Site, Title};
-use crate::web::Web;
+use crate::web::{self, Web};
 use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
@@ -59,6 +59,8 @@ pub enum Job {
     Search(u64, Site, String, usize),
     Title(Site, String),
     Download(Download),
+    /// A list of sites, by its address.
+    Repo(String),
 }
 
 pub struct PageImage {
@@ -80,6 +82,7 @@ pub enum Done {
     /// How many pages of a download are there, and of how many.
     Progress(PathBuf, usize, usize),
     Download(PathBuf, Result<PathBuf, String>),
+    Repo(String, Result<String, String>),
 }
 
 /// Slow servers must not keep local files waiting, nor downloads reading.
@@ -96,7 +99,7 @@ impl Job {
             Job::Page(PageJob { page: Page::Online(_), .. }) => Kind::Net,
             Job::Cover(m) if library::remote_cover(m).is_some() => Kind::Net,
             Job::Scan(_) | Job::Cover(_) | Job::Page(_) => Kind::Disk,
-            Job::Pages(..) | Job::Search(..) | Job::Title(..) => Kind::Net,
+            Job::Pages(..) | Job::Search(..) | Job::Title(..) | Job::Repo(_) => Kind::Net,
             Job::Download(_) => Kind::Download,
         }
     }
@@ -109,7 +112,7 @@ impl Job {
             Job::Page(j) => (0, (current - j.index) * 2 + 1),
             Job::Pages(..) => (1, 0),
             Job::Search(..) => (2, 0),
-            Job::Title(..) => (3, 0),
+            Job::Title(..) | Job::Repo(_) => (3, 0),
             _ => (4, 0),
         }
     }
@@ -311,6 +314,10 @@ fn run(job: Job, shared: &Shared, tx: &Sender<Done>, wake: &dyn Fn()) -> Option<
         Job::Pages(site, url, id) => {
             let pages = guarded(|| site.pages(web, &url));
             Done::Pages(id, pages.map(|p| p.into_iter().map(Page::Online).collect()))
+        }
+        Job::Repo(url) => {
+            let text = web.text(&url, web::Send::Nothing);
+            Done::Repo(url, text)
         }
         Job::Search(n, site, query, page) => Done::Search(n, guarded(|| site.search(web, &query, page))),
         Job::Title(site, url) => {

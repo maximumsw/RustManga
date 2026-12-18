@@ -86,6 +86,14 @@ enum Cmd {
     ClearDownloads,
     /// Takes a download out of the queue, by its place there.
     Unqueue(usize),
+    /// Shows the sites that can be added to Browse.
+    Extensions,
+    /// Adds a site to Browse, or takes it away.
+    Install(Site),
+    AddRepo,
+    RemoveRepo(usize),
+    /// Fetches the lists of sites again.
+    RefreshRepos,
     /// Swallows taps on bars that are not buttons.
     Nothing,
 }
@@ -96,6 +104,37 @@ enum Lead {
     None,
     Icon(Icon),
     Check(bool),
+}
+
+/// Sites grouped by language: Ukrainian, English, then the rest by name;
+/// those built in first, in their order, then the others by name.
+fn by_language(sites: impl Iterator<Item = Site>) -> Vec<Site> {
+    let mut sites: Vec<Site> = sites.collect();
+    let rank = |s: &Site| match s.language() {
+        "Ukrainian" => (0, ""),
+        "English" => (1, ""),
+        other => (2, other),
+    };
+    let place = |s: &Site| if s.builtin() { s.index() } else { 0 };
+    sites.sort_by_cached_key(|s| (rank(s), !s.builtin(), place(s), s.name().to_lowercase()));
+    sites
+}
+
+fn engine_name(site: Site) -> &'static str {
+    match site.engine() {
+        crate::source::Engine::Madara => "Madara",
+        crate::source::Engine::Themesia => "MangaThemesia",
+        _ => "",
+    }
+}
+
+/// A letter in place of the site's own icon.
+fn avatar(p: &mut Painter, site: Site, a: Rect, dp: f32) {
+    p.round_rect(a, 10.0 * dp, TONES[site.index() % TONES.len()]);
+    let letter: String = site.name().chars().take(1).collect();
+    p.fonts.bold = true;
+    p.centered(&letter, 18.0 * dp, a, ON_PRIMARY_BOX);
+    p.fonts.bold = false;
 }
 
 /// Colours of the letters that stand for sites.
@@ -112,6 +151,9 @@ enum Panel {
     /// Name being typed for a new category, or a new name for an old one.
     Name(Option<String>, String),
     Downloads,
+    Extensions,
+    /// Address of a list of sites being typed.
+    Repo(String),
 }
 
 /// One site, with what it was asked for.
@@ -443,6 +485,7 @@ impl App {
                     }
                 }
                 Done::Download(id, file) => self.downloaded(id, file),
+                Done::Repo(url, text) => self.list_found(&url, text),
                 Done::Cover(path, b) => {
                     self.awaited.remove(&path);
                     self.covers.insert(path, b);
@@ -677,6 +720,10 @@ impl App {
                 self.keyboard = false;
                 self.panel = Some(Panel::Categories(None));
             }
+            if let Panel::Repo(_) = panel {
+                self.keyboard = false;
+                self.panel = Some(Panel::Extensions);
+            }
             self.scroll[4] = Scroll::default();
         } else if self.manga.is_some() {
             self.manga = None;
@@ -782,6 +829,33 @@ impl App {
                 }
             }
             Cmd::Downloads => self.open_panel(Panel::Downloads),
+            Cmd::Extensions => self.open_panel(Panel::Extensions),
+            Cmd::Install(site) => {
+                let yes = !self.store.installed(site);
+                self.store.install(site, yes);
+                self.store.save();
+            }
+            Cmd::AddRepo => {
+                self.open_panel(Panel::Repo("https://".into()));
+                self.keyboard = !self.desktop;
+            }
+            Cmd::RemoveRepo(i) => {
+                if i < self.store.repos.len() {
+                    let url = self.store.repos.remove(i);
+                    for site in Site::all().into_iter().filter(|s| s.info().repo == url) {
+                        self.store.install(site, false);
+                    }
+                    self.store.keep_list(&url, None);
+                    self.store.touch();
+                    self.store.save();
+                }
+            }
+            Cmd::RefreshRepos => {
+                for url in self.store.repos.clone() {
+                    self.loader.push(Job::Repo(url));
+                }
+                self.say("Looking for new sites…");
+            }
             Cmd::PauseDownloads => {
                 self.store.paused = !self.store.paused;
                 for d in self.store.queue.clone() {
@@ -1193,6 +1267,8 @@ impl App {
                 let others = others.into_iter().collect::<Vec<_>>().join(", ");
                 let before = self.store.shelf.titles.len();
                 for t in titles {
+                    // Sites with titles in Mihon's library are wanted here too.
+                    self.store.install(t.site, true);
                     if self.store.shelf.find(t.site, &t.url).is_none() {
                         self.look.take_if(|l| l.id() == t.id());
                         self.store.shelf.titles.push(t);
@@ -1228,7 +1304,7 @@ impl App {
     /// The text field in use, if there is one on the screen.
     fn field(&mut self) -> Option<&mut String> {
         match (&self.reader, &mut self.panel, self.manga, self.tab) {
-            (None, Some(Panel::Name(_, text)), ..) => Some(text),
+            (None, Some(Panel::Name(_, text) | Panel::Repo(text)), ..) => Some(text),
             (None, None, None, Tab::Library) => self.search.as_mut(),
             (None, None, None, Tab::Browse) => self.browse.as_mut().map(|b| &mut b.query),
             _ => None,
@@ -1245,14 +1321,53 @@ impl App {
     }
 
     fn edit(&mut self, change: impl FnOnce(&mut String)) {
+        let most = if matches!(self.panel, Some(Panel::Repo(_))) { 500 } else { 100 };
         let Some(text) = self.field() else { return };
         change(text);
-        if text.chars().count() > 100 {
-            *text = text.chars().take(100).collect();
+        if text.chars().count() > most {
+            *text = text.chars().take(most).collect();
         }
         if self.panel.is_none() && self.tab == Tab::Library {
             self.scroll[0] = Scroll::default();
             self.sort();
+        }
+    }
+
+    fn add_repo(&mut self, text: String) {
+        let url = if text.contains("://") { text } else { format!("https://{text}") };
+        if crate::web::host(&url).is_empty() || !url.starts_with("http") || url.contains(char::is_whitespace) {
+            return self.say("Type the address of a list of sites");
+        }
+        if self.store.repos.contains(&url) {
+            return self.say("This list is already added");
+        }
+        self.store.repos.push(url.clone());
+        self.store.touch();
+        self.store.save();
+        self.loader.push(Job::Repo(url));
+        self.keyboard = false;
+        self.open_panel(Panel::Extensions);
+        self.say("Looking for new sites…");
+    }
+
+    /// A list of sites has arrived.
+    fn list_found(&mut self, url: &str, text: Result<String, String>) {
+        if !self.store.repos.iter().any(|r| r == url) {
+            return;
+        }
+        match text.and_then(|t| crate::source::parse_list(&t, url).map(|l| (t, l))) {
+            Ok((text, list)) => {
+                let n = list.len();
+                for info in list {
+                    Site::add(info);
+                }
+                self.store.keep_list(url, Some(&text));
+                self.say(match n {
+                    1 => "1 site in the list".to_string(),
+                    n => format!("{n} sites in the list"),
+                });
+            }
+            Err(e) => self.say(format!("{e}: {}", crate::web::host(url))),
         }
     }
 
@@ -1264,6 +1379,10 @@ impl App {
 
     /// Enter: saves a name, or opens what the search has found.
     fn enter(&mut self) {
+        if let Some(Panel::Repo(text)) = &self.panel {
+            let text = text.trim().to_string();
+            return self.add_repo(text);
+        }
         let naming = match &self.panel {
             Some(Panel::Name(old, text)) => Some((old.clone(), text.clone())),
             _ => None,
@@ -1772,7 +1891,9 @@ impl App {
         let back = Rect::new(0.0, top, self.w, self.h - top);
         p.fill(back, BAR);
         self.hits.push((back, Cmd::Nothing, None));
-        let letters = if self.cyrillic {
+        let letters = if matches!(self.panel, Some(Panel::Repo(_))) {
+            ["1234567890", "qwertyuiop", "asdfghjkl:", "zxcvbnm-./"]
+        } else if self.cyrillic {
             ["1234567890", "йцукенгшщзхї", "фівапролджє'", "ґячсмитьбю-"]
         } else {
             ["1234567890", "qwertyuiop", "asdfghjkl'", "zxcvbnm-"]
@@ -1852,6 +1973,19 @@ impl App {
         let mut doomed_row = None;
         let title = match panel {
             Panel::Downloads => return self.draw_downloads(p),
+            Panel::Extensions => return self.draw_extensions(p),
+            Panel::Repo(text) => {
+                self.text_bar(p, text, "Address of a list of sites", Icon::Public);
+                let lines = ["A list of sites is a JSON file, for example", "on GitHub. The sites in it are read by this", "app itself: no code is downloaded."];
+                for (i, line) in lines.iter().enumerate() {
+                    p.text(line, 14.0 * dp, self.left + 24.0 * dp, top + 36.0 * dp + i as f32 * 22.0 * dp, DIM);
+                }
+                if !self.keyboard {
+                    let r = Rect::new(self.w / 2.0 - 70.0 * dp, top + 108.0 * dp, 140.0 * dp, 44.0 * dp);
+                    self.button(p, r, "Add", PRIMARY, ON_PRIMARY, Cmd::Enter);
+                }
+                return;
+            }
             Panel::Backups(found) => {
                 if self.desktop {
                     let detail = "A .tachibk file from Mihon, Suwayomi or Aniyomi".into();
@@ -2602,6 +2736,84 @@ impl App {
         }
     }
 
+    fn draw_extensions(&mut self, p: &mut Painter) {
+        let dp = self.dp;
+        let (l, top) = (self.left, self.top + 64.0 * dp);
+        let (row, head) = (64.0 * dp, 44.0 * dp);
+        // Sites of lists the user took away stay known until the app closes.
+        let shown = Site::all().into_iter().filter(|s| s.info().repo.is_empty() || self.store.repos.contains(&s.info().repo));
+        let mut lines: Vec<(Option<&str>, Option<Site>)> = Vec::new();
+        for site in by_language(shown) {
+            if lines.iter().rev().find_map(|l| l.1).is_none_or(|s| s.language() != site.language()) {
+                lines.push((Some(site.language()), None));
+            }
+            lines.push((None, Some(site)));
+        }
+        lines.push((Some("Lists of sites"), None));
+        let repos = self.store.repos.clone();
+        let height: f32 = lines.iter().map(|l| if l.0.is_some() { head } else { row }).sum::<f32>() + (repos.len() + 1) as f32 * row;
+        let s = &mut self.scroll[4];
+        s.max = (height + 16.0 * dp - (self.h - self.bottom - top)).max(0.0);
+        s.by(0.0);
+        let mut y = top - s.y;
+        for line in lines {
+            if let (Some(language), _) = line {
+                p.fonts.bold = true;
+                p.text(language, 14.0 * dp, l + 16.0 * dp, y + 28.0 * dp, DIM);
+                p.fonts.bold = false;
+                y += head;
+                continue;
+            }
+            let Some(site) = line.1 else { continue };
+            if y + row >= top && y <= self.h {
+                avatar(p, site, Rect::new(l + 16.0 * dp, y + 12.0 * dp, 40.0 * dp, 40.0 * dp), dp);
+                let on = self.store.installed(site);
+                let label = if on { "Remove" } else { "Add" };
+                p.fonts.bold = true;
+                let bw = p.fonts.width(label, 14.0 * dp) + 32.0 * dp;
+                p.fonts.bold = false;
+                let x = l + 72.0 * dp;
+                let room = self.w - x - bw - 28.0 * dp;
+                let name = p.fonts.fit(site.name(), 16.0 * dp, room);
+                p.text(&name, 16.0 * dp, x, y + 29.0 * dp, TEXT);
+                let kind = match site.engine().code() {
+                    "" => "built in".to_string(),
+                    _ if site.info().repo.is_empty() => format!("{} site", engine_name(site)),
+                    _ => format!("{} site, from {}", engine_name(site), crate::web::host(&site.info().repo)),
+                };
+                let detail = p.fonts.fit(&format!("{}  ·  {kind}", site.domain()), 13.0 * dp, room);
+                p.text(&detail, 13.0 * dp, x, y + 48.0 * dp, DIM);
+                self.hits.push((Rect::new(l, y, self.w - l, row), Cmd::Install(site), None));
+                let r = Rect::new(self.w - 16.0 * dp - bw, y + 14.0 * dp, bw, 36.0 * dp);
+                if on {
+                    p.round_rect(r, r.h / 2.0, LINE);
+                    p.round_rect(r.inset(1.0 * dp), r.h / 2.0, BG);
+                    p.fonts.bold = true;
+                    p.centered(label, 14.0 * dp, r, PRIMARY);
+                    p.fonts.bold = false;
+                    self.hits.push((r, Cmd::Install(site), None));
+                } else {
+                    self.button(p, r, label, PRIMARY, ON_PRIMARY, Cmd::Install(site));
+                }
+            }
+            y += row;
+        }
+        for (i, url) in repos.iter().enumerate() {
+            let count = Site::all().iter().filter(|s| s.info().repo == *url).count();
+            let detail = format!("{}  ·  {count} sites", crate::web::host(url));
+            self.row(p, y, row, Lead::Icon(Icon::Public), url, &detail, TEXT, self.w - 56.0 * dp);
+            self.hits.push((Rect::new(l, y, self.w - l, row), Cmd::Nothing, None));
+            self.icon_button(p, self.w - 32.0 * dp, y + row / 2.0, Icon::Delete, DIM, Cmd::RemoveRepo(i));
+            y += row;
+        }
+        self.row(p, y, row, Lead::Icon(Icon::Add), "Add a list", "By its address", PRIMARY, self.w - 16.0 * dp);
+        self.hits.push((Rect::new(l, y, self.w - l, row), Cmd::AddRepo, None));
+        self.bar(p, "Sites", true);
+        if !repos.is_empty() {
+            self.actions(p, &[(Icon::Refresh, Cmd::RefreshRepos)]);
+        }
+    }
+
     fn draw_history(&mut self, p: &mut Painter) {
         let dp = self.dp;
         let (l, top, end) = (self.left, self.top + 64.0 * dp, self.tabs_top());
@@ -2687,14 +2899,14 @@ impl App {
         let (l, top, end) = (self.left, self.top + 64.0 * dp, self.tabs_top());
         let Some(b) = self.browse.take() else {
             let (row, head) = (64.0 * dp, 44.0 * dp);
-            let mut lines: Vec<(Option<&str>, Option<Site>)> = Vec::new();
-            for site in Site::ALL {
+            let mut lines: Vec<(Option<&str>, Option<Site>)> = vec![(None, None)];
+            for site in by_language(Site::all().into_iter().filter(|s| self.store.installed(*s))) {
                 if lines.iter().rev().find_map(|l| l.1).is_none_or(|s| s.language() != site.language()) {
                     lines.push((Some(site.language()), None));
                 }
                 lines.push((None, Some(site)));
             }
-            let height: f32 = lines.iter().map(|l| if l.1.is_some() { row } else { head }).sum();
+            let height: f32 = lines.iter().map(|l| if l.0.is_some() { head } else { row }).sum();
             let s = &mut self.scroll[5];
             s.max = (height + 8.0 * dp - (end - top)).max(0.0);
             s.by(0.0);
@@ -2708,14 +2920,7 @@ impl App {
                         y += head;
                     }
                     (_, Some(site)) => {
-                        // A letter in place of the site's own icon.
-                        let a = Rect::new(l + 16.0 * dp, y + 12.0 * dp, 40.0 * dp, 40.0 * dp);
-                        let n = Site::ALL.iter().position(|s| *s == site).unwrap_or(0);
-                        p.round_rect(a, 10.0 * dp, TONES[n % TONES.len()]);
-                        let letter: String = site.name().chars().take(1).collect();
-                        p.fonts.bold = true;
-                        p.centered(&letter, 18.0 * dp, a, ON_PRIMARY_BOX);
-                        p.fonts.bold = false;
+                        avatar(p, site, Rect::new(l + 16.0 * dp, y + 12.0 * dp, 40.0 * dp, 40.0 * dp), dp);
                         let x = l + 72.0 * dp;
                         p.text(site.name(), 16.0 * dp, x, y + 29.0 * dp, TEXT);
                         p.text(site.domain(), 13.0 * dp, x, y + 48.0 * dp, DIM);
@@ -2723,7 +2928,13 @@ impl App {
                         self.hits.push((Rect::new(l, y, self.w - l, row), Cmd::Site(site), None));
                         y += row;
                     }
-                    _ => {}
+                    (None, None) => {
+                        let known = Site::all().len();
+                        let detail = format!("{known} sites to choose from, or your own lists");
+                        self.row(p, y, row, Lead::Icon(Icon::Add), "Add sites", &detail, PRIMARY, self.w - 16.0 * dp);
+                        self.hits.push((Rect::new(l, y, self.w - l, row), Cmd::Extensions, None));
+                        y += row;
+                    }
                 }
             }
             self.bar(p, "Browse", false);

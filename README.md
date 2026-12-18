@@ -17,8 +17,11 @@ and is being extended in stages; it is not a full port.
 - Search by title and source, and categories with a fixed order
 - Imports reading progress, categories and reading modes from Mihon backups
 - Progress, history and read marks, stored only in the app's private folder
-- Reads, searches and downloads from six sites: MANGA/in/UA, HoneyManga
+- Reads, searches and downloads from online sites: MANGA/in/UA, HoneyManga
   and Zenko (Ukrainian), MangaKatana, Mangatown and Weeb Central (English)
+  are built in, and 15 more can be added from Browse, as can sites from lists
+  of your own. Sites made with the WordPress themes Madara and MangaThemesia
+  need only a line in such a list
 - An Updates tab with the new chapters of the library, which the app looks
   for by itself (every 24 hours unless changed in More), and can download
   as soon as they are found
@@ -30,7 +33,7 @@ and is being extended in stages; it is not a full port.
 - Opens your manga files for reading only. The app writes only to its own
   folders, and only deletes its own downloads
 
-Not supported: Mihon extensions, other sites, trackers,
+Not supported: Mihon extensions, sites on other engines, trackers,
 PDF and AVIF files, and archives with a password or split into parts. Of an
 EPUB, only the images are shown.
 
@@ -51,7 +54,8 @@ because Android offers no read-only permission that covers CBZ files.
 
 ## Online titles
 
-Browse lists the sites. A title opened there can be read at once, added to the
+Browse lists the sites that are added; "Add sites" shows all the sites the app
+knows, by language, with a button to add or remove each. A title opened there can be read at once, added to the
 library, or downloaded by chapter (the arrow in a circle) or as a whole
 ("Download unread"). Tapping a chapter that is loading stops it; tapping the
 check mark twice deletes the file.
@@ -77,8 +81,28 @@ with a button to pause and go on, and one to cancel all.
 The internet is only used for these sites, when you browse, read, refresh or
 open online titles and for their covers. Requests carry the app's name and
 version, no cookies and nothing about you. Sites change and may stop working;
-`cargo run --release --example check_sources` tells which ones still do. Some
+`cargo run --release --example check_sources` tells which ones still do
+(add `"" lists` for the sites of lists only). Some
 list no chapters for titles that have an official publisher.
+
+## Lists of sites
+
+Below the sites, "Add a list" takes the address of a list of sites, such as a
+file on GitHub. The app reads it, shows its sites with the others and fetches it
+again on Refresh. A list is a JSON file like the one that comes with the app,
+`assets/sites.json`:
+
+    {"sites": [
+      {"name": "Mangasushi", "lang": "en", "url": "https://mangasushi.org", "engine": "madara"},
+      {"name": "Thunder Scans", "lang": "en", "url": "https://en-thunderscans.com",
+       "engine": "mangathemesia", "path": "comics"}
+    ]}
+
+`engine` is `madara` or `mangathemesia`; `path` is the folder the site keeps
+its titles in, `manga` when left out. `lang` is a language code, as Mihon gives
+it, and `name` should be the one Mihon uses, so that backups find the site.
+Only descriptions of sites are downloaded, never code. Sites behind Cloudflare's
+check, or with images in AVIF, cannot be read yet.
 
 ## Importing from Mihon
 
@@ -89,8 +113,9 @@ dropped into the window. Backups made by Suwayomi and Aniyomi also work.
 Importing only adds: chapters already read stay read, and the later page wins.
 It can be repeated at any time. Chapters are matched by the address hash in the
 names of Mihon's downloads, then by name, then by number. Titles from the sites
-above are added with their chapter lists and progress; of other sources, only
-chapters whose files are in the library get progress. To see what an import would do:
+the app knows are added with their chapter lists and progress, and their sites
+are added to Browse; of other sources, only chapters whose files are in the
+library get progress. To see what an import would do:
 
     cargo run --release --example check_backup -- <library folder> <backup>
 

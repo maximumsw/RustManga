@@ -258,7 +258,7 @@ pub fn join(
         }
         let mut rest = Vec::new();
         for (i, m) in local.iter().enumerate() {
-            if taken[i] || !same(&m.source, t.site.folder()) {
+            if taken[i] || !same(&m.source, &t.site.folder()) {
                 continue;
             }
             let online = |c: &Chapter| {

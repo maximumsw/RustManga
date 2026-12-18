@@ -3,7 +3,7 @@
 
 use crate::loader::Download;
 use crate::shelf::Shelf;
-use crate::source::Site;
+use crate::source::{self, Site};
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
@@ -118,11 +118,25 @@ pub struct Store {
     pub paused: bool,
     /// When the updates were last looked at.
     pub seen: u64,
+    /// Domains of the sites shown in Browse; `None` until the user picks,
+    /// which shows the sites built in.
+    installed: Option<BTreeSet<String>>,
+    /// Addresses of lists of sites the user added.
+    pub repos: Vec<String>,
     dirty: bool,
 }
 
 impl Store {
     pub fn load(file: Option<PathBuf>) -> Store {
+        // Titles and downloads name their sites, so these must be known first.
+        let lists = file.as_ref().map(|f| f.with_file_name("sites.json"));
+        let lists = lists.and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
+        let lists: HashMap<String, String> = serde_json::from_str(&lists).unwrap_or_default();
+        for (repo, text) in &lists {
+            for info in source::parse_list(text, repo).unwrap_or_default() {
+                Site::add(info);
+            }
+        }
         let shelf = Shelf::load(file.as_ref().map(|f| f.with_file_name("online.json")));
         let mut s = Store {
             file,
@@ -142,6 +156,8 @@ impl Store {
             queue: Vec::new(),
             paused: false,
             seen: 0,
+            installed: None,
+            repos: Vec::new(),
             dirty: false,
         };
         let text = s.file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
@@ -159,6 +175,11 @@ impl Store {
                 ["fetchnew", v] => s.fetch_new = v == "1",
                 ["paused", v] => s.paused = v == "1",
                 ["seen", v] => s.seen = v.parse().unwrap_or(0),
+                ["sites", picked] => {
+                    let set = s.installed.get_or_insert_with(BTreeSet::new);
+                    set.extend(picked.split(' ').filter(|d| !d.is_empty()).map(str::to_string));
+                }
+                ["repo", url] => s.repos.push(url.into()),
                 ["dl", site, url, title, name, id] => {
                     if let Some(site) = Site::by_domain(site) {
                         let (url, title, name, id) = (url.into(), title.into(), name.into(), id.into());
@@ -297,6 +318,39 @@ impl Store {
         self.dirty |= changed.contains(&true);
     }
 
+    /// Whether the site is among those shown in Browse.
+    pub fn installed(&self, site: Site) -> bool {
+        self.installed.as_ref().map_or(site.builtin(), |set| set.contains(site.domain()))
+    }
+
+    pub fn install(&mut self, site: Site, yes: bool) {
+        if self.installed(site) == yes {
+            return;
+        }
+        let set = self.installed.get_or_insert_with(|| Site::all().into_iter().filter(|s| s.builtin()).map(|s| s.domain().to_string()).collect());
+        if yes {
+            set.insert(site.domain().to_string());
+        } else {
+            set.remove(site.domain());
+        }
+        self.dirty = true;
+    }
+
+    /// Keeps what a list of sites says, for the next start.
+    pub fn keep_list(&self, repo: &str, text: Option<&str>) {
+        let Some(file) = self.file.as_ref().map(|f| f.with_file_name("sites.json")) else { return };
+        let old = std::fs::read_to_string(&file).unwrap_or_default();
+        let mut lists: HashMap<String, String> = serde_json::from_str(&old).unwrap_or_default();
+        match text {
+            Some(t) => lists.insert(repo.to_string(), t.to_string()),
+            None => lists.remove(repo),
+        };
+        lists.retain(|r, _| self.repos.contains(r));
+        let tmp = file.with_extension("tmp");
+        let text = serde_json::to_string(&lists).unwrap_or_default();
+        let _ = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &file));
+    }
+
     pub fn touch(&mut self) {
         self.dirty = true;
     }
@@ -316,6 +370,12 @@ impl Store {
         }
         out += &format!("check\t{}\nfetchnew\t{}\n", self.check_hours, self.fetch_new as u8);
         out += &format!("paused\t{}\nseen\t{}\n", self.paused as u8, self.seen);
+        if let Some(set) = &self.installed {
+            out += &format!("sites\t{}\n", set.iter().cloned().collect::<Vec<_>>().join(" "));
+        }
+        for url in self.repos.iter().filter(|u| plain(u)) {
+            out += &format!("repo\t{url}\n");
+        }
         for d in &self.queue {
             let id = d.id.to_string_lossy();
             if [d.url.as_str(), &d.title, &d.name, &id].iter().all(|f| plain(f)) {

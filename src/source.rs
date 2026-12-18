@@ -1,19 +1,129 @@
 //! Online sources. What to ask each site for is taken from the Mihon
 //! extensions of the Keiyoushi project (Apache License 2.0).
 
-use crate::web::{escape, Send, Web};
+use crate::web::{escape, host, Send, Web};
 use scraper::{ElementRef, Html, Selector};
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::sync::{LazyLock, RwLock};
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Site {
+/// A site, by its place among those the app knows of.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Site(u16);
+
+impl std::fmt::Debug for Site {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// How a site is read: one of the sites built in, or a kind of site that
+/// many share, so that a description of the site is all that is needed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Engine {
     MangaInUa,
     HoneyManga,
     Zenko,
     MangaKatana,
     Mangatown,
     WeebCentral,
+    /// The WordPress theme "Madara".
+    Madara,
+    /// The WordPress theme "MangaReader" by Themesia.
+    Themesia,
+}
+
+impl Engine {
+    /// As lists of sites name it.
+    pub fn code(self) -> &'static str {
+        match self {
+            Engine::Madara => "madara",
+            Engine::Themesia => "mangathemesia",
+            _ => "",
+        }
+    }
+
+    fn parse(code: &str) -> Option<Engine> {
+        [Engine::Madara, Engine::Themesia].into_iter().find(|e| e.code() == code)
+    }
+
+    /// The folder titles are in, where the site does not say otherwise.
+    fn path(self) -> &'static str {
+        "manga"
+    }
+}
+
+/// What the app knows about a site.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Info {
+    pub name: String,
+    /// Language code, as Mihon gives it.
+    pub lang: String,
+    /// Address of the home page, without a slash at the end.
+    pub home: String,
+    pub engine: Engine,
+    /// Folder of the titles, for engines that need it.
+    pub path: String,
+    /// Address of the list this came from; empty for the app's own.
+    pub repo: String,
+}
+
+impl Info {
+    fn builtin(name: &str, lang: &str, domain: &str, engine: Engine) -> Info {
+        let home = format!("https://{domain}");
+        Info { name: name.into(), lang: lang.into(), home, engine, path: String::new(), repo: String::new() }
+    }
+}
+
+/// The list of sites that comes with the app.
+pub const LIST: &str = include_str!("../assets/sites.json");
+
+/// Every site known, in the order they became known. Entries are never
+/// removed, so that a `Site` always stays valid; a changed one is replaced.
+static SITES: LazyLock<RwLock<Vec<&'static Info>>> = LazyLock::new(|| {
+    let mut all: Vec<&'static Info> = [
+        Info::builtin("MANGA/in/UA", "uk", "manga.in.ua", Engine::MangaInUa),
+        Info::builtin("HoneyManga", "uk", "honey-manga.com.ua", Engine::HoneyManga),
+        Info::builtin("Zenko", "uk", "zenko.online", Engine::Zenko),
+        Info::builtin("MangaKatana", "en", "mangakatana.com", Engine::MangaKatana),
+        Info::builtin("Mangatown", "en", "www.mangatown.com", Engine::Mangatown),
+        Info::builtin("Weeb Central", "en", "weebcentral.com", Engine::WeebCentral),
+    ]
+    .into_iter()
+    .map(|i| &*Box::leak(Box::new(i)))
+    .collect();
+    for info in parse_list(LIST, "").unwrap_or_default() {
+        if !all.iter().any(|a| host(&a.home) == host(&info.home)) {
+            all.push(Box::leak(Box::new(info)));
+        }
+    }
+    RwLock::new(all)
+});
+
+/// Reads a list of sites: `{"sites": [{"name", "lang", "url", "engine", "path"?}]}`.
+/// Sites this app cannot read are left out.
+pub fn parse_list(text: &str, repo: &str) -> Result<Vec<Info>, String> {
+    let wrong = || "This is not a list of sites for this app".to_string();
+    let v: Value = serde_json::from_str(text).map_err(|_| wrong())?;
+    let sites = v["sites"].as_array().ok_or_else(wrong)?;
+    let plain = |s: &str| !s.is_empty() && !s.contains(['\t', '\n', '\r']) && s.len() < 200;
+    let mut out = Vec::new();
+    for s in sites {
+        let (name, lang, home) = (one_line(text_of(&s["name"])), text_of(&s["lang"]), text_of(&s["url"]).trim_end_matches('/'));
+        let Some(engine) = Engine::parse(text_of(&s["engine"])) else { continue };
+        let web = home.starts_with("https://") || home.starts_with("http://");
+        if !web || !plain(&name) || !plain(lang) || !plain(home) || host(home).is_empty() {
+            continue;
+        }
+        let path = text_of(&s["path"]).trim_matches('/');
+        let path = if path.is_empty() || !plain(path) { engine.path() } else { path };
+        let (lang, repo) = (lang.to_lowercase(), repo.to_string());
+        // Addresses within the site start at its root.
+        let scheme = if home.starts_with("http://") { "http" } else { "https" };
+        let home = format!("{scheme}://{}", host(home));
+        out.push(Info { name, lang, home, engine, path: path.to_string(), repo });
+    }
+    Ok(out)
 }
 
 /// A chapter as a site lists it.
@@ -83,58 +193,82 @@ impl Title {
     }
 }
 
+#[allow(non_upper_case_globals)]
 impl Site {
-    pub const ALL: [Site; 6] =
-        [Site::MangaInUa, Site::HoneyManga, Site::Zenko, Site::MangaKatana, Site::Mangatown, Site::WeebCentral];
+    pub const MangaInUa: Site = Site(0);
+    pub const HoneyManga: Site = Site(1);
+    pub const Zenko: Site = Site(2);
+    pub const MangaKatana: Site = Site(3);
+    pub const Mangatown: Site = Site(4);
+    pub const WeebCentral: Site = Site(5);
+}
+
+impl Site {
+    /// Every site known: those built in, then those of lists.
+    pub fn all() -> Vec<Site> {
+        (0..SITES.read().unwrap().len() as u16).map(Site).collect()
+    }
+
+    pub fn info(self) -> &'static Info {
+        SITES.read().unwrap()[self.0 as usize]
+    }
+
+    /// Makes a site known, or updates what is known about it.
+    pub fn add(info: Info) -> Site {
+        let mut all = SITES.write().unwrap();
+        match all.iter().position(|a| host(&a.home) == host(&info.home)) {
+            // The sites built in are not for lists to change.
+            Some(i) if i < 6 || *all[i] == info => Site(i as u16),
+            Some(i) => {
+                all[i] = Box::leak(Box::new(info));
+                Site(i as u16)
+            }
+            None => {
+                all.push(Box::leak(Box::new(info)));
+                Site(all.len() as u16 - 1)
+            }
+        }
+    }
+
+    /// Place among the sites known, which stays the same while the app runs.
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
+
+    /// Whether the app has the site in it, rather than in a list.
+    pub fn builtin(self) -> bool {
+        self.0 < 6
+    }
+
+    pub fn engine(self) -> Engine {
+        self.info().engine
+    }
 
     /// As Mihon names it.
     pub fn name(self) -> &'static str {
-        match self {
-            Site::MangaInUa => "MANGA/in/UA",
-            Site::HoneyManga => "HoneyManga",
-            Site::Zenko => "Zenko",
-            Site::MangaKatana => "MangaKatana",
-            Site::Mangatown => "Mangatown",
-            Site::WeebCentral => "Weeb Central",
-        }
+        &self.info().name
     }
 
     pub fn language(self) -> &'static str {
-        match self {
-            Site::MangaInUa | Site::HoneyManga | Site::Zenko => "Ukrainian",
-            Site::MangaKatana | Site::Mangatown | Site::WeebCentral => "English",
-        }
+        language(&self.info().lang)
     }
 
     /// Name of the folder that Mihon keeps downloads from here in.
-    pub fn folder(self) -> &'static str {
-        match self {
-            Site::MangaInUa => "MANGA_in_UA (UK)",
-            Site::HoneyManga => "HoneyManga (UK)",
-            Site::Zenko => "Zenko (UK)",
-            Site::MangaKatana => "MangaKatana (EN)",
-            Site::Mangatown => "Mangatown (EN)",
-            Site::WeebCentral => "Weeb Central (EN)",
-        }
+    pub fn folder(self) -> String {
+        let name = format!("{} ({})", self.name(), self.info().lang.to_uppercase());
+        name.chars().map(|c| if "\"*/:<>?\\|".contains(c) || c.is_control() { '_' } else { c }).collect()
     }
 
     pub fn domain(self) -> &'static str {
-        match self {
-            Site::MangaInUa => "manga.in.ua",
-            Site::HoneyManga => "honey-manga.com.ua",
-            Site::Zenko => "zenko.online",
-            Site::MangaKatana => "mangakatana.com",
-            Site::Mangatown => "www.mangatown.com",
-            Site::WeebCentral => "weebcentral.com",
-        }
+        host(&self.info().home)
     }
 
     pub fn by_name(name: &str) -> Option<Site> {
-        Site::ALL.into_iter().find(|s| s.name().eq_ignore_ascii_case(name))
+        Site::all().into_iter().find(|s| s.name().eq_ignore_ascii_case(name))
     }
 
     pub fn by_domain(domain: &str) -> Option<Site> {
-        Site::ALL.into_iter().find(|s| s.domain() == domain)
+        Site::all().into_iter().find(|s| s.domain() == domain)
     }
 
     /// Stands for something on the site wherever a file path is expected.
@@ -171,7 +305,7 @@ impl Site {
 
     /// Sent along with requests for images, which some sites insist on.
     pub fn referer(self) -> String {
-        format!("https://{}/", self.domain())
+        format!("{}/", self.info().home)
     }
 
     fn absolute(self, url: &str) -> String {
@@ -180,7 +314,7 @@ impl Site {
         } else if url.starts_with("//") {
             format!("https:{url}")
         } else {
-            format!("https://{}/{}", self.domain(), url.trim_start_matches('/'))
+            format!("{}/{}", self.info().home, url.trim_start_matches('/'))
         }
     }
 
@@ -188,8 +322,10 @@ impl Site {
     pub fn search(self, web: &dyn Web, query: &str, page: usize) -> Result<Found, String> {
         let query = query.trim();
         let q = escape(query);
-        match self {
-            Site::MangaInUa => {
+        match self.engine() {
+            Engine::Madara => self.madara_search(web, query, page),
+            Engine::Themesia => self.themesia_search(web, query, page),
+            Engine::MangaInUa => {
                 let url = format!("https://manga.in.ua/engine/ajax/mgsearch.php?mode=catalog&sort=pop&page={page}&per=36&q={q}");
                 let d = json(web, &url, Send::Nothing)?;
                 // Entries without a picture have been deleted.
@@ -198,7 +334,7 @@ impl Site {
                     .map(|t| Title::new(self, text(&t["url"]), &plain(text(&t["name"])), text(&t["img"])));
                 Ok(Found { titles: titles.collect(), more: (page as u64) < d["pages"].as_u64().unwrap_or(1) })
             }
-            Site::HoneyManga => {
+            Engine::HoneyManga => {
                 let (d, more) = if query.is_empty() {
                     let body = json!({"page": page, "pageSize": 30, "sort": {"sortBy": "likes", "sortOrder": "DESC"}});
                     let d = json(web, &format!("{HONEY_API}/v2/manga/cursor-list"), Send::Json(&body.to_string()))?;
@@ -213,7 +349,7 @@ impl Site {
                 let titles = list(&d).filter(|t| text(&t["type"]) != "Новела").map(honey_title);
                 Ok(Found { titles: titles.collect(), more })
             }
-            Site::Zenko => {
+            Engine::Zenko => {
                 if query.chars().count() == 1 {
                     return Err("This site needs at least 2 letters".into());
                 }
@@ -226,7 +362,7 @@ impl Site {
                 let titles = list(&d["data"]).filter(|t| text(&t["category"]) != "RANOBE").map(zenko_title);
                 Ok(Found { titles: titles.collect(), more: d["meta"]["hasNextPage"] == true })
             }
-            Site::MangaKatana => {
+            Engine::MangaKatana => {
                 let url = if query.is_empty() {
                     format!("https://mangakatana.com/page/{page}")
                 } else {
@@ -251,7 +387,7 @@ impl Site {
                 }
                 Ok(Found { titles, more: first(d.root_element(), "a.next.page-numbers").is_some() })
             }
-            Site::Mangatown => {
+            Engine::Mangatown => {
                 let url = if query.is_empty() {
                     format!("https://www.mangatown.com/directory/0-0-0-0-0-0/{page}.htm")
                 } else {
@@ -267,7 +403,7 @@ impl Site {
                 let more = next.iter().any(|a| !attr(*a, "href").starts_with("javascript"));
                 Ok(Found { titles, more })
             }
-            Site::WeebCentral => {
+            Engine::WeebCentral => {
                 let sort = if query.is_empty() { "Popularity" } else { "Best%20Match" };
                 // The site reads these as separators.
                 let text: String = query.chars().map(|c| if "!#:(),-".contains(c) { ' ' } else { c }).collect();
@@ -291,8 +427,10 @@ impl Site {
 
     /// Everything about one title, with its chapters.
     pub fn title(self, web: &dyn Web, url: &str) -> Result<Title, String> {
-        let mut title = match self {
-            Site::MangaInUa => {
+        let mut title = match self.engine() {
+            Engine::Madara => self.madara_title(web, url)?,
+            Engine::Themesia => self.themesia_title(web, url)?,
+            Engine::MangaInUa => {
                 let d = html(web, &self.absolute(url))?;
                 let root = d.root_element();
                 let name = first(root, ".mt-title").map(words).ok_or("The site has changed, cannot read it")?;
@@ -317,7 +455,7 @@ impl Site {
                     .collect();
                 t
             }
-            Site::HoneyManga => {
+            Engine::HoneyManga => {
                 let d = json(web, &format!("{HONEY_API}/manga/{url}"), Send::Nothing)?;
                 let mut t = honey_title(&d);
                 t.about = text(&d["description"]).to_string();
@@ -332,7 +470,7 @@ impl Site {
                 }
                 t
             }
-            Site::Zenko => {
+            Engine::Zenko => {
                 let id = url.rsplit('/').next().unwrap_or(url);
                 let d = json(web, &format!("{ZENKO_API}/titles/{id}"), Send::Nothing)?;
                 let mut t = zenko_title(&d);
@@ -343,7 +481,7 @@ impl Site {
                 t.chapters = chapters.into_iter().map(|c| c.1).collect();
                 t
             }
-            Site::MangaKatana => {
+            Engine::MangaKatana => {
                 let d = html(web, &self.absolute(url))?;
                 let root = d.root_element();
                 let name = first(root, "h1.heading").map(words).ok_or("The site has changed, cannot read it")?;
@@ -355,7 +493,7 @@ impl Site {
                     .collect();
                 t
             }
-            Site::Mangatown => {
+            Engine::Mangatown => {
                 let d = html(web, &self.absolute(url))?;
                 let root = d.root_element();
                 let name = first(root, "h1").map(words).ok_or("The site has changed, cannot read it")?;
@@ -380,7 +518,7 @@ impl Site {
                 }
                 t
             }
-            Site::WeebCentral => {
+            Engine::WeebCentral => {
                 let d = html(web, &self.absolute(url))?;
                 let root = d.root_element();
                 let parts = select(root, "section[x-data] > section");
@@ -419,28 +557,30 @@ impl Site {
 
     pub fn pages(self, web: &dyn Web, chapter: &str) -> Result<Vec<Remote>, String> {
         let referer = self.referer();
-        let images: Vec<String> = match self {
-            Site::MangaInUa => {
+        let images: Vec<String> = match self.engine() {
+            Engine::Madara => self.madara_pages(web, chapter)?,
+            Engine::Themesia => self.themesia_pages(web, chapter)?,
+            Engine::MangaInUa => {
                 let d = html(web, &self.absolute(chapter))?;
                 let images = select(d.root_element(), ".rd-pages img");
                 images.iter().map(|i| i.attr("data-src").unwrap_or(attr(*i, "src")).to_string()).collect()
             }
-            Site::HoneyManga => {
+            Engine::HoneyManga => {
                 let d = json(web, &format!("{HONEY_API}/v3/chapters/{chapter}/frames"), Send::Nothing)?;
                 let mut frames: Vec<&Value> = list(&d).collect();
                 frames.sort_by_key(|f| f["frameIndex"].as_i64());
                 let address = |f: &&Value| format!("{HONEY_IMAGES}{}", text(&f["dataUrl"]).trim_start_matches("public-resources"));
                 frames.iter().map(address).collect()
             }
-            Site::Zenko => {
+            Engine::Zenko => {
                 let id = chapter.rsplit('/').next().unwrap_or(chapter);
                 let d = json(web, &format!("{ZENKO_API}/chapters/{id}"), Send::Nothing)?;
                 let mut pages: Vec<&Value> = list(&d["pages"]).collect();
                 pages.sort_by_key(|p| p["order"].as_i64());
                 pages.iter().map(|p| format!("{ZENKO_IMAGES}/{}", text(&p["content"]))).collect()
             }
-            Site::MangaKatana => katana_images(&web.text(&self.absolute(chapter), Send::Nothing)?),
-            Site::Mangatown => {
+            Engine::MangaKatana => katana_images(&web.text(&self.absolute(chapter), Send::Nothing)?),
+            Engine::Mangatown => {
                 let d = html(web, &self.absolute(chapter))?;
                 let root = d.root_element();
                 // The same list is there twice, above and below the page.
@@ -457,7 +597,7 @@ impl Site {
                 }
                 select(root, "#viewer img").iter().map(|i| attr(*i, "src").to_string()).collect()
             }
-            Site::WeebCentral => {
+            Engine::WeebCentral => {
                 let url = format!("{}/images?is_prev=False&reading_style=long_strip", self.absolute(chapter));
                 let d = html(web, &url)?;
                 let images = select(d.root_element(), "section > img");
@@ -469,6 +609,297 @@ impl Site {
             images.map(|u| Remote { url: self.absolute(u), referer: referer.clone(), wrapped: false }).collect();
         if pages.is_empty() { Err("The site shows no pages here".into()) } else { Ok(pages) }
     }
+}
+
+// ---- Engines --------------------------------------------------------------
+// After the Madara and MangaThemesia themes of the Keiyoushi project.
+
+/// What WordPress pages list titles with, for both themes.
+const MADARA_CARDS: &str = "div.page-item-detail, .manga__item, .c-tabs-item__content";
+const MADARA_PAGES: &str = "div.page-break, li.blocks-gallery-item, .reading-content .text-left";
+const THEMESIA_CARDS: &str = ".utao .uta .imgu, .listupd .bs .bsx, .listo .bs .bsx";
+const MADARA_PER_PAGE: usize = 20;
+
+impl Site {
+    fn madara_search(self, web: &dyn Web, query: &str, page: usize) -> Result<Found, String> {
+        let home = &self.info().home;
+        let mut form = vec![
+            ("action", "madara_load_more".to_string()),
+            ("page", (page - 1).to_string()),
+            ("template", "madara-core/content/content-archive".into()),
+            ("vars[paged]", "1".into()),
+            ("vars[template]", "archive".into()),
+            ("vars[posts_per_page]", MADARA_PER_PAGE.to_string()),
+            ("vars[post_type]", "wp-manga".into()),
+            ("vars[post_status]", "publish".into()),
+            ("vars[manga_archives_item_layout]", "big_thumbnail".into()),
+            // Novels cannot be read here.
+            ("vars[meta_query][0][key]", "_wp_manga_chapter_type".into()),
+            ("vars[meta_query][0][value]", "manga".into()),
+        ];
+        if query.is_empty() {
+            form.push(("vars[orderby]", "meta_value_num".into()));
+            form.push(("vars[meta_key]", "_wp_manga_views".into()));
+            form.push(("vars[order]", "DESC".into()));
+        } else {
+            form.push(("vars[s]", query.to_string()));
+        }
+        let body: Vec<String> = form.iter().map(|(k, v)| format!("{}={}", escape(k), escape(v))).collect();
+        let ajax = web.text(&format!("{home}/wp-admin/admin-ajax.php"), Send::Form(&body.join("&")));
+        if let Ok(page_html) = &ajax {
+            let titles = self.madara_cards(&Html::parse_document(page_html));
+            if !titles.is_empty() || page > 1 {
+                return Ok(Found { more: titles.len() >= MADARA_PER_PAGE, titles });
+            }
+        }
+        // Sites that turned the above off still have the ordinary pages.
+        let url = if query.is_empty() {
+            format!("{home}/{}/page/{page}/?m_orderby=views", self.info().path)
+        } else {
+            format!("{home}/page/{page}/?s={}&post_type=wp-manga", escape(query))
+        };
+        let d = html(web, &url)?;
+        let more = first(d.root_element(), ".nav-previous, nav.navigation-ajax, a.nextpostslink, .wp-pagenavi a.next").is_some();
+        Ok(Found { titles: self.madara_cards(&d), more })
+    }
+
+    fn madara_cards(self, d: &Html) -> Vec<Title> {
+        let mut titles: Vec<Title> = Vec::new();
+        for card in select(d.root_element(), MADARA_CARDS) {
+            let Some(a) = first(card, ".post-title a") else { continue };
+            let cover = first(card, "img").map(image).unwrap_or_default();
+            let t = Title::new(self, attr(a, "href"), &words(a), &cover);
+            if !t.url.is_empty() && !t.name.is_empty() && !titles.iter().any(|o| o.url == t.url) {
+                titles.push(t);
+            }
+        }
+        titles
+    }
+
+    fn madara_title(self, web: &dyn Web, url: &str) -> Result<Title, String> {
+        let address = self.absolute(url);
+        let d = html(web, &address)?;
+        let root = d.root_element();
+        let name = first(root, "div.post-title h3, div.post-title h1, #manga-title > h1").map(own_words);
+        let name = name.filter(|n| !n.is_empty()).ok_or("The site has changed, cannot read it")?;
+        let cover = first(root, "div.summary_image img").map(image).map(|c| full_size(&c)).unwrap_or_default();
+        let mut t = Title::new(self, url, &name, &cover);
+        let about = "div.description-summary div.summary__content, div.summary_content div.post-content_item > h5 + div, div.summary_content div.manga-excerpt";
+        t.about = first(root, about).map(words).unwrap_or_default();
+        let mut chapters = madara_chapters(root);
+        // Most sites send the chapters separately.
+        if chapters.is_empty() {
+            let ajax = format!("{}/ajax/chapters/", address.trim_end_matches('/'));
+            if let Ok(h) = web.text(&ajax, Send::Form("")) {
+                chapters = madara_chapters(Html::parse_document(&h).root_element());
+            }
+        }
+        if chapters.is_empty() {
+            if let Some(id) = madara_id(root) {
+                let form = format!("action=manga_get_chapters&manga={}", escape(&id));
+                let h = web.text(&format!("{}/wp-admin/admin-ajax.php", self.info().home), Send::Form(&form))?;
+                chapters = madara_chapters(Html::parse_document(&h).root_element());
+            }
+        }
+        // Newest first on the site.
+        t.chapters = chapters.into_iter().rev().map(|(u, name)| Entry { url: self.address(&u), name, ..Entry::default() }).collect();
+        Ok(t)
+    }
+
+    fn madara_pages(self, web: &dyn Web, chapter: &str) -> Result<Vec<String>, String> {
+        let url = self.absolute(chapter);
+        let mut d = html(web, &url)?;
+        // One page at a time, unless asked for all.
+        if first(d.root_element(), "#single-pager").is_some() {
+            d = html(web, &format!("{url}{}style=list", if url.contains('?') { '&' } else { '?' }))?;
+        }
+        let root = d.root_element();
+        if first(root, "#chapter-protector-data").is_some() {
+            return Err("This site hides its pages in a way this app cannot read yet".into());
+        }
+        let mut images: Vec<String> = Vec::new();
+        for block in select(root, MADARA_PAGES) {
+            if let Some(src) = first(block, "img").map(image).filter(|s| !s.is_empty() && !images.contains(s)) {
+                images.push(src);
+            }
+        }
+        if images.is_empty() && first(root, ".content-blocked.login-required").is_some() {
+            return Err("The site lets only its members read this".into());
+        }
+        Ok(images)
+    }
+
+    fn themesia_search(self, web: &dyn Web, query: &str, page: usize) -> Result<Found, String> {
+        let base = format!("{}/{}/", self.info().home, self.info().path);
+        // WordPress's own search, as some sites ignore the theme's.
+        let url = if query.is_empty() {
+            format!("{base}?page={page}&order=popular")
+        } else {
+            format!("{}/page/{page}/?s={}", self.info().home, escape(query))
+        };
+        let d = html(web, &url)?;
+        let mut titles: Vec<Title> = Vec::new();
+        for card in select(d.root_element(), THEMESIA_CARDS) {
+            let Some(a) = first(card, "a") else { continue };
+            let name = Some(attr(a, "title").to_string()).filter(|n| !n.trim().is_empty());
+            let name = name.or_else(|| first(card, ".tt").map(words)).unwrap_or_else(|| words(a));
+            let cover = first(card, "img").map(image).unwrap_or_default();
+            let t = Title::new(self, attr(a, "href"), &name, &cover);
+            if !t.url.is_empty() && !t.name.is_empty() && !titles.iter().any(|o| o.url == t.url) {
+                titles.push(t);
+            }
+        }
+        let more = first(d.root_element(), "div.pagination .next, div.hpage .r, a.next.page-numbers").is_some();
+        Ok(Found { titles, more })
+    }
+
+    fn themesia_title(self, web: &dyn Web, url: &str) -> Result<Title, String> {
+        let d = html(web, &self.absolute(url))?;
+        let root = d.root_element();
+        let part = first(root, "div.bigcontent, div.animefull, div.main-info, div.postbody").unwrap_or(root);
+        let name = first(part, ".entry-title, .ts-breadcrumb li:last-child span").map(words);
+        let name = name.filter(|n| !n.is_empty()).ok_or("The site has changed, cannot read it")?;
+        let cover = first(part, ".infomanga > div[itemprop=image] img, .thumb img").map(image).unwrap_or_default();
+        let mut t = Title::new(self, url, &name, &cover);
+        t.about = first(part, ".desc, .entry-content[itemprop=description]").map(words).unwrap_or_default();
+        // Newest first on the site.
+        for item in select(root, "div.bxcl li, div.cl li, #chapterlist li").into_iter().rev() {
+            // Chapters that have to be paid for first.
+            if first(item, "a[data-bs-target], a[data-coin], .locked-badge").is_some() {
+                continue;
+            }
+            let Some(a) = first(item, "a") else { continue };
+            let name = first(item, ".lch a, .chapternum").map(words).filter(|n| !n.is_empty()).unwrap_or_else(|| words(a));
+            t.chapters.push(Entry { url: self.address(attr(a, "href")), name, ..Entry::default() });
+        }
+        Ok(t)
+    }
+
+    fn themesia_pages(self, web: &dyn Web, chapter: &str) -> Result<Vec<String>, String> {
+        let page = web.text(&self.absolute(chapter), Send::Nothing)?;
+        let d = Html::parse_document(&page);
+        let root = d.root_element();
+        let mut images: Vec<String> = Vec::new();
+        for img in select(root, "div#readerarea img") {
+            let src = image(img);
+            if !src.is_empty() && !images.contains(&src) {
+                images.push(src);
+            }
+        }
+        if !images.is_empty() {
+            return Ok(images);
+        }
+        // Many sites have a script put the pages in: `ts_reader.run({..."images":[...]})`,
+        // sometimes written out in base64.
+        let coded = select(root, "script").into_iter().map(|s| attr(s, "src")).find_map(|s| s.strip_prefix("data:text/javascript;base64,"));
+        let script = coded.and_then(base64).map(|b| String::from_utf8_lossy(&b).into_owned());
+        Ok(image_array(script.as_deref().unwrap_or(&page)))
+    }
+}
+
+/// Chapter addresses and names of a Madara page, newest first.
+fn madara_chapters(root: ElementRef) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for item in select(root, "li.wp-manga-chapter") {
+        let Some(a) = first(item, "a") else { continue };
+        let href = attr(a, "href").trim();
+        if href.is_empty() || href.starts_with('#') || href.starts_with("javascript") || out.iter().any(|c| c.0 == href) {
+            continue;
+        }
+        out.push((href.to_string(), words(a)));
+    }
+    out
+}
+
+/// The number WordPress knows a Madara title by.
+fn madara_id(root: ElementRef) -> Option<String> {
+    let found = [
+        ("[id^=manga-chapters-holder]", "data-id"),
+        ("input.rating-post-id", "value"),
+        ("a[data-post]", "data-post"),
+        ("#manga-reading-nav-head[data-id]", "data-id"),
+    ];
+    found.iter().map(|(what, name)| attr_of(root, what, name).trim()).find(|v| !v.is_empty()).map(str::to_string)
+}
+
+/// The address of a picture, which pages that load pictures late keep aside.
+fn image(e: ElementRef) -> String {
+    for name in ["data-src", "data-lazy-src", "data-lzl-src", "data-cfsrc", "data-manga-src"] {
+        if let Some(v) = e.value().attr(name).map(str::trim).filter(|v| !v.is_empty()) {
+            return v.to_string();
+        }
+    }
+    if let Some(set) = e.value().attr("srcset").filter(|s| !s.trim().is_empty()) {
+        // The widest of "a.jpg 300w, b.jpg 600w".
+        let size = |d: &str| d.trim_end_matches(['w', 'x']).parse::<f32>().unwrap_or(0.0);
+        let options = set.split(", ").filter_map(|o| {
+            let mut parts = o.split_whitespace();
+            Some((parts.next()?, parts.next().map_or(0.0, size)))
+        });
+        if let Some((url, _)) = options.max_by(|a, b| a.1.total_cmp(&b.1)) {
+            return url.to_string();
+        }
+    }
+    attr(e, "src").trim().to_string()
+}
+
+/// The picture WordPress made a smaller copy from: "a-193x278.jpg" is "a.jpg".
+fn full_size(url: &str) -> String {
+    let Some((stem, ext)) = url.rsplit_once('.') else { return url.to_string() };
+    let Some((name, size)) = stem.rsplit_once('-') else { return url.to_string() };
+    let numbers = size.split_once('x').filter(|(w, h)| {
+        let digits = |s: &str| !s.is_empty() && s.len() < 5 && s.bytes().all(|b| b.is_ascii_digit());
+        digits(w) && digits(h)
+    });
+    if numbers.is_some() && ext.len() <= 4 && !ext.contains('/') { format!("{name}.{ext}") } else { url.to_string() }
+}
+
+/// A list of pictures in a script: `"images": ["a.jpg", ...]`.
+fn image_array(script: &str) -> Vec<String> {
+    for key in ["\"images\"", "'images'", "images", "imageUrls"] {
+        for (i, _) in script.match_indices(key) {
+            let rest = script[i + key.len()..].trim_start_matches(['"', '\'']).trim_start();
+            let Some(rest) = rest.strip_prefix([':', '=']).map(str::trim_start) else { continue };
+            if !rest.starts_with('[') {
+                continue;
+            }
+            let Some(end) = rest.find(']') else { continue };
+            if let Ok(list) = serde_json::from_str::<Vec<String>>(&rest[..=end]) {
+                if !list.is_empty() {
+                    return list;
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn base64(text: &str) -> Option<Vec<u8>> {
+    let value = |c: u8| match c {
+        b'A'..=b'Z' => Some(c - b'A'),
+        b'a'..=b'z' => Some(c - b'a' + 26),
+        b'0'..=b'9' => Some(c - b'0' + 52),
+        b'+' | b'-' => Some(62),
+        b'/' | b'_' => Some(63),
+        _ => None,
+    };
+    let (mut out, mut bits, mut n) = (Vec::new(), 0u32, 0);
+    for c in text.bytes().filter(|c| !c.is_ascii_whitespace() && *c != b'=') {
+        bits = bits << 6 | value(c)? as u32;
+        n += 6;
+        if n >= 8 {
+            n -= 8;
+            out.push((bits >> n) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Text of an element without that of the elements inside it, such as badges.
+fn own_words(e: ElementRef) -> String {
+    let own: Vec<&str> = e.children().filter_map(|c| c.value().as_text().map(|t| &**t)).collect();
+    let text = one_line(&own.join(" "));
+    if text.is_empty() { words(e) } else { text }
 }
 
 impl Remote {
@@ -573,6 +1004,32 @@ fn list(v: &Value) -> impl Iterator<Item = &Value> {
     v.as_array().into_iter().flatten()
 }
 
+fn language(code: &str) -> &'static str {
+    match code {
+        "uk" => "Ukrainian",
+        "en" => "English",
+        "es" | "es-419" => "Spanish",
+        "pt" | "pt-br" => "Portuguese",
+        "fr" => "French",
+        "id" => "Indonesian",
+        "it" => "Italian",
+        "pl" => "Polish",
+        "tr" => "Turkish",
+        "ar" => "Arabic",
+        "de" => "German",
+        "ja" => "Japanese",
+        "ko" => "Korean",
+        "zh" => "Chinese",
+        "vi" => "Vietnamese",
+        "th" => "Thai",
+        _ => "Other",
+    }
+}
+
+fn text_of(v: &Value) -> &str {
+    v.as_str().unwrap_or("")
+}
+
 fn text(v: &Value) -> &str {
     v.as_str().unwrap_or("")
 }
@@ -632,6 +1089,45 @@ mod tests {
         let page = "var ab=['x/0.jpg',];var cd=['y/0.jpg','y/1.jpg',];$('#a').attr('data-src', cd[i]); <img data-src=\"#\">";
         assert_eq!(katana_images(page), ["y/0.jpg", "y/1.jpg"]);
         assert!(katana_images("<img data-src=\"#\">").is_empty());
+    }
+
+    #[test]
+    fn lists_of_sites() {
+        let sites = parse_list(LIST, "").unwrap();
+        assert!(sites.len() >= 10 && sites.iter().all(|s| s.lang == "en" && !s.path.is_empty()));
+        assert_eq!(Site::all()[6].info(), &sites[0], "the list that comes with the app is known");
+        assert_eq!(Site::MangaInUa.folder(), "MANGA_in_UA (UK)");
+        assert_eq!(Site::WeebCentral.folder(), "Weeb Central (EN)");
+        let list = r#"{"sites":[{"name":" A\tB ","lang":"PT-BR","url":"https://a.example/x/","engine":"mangathemesia","path":"/comics/"},
+            {"name":"No engine","lang":"en","url":"https://b.example","engine":"apk"},{"name":"C","lang":"en","url":"ftp://c","engine":"madara"}]}"#;
+        let sites = parse_list(list, "r").unwrap();
+        assert_eq!(sites.len(), 1);
+        let a = &sites[0];
+        assert_eq!((a.name.as_str(), a.lang.as_str(), a.home.as_str(), a.path.as_str()), ("A B", "pt-br", "https://a.example", "comics"));
+        assert!(parse_list("[]", "").is_err());
+        let site = Site::add(a.clone());
+        assert_eq!((site.domain(), site.language(), Site::by_domain("a.example")), ("a.example", "Portuguese", Some(site)));
+        assert_eq!(Site::add(Info { name: "New".into(), ..a.clone() }), site);
+        assert_eq!(site.name(), "New");
+        assert_eq!(site.absolute("https://a.example/comics/t/"), "https://a.example/comics/t/");
+        assert_eq!(site.absolute(&site.address("https://a.example/comics/t/")), "https://a.example/comics/t/");
+        // Lists cannot change the sites built in.
+        Site::add(Info { home: "https://zenko.online".into(), ..a.clone() });
+        assert_eq!(Site::Zenko.name(), "Zenko");
+    }
+
+    #[test]
+    fn theme_pages() {
+        let d = Html::parse_fragment(r#"<img data-src=" a.jpg "><img srcset="s.jpg 300w, l.jpg 900w, m.jpg 600w"><img src="b.jpg">"#);
+        let found: Vec<String> = select(d.root_element(), "img").into_iter().map(image).collect();
+        assert_eq!(found, ["a.jpg", "l.jpg", "b.jpg"]);
+        assert_eq!(full_size("https://a/b/cover-193x278.jpg"), "https://a/b/cover.jpg");
+        assert_eq!(full_size("https://a/b/one-piece.webp"), "https://a/b/one-piece.webp");
+        let script = r#"ts_reader.run({"post_id":1,"sources":[{"source":"S","images":["https:\/\/a\/1.jpg","https:\/\/a\/2.jpg"]}]});"#;
+        assert_eq!(image_array(script), ["https://a/1.jpg", "https://a/2.jpg"]);
+        assert_eq!(base64("dHNfcmVhZGVyLnJ1bih7").unwrap(), b"ts_reader.run({");
+        let page = Html::parse_fragment(r#"<h1 class="x">Name <span class="hot">HOT</span></h1>"#);
+        assert_eq!(own_words(first(page.root_element(), "h1").unwrap()), "Name");
     }
 
     #[test]

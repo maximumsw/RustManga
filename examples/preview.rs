@@ -118,6 +118,15 @@ fn main() {
     s.shot("6history.png");
     s.press("Tab(Browse)");
     s.shot("6browse.png");
+    s.press("Extensions");
+    s.press("Install(Akaza Scans)");
+    s.shot("6sites.png");
+    s.press("AddRepo");
+    s.shot("6list.png");
+    s.app.back();
+    s.app.back();
+    s.settle();
+    s.shot("6browse2.png");
     s.press("Tab(Updates)");
     s.shot("6updates.png");
     s.press("Tab(More)");

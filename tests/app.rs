@@ -104,6 +104,13 @@ impl Web for FakeWeb {
                 r#"{"pages":[{"order":2,"content":"p2"},{"order":1,"content":"p1"},{"order":3,"content":"p3"}]}"#.into()
             }
             p if p.starts_with("https://storage.zenko.online/") => return Ok(jpeg(300, 450, 9)),
+            // A list of sites, with one on the Madara theme.
+            "https://example.org/sites.json" => {
+                r#"{"sites":[{"name":"Тест","lang":"uk","url":"https://madara.example/","engine":"madara"},{"name":"Unknown","lang":"en","url":"https://x.example","engine":"other"}]}"#.into()
+            }
+            "https://madara.example/wp-admin/admin-ajax.php" => {
+                r#"<div class="page-item-detail"><div class="post-title"><a href="https://madara.example/manga/a/">Альфа</a></div><img data-src="https://madara.example/a-175x238.jpg"></div>"#.into()
+            }
             _ => return Err(format!("unexpected request: {url}")),
         };
         Ok(reply.into_bytes())
@@ -711,4 +718,55 @@ fn updates_and_the_download_queue() {
     assert!(own.join(format!("{name}.cbz")).is_file());
     assert_eq!(count(&mut d, "Unqueue("), 0);
     assert!(!d.state(&t).contains("\ndl\t"), "{}", d.state(&t));
+}
+
+#[test]
+fn sites_can_be_added() {
+    let t = fixture("sites");
+    let mut d = Driver::new(&t);
+    d.press("Tab(Browse)");
+    d.app.render();
+    let shown = |d: &mut Driver| {
+        d.app.render();
+        d.app.targets().into_iter().filter_map(|t| t.0.strip_prefix("Site(").map(|s| s.trim_end_matches(')').to_string())).collect::<Vec<_>>()
+    };
+    assert_eq!(shown(&mut d), ["MANGA/in/UA", "HoneyManga", "Zenko", "MangaKatana", "Mangatown", "Weeb Central"]);
+
+    // A site of the list that comes with the app.
+    d.press("Extensions");
+    d.press("Install(Akaza Scans)");
+    d.press("Install(Zenko)");
+    assert!(d.app.back());
+    d.settle();
+    assert_eq!(shown(&mut d), ["MANGA/in/UA", "HoneyManga", "MangaKatana", "Mangatown", "Weeb Central", "Akaza Scans"]);
+
+    // A list of the user's own, typed without "https://".
+    d.press("Extensions");
+    d.press("AddRepo");
+    d.app.text("example.org/sites.json");
+    d.press("Enter");
+    d.settle();
+    assert!(d.state(&t).contains("repo\thttps://example.org/sites.json\n"));
+    d.press("Install(Тест)");
+    assert!(d.app.back());
+    d.settle();
+    d.press("Site(Тест)");
+    d.settle();
+    d.app.render();
+    assert!(d.app.targets().iter().any(|t| t.0 == "Result(0)"), "the Madara site was asked");
+
+    // All of it is still there after a restart.
+    let kept = fs::read_to_string(t.0.join("private/sites.json")).unwrap();
+    assert!(kept.contains("madara.example"));
+    let mut d = Driver::new(&t);
+    d.press("Tab(Browse)");
+    assert_eq!(shown(&mut d), ["MANGA/in/UA", "HoneyManga", "Тест", "MangaKatana", "Mangatown", "Weeb Central", "Akaza Scans"]);
+
+    // Taking the list away takes its sites with it.
+    d.press("Extensions");
+    d.app.key(Key::End);
+    d.press("RemoveRepo(0)");
+    assert!(d.app.back());
+    d.settle();
+    assert!(!shown(&mut d).contains(&"Тест".to_string()));
 }
