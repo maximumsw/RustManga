@@ -1,6 +1,6 @@
 # Changes
 
-## Unreleased
+## 0.10.1
 
 - The list of sites no longer comes with the app: it is kept in
   [RustManga-sites](https://github.com/maximumsw/RustManga-sites) and added by
