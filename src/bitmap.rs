@@ -22,6 +22,47 @@ impl Bitmap {
         Ok(Bitmap { w, h, px })
     }
 
+    /// The page without plain white or black margins, if it has any. Specks
+    /// of dust or JPEG noise do not count as content.
+    pub fn crop_borders(&self) -> Option<Bitmap> {
+        let (w, h) = (self.w, self.h);
+        if w < 16 || h < 16 {
+            return None;
+        }
+        let light = |p: u32| (p & 255) + (p >> 8 & 255) + (p >> 16 & 255);
+        let corners = [self.px[0], self.px[w - 1], self.px[(h - 1) * w], self.px[h * w - 1]];
+        // Margins are the colour most corners have, if it is near white or black.
+        let white = corners.iter().filter(|p| light(**p) > 3 * 225).count();
+        let black = corners.iter().filter(|p| light(**p) < 3 * 30).count();
+        let plain: Box<dyn Fn(u32) -> bool> = if white >= 3 {
+            Box::new(move |p| light(p) > 3 * 210)
+        } else if black >= 3 {
+            Box::new(move |p| light(p) < 3 * 45)
+        } else {
+            return None;
+        };
+        // A line is margin when nearly all of it is plain.
+        let row_plain = |y: usize| self.px[y * w..][..w].iter().filter(|p| !plain(**p)).count() <= w / 200 + 1;
+        let col_plain = |x: usize, y0: usize, y1: usize| (y0..y1).filter(|y| !plain(self.px[y * w + x])).count() <= (y1 - y0) / 200 + 1;
+        let top = (0..h).find(|y| !row_plain(*y))?;
+        let bottom = (top..h).rev().find(|y| !row_plain(*y))? + 1;
+        let left = (0..w).find(|x| !col_plain(*x, top, bottom)).unwrap_or(0);
+        let right = (left..w).rev().find(|x| !col_plain(*x, top, bottom)).map_or(w, |x| x + 1);
+        // Keep a little of the margin, and leave pages that are mostly empty alone.
+        let pad = (w.min(h) / 100).max(2);
+        let (x0, y0) = (left.saturating_sub(pad), top.saturating_sub(pad));
+        let (x1, y1) = ((right + pad).min(w), (bottom + pad).min(h));
+        let (nw, nh) = (x1 - x0, y1 - y0);
+        if (nw == w && nh == h) || nw < w / 3 || nh < h / 3 {
+            return None;
+        }
+        let mut px = Vec::with_capacity(nw * nh);
+        for y in y0..y1 {
+            px.extend_from_slice(&self.px[y * w + x0..y * w + x1]);
+        }
+        Some(Bitmap { w: nw, h: nh, px })
+    }
+
     /// Area-averaged reduction, which keeps screentones free of moiré.
     pub fn shrink(&self, w: usize, h: usize) -> Bitmap {
         let (w, h) = (w.clamp(1, self.w), h.clamp(1, self.h));
@@ -127,5 +168,23 @@ mod tests {
         assert_eq!((s.w, s.h, s.px), (2, 1, vec![rgb(100, 100, 100); 2]));
         assert_eq!(b.shrink(3, 2).px.len(), 6);
         assert_eq!((b.shrink(9, 9).w, b.shrink(9, 9).h), (4, 2));
+    }
+
+    #[test]
+    fn crops_plain_margins() {
+        let (w, h) = (200, 300);
+        let mut px = vec![rgb(255, 255, 255); w * h];
+        for y in 50..250 {
+            for x in 40..160 {
+                px[y * w + x] = rgb(20, 20, 20);
+            }
+        }
+        px[5 * w + 5] = rgb(0, 0, 0);
+        let page = Bitmap { w, h, px };
+        let c = page.crop_borders().unwrap();
+        assert_eq!((c.w, c.h), (124, 204));
+        // Nothing to cut, and a page of a different colour.
+        assert!(c.crop_borders().is_none());
+        assert!(Bitmap { w: 100, h: 100, px: vec![rgb(200, 30, 30); 10000] }.crop_borders().is_none());
     }
 }

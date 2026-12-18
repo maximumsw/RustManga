@@ -82,6 +82,59 @@ impl Spread {
     }
 }
 
+/// How the reader looks and reacts, for all titles.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Look {
+    /// Cut off plain white or black margins.
+    pub crop: bool,
+    /// 0 black, 1 grey, 2 white.
+    pub background: u8,
+    /// Space between pages of the long strip.
+    pub gap: bool,
+    /// Width of the long strip, in tenths of the window: 7 to 10.
+    pub width: u8,
+    pub counter: bool,
+    /// Keep the screen on while reading.
+    pub awake: bool,
+    /// 0 as usual, 1 the other way round, 2 taps only show the menu.
+    pub taps: u8,
+    /// Darkening of the pages, in tenths: 0 to 6.
+    pub dim: u8,
+    /// Volume keys turn pages (Android).
+    pub volume: bool,
+}
+
+impl Default for Look {
+    fn default() -> Look {
+        Look { crop: false, background: 0, gap: false, width: 10, counter: true, awake: true, taps: 0, dim: 0, volume: false }
+    }
+}
+
+impl Look {
+    fn code(&self) -> String {
+        let b = |v: bool| v as u8;
+        let (c, g, n, a, v) = (b(self.crop), b(self.gap), b(self.counter), b(self.awake), b(self.volume));
+        format!("{c} {} {g} {} {n} {a} {} {} {v}", self.background, self.width, self.taps, self.dim)
+    }
+
+    fn parse(code: &str) -> Look {
+        let mut l = Look::default();
+        let f: Vec<u8> = code.split(' ').map(|v| v.parse().unwrap_or(u8::MAX)).collect();
+        let get = |i: usize, most: u8| f.get(i).copied().filter(|v| *v <= most);
+        let flag = |i: usize, old: bool| get(i, 1).map_or(old, |v| v == 1);
+        l.crop = flag(0, l.crop);
+        l.background = get(1, 2).unwrap_or(l.background);
+        l.gap = flag(2, l.gap);
+        l.width = get(3, 10).filter(|w| *w >= 7).unwrap_or(l.width);
+        l.counter = flag(4, l.counter);
+        l.awake = flag(5, l.awake);
+        l.taps = get(6, 2).unwrap_or(l.taps);
+        l.dim = get(7, 6).unwrap_or(l.dim);
+        l.volume = flag(8, l.volume);
+        l
+    }
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub struct Progress {
     pub page: usize,
@@ -123,6 +176,7 @@ pub struct Store {
     installed: Option<BTreeSet<String>>,
     /// Addresses of lists of sites the user added.
     pub repos: Vec<String>,
+    pub look: Look,
     dirty: bool,
 }
 
@@ -158,6 +212,7 @@ impl Store {
             seen: 0,
             installed: None,
             repos: Vec::new(),
+            look: Look::default(),
             dirty: false,
         };
         let text = s.file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
@@ -180,6 +235,7 @@ impl Store {
                     set.extend(picked.split(' ').filter(|d| !d.is_empty()).map(str::to_string));
                 }
                 ["repo", url] => s.repos.push(url.into()),
+                ["look", code] => s.look = Look::parse(code),
                 ["dl", site, url, title, name, id] => {
                     if let Some(site) = Site::by_domain(site) {
                         let (url, title, name, id) = (url.into(), title.into(), name.into(), id.into());
@@ -370,6 +426,7 @@ impl Store {
         }
         out += &format!("check\t{}\nfetchnew\t{}\n", self.check_hours, self.fetch_new as u8);
         out += &format!("paused\t{}\nseen\t{}\n", self.paused as u8, self.seen);
+        out += &format!("look\t{}\n", self.look.code());
         if let Some(set) = &self.installed {
             out += &format!("sites\t{}\n", set.iter().cloned().collect::<Vec<_>>().join(" "));
         }
@@ -431,6 +488,8 @@ mod tests {
             name: "Т_Розділ 1_abcdef".into(),
         };
         (s.queue, s.paused, s.check_hours, s.fetch_new, s.seen) = (vec![d.clone()], true, 6, true, 77);
+        let look = Look { crop: true, background: 2, gap: true, width: 8, counter: false, awake: false, taps: 1, dim: 3, volume: true };
+        s.look = look;
         s.save();
         let s = Store::load(Some(file.clone()));
         assert_eq!(s.progress("/a/Розділ 1.cbz"), p);
@@ -439,6 +498,8 @@ mod tests {
         assert_eq!((s.spread("/a"), s.spread("/b")), (Spread::Single, Spread::Cover));
         assert_eq!(s.folder, Some("/книги/манга".into()));
         assert_eq!((&s.queue, s.paused, s.check_hours, s.fetch_new, s.seen), (&vec![d], true, 6, true, 77));
+        assert_eq!(s.look, look);
+        assert_eq!(Look::parse("1 9 x"), Look { crop: true, ..Look::default() });
 
         let mut s = s;
         assert!(s.add_category("  Читаю\tзараз ") && s.add_category("Done"));

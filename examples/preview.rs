@@ -104,6 +104,9 @@ fn main() {
     s.shot("3page.png");
     s.tap(w / 2.0, h / 2.0);
     s.shot("4menu.png");
+    s.press("ReaderSettings");
+    s.shot("4settings.png");
+    s.press("ReaderSettings");
     s.tap(w / 2.0, h / 2.0);
     for _ in 0..4 {
         s.tap(60.0, h / 2.0);

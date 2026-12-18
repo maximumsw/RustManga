@@ -52,6 +52,10 @@ pub struct Reader {
     was_double: bool,
     /// Page of the last update.
     was_at: usize,
+    /// Plain margins are cut off the pages.
+    pub crop: bool,
+    /// Space below each page of the strip.
+    pub gap: f32,
 }
 
 impl Reader {
@@ -77,6 +81,8 @@ impl Reader {
             landscape: HashSet::new(),
             was_double: false,
             was_at: usize::MAX,
+            crop: false,
+            gap: 0.0,
         }
     }
 
@@ -107,6 +113,13 @@ impl Reader {
             }
             a = b + 1;
         }
+    }
+
+    /// Changes the space between pages of the strip, keeping the place.
+    pub fn set_gap(&mut self, gap: f32) {
+        let before = self.height(self.page);
+        self.gap = gap;
+        self.offset *= self.height(self.page) / before;
     }
 
     pub fn strip(&self) -> bool {
@@ -177,7 +190,7 @@ impl Reader {
             if i < self.pages.len() && (stale || !self.slots.contains_key(&i)) {
                 self.slots.entry(i).or_insert(Slot::Loading);
                 let page = self.pages[i].clone();
-                loader.push(Job::Page(PageJob { epoch: self.epoch, index: i, page, fit, half: double }));
+                loader.push(Job::Page(PageJob { epoch: self.epoch, index: i, page, fit, half: double, crop: self.crop }));
             }
         }
     }
@@ -206,8 +219,8 @@ impl Reader {
     /// Height of a page in the strip.
     fn height(&self, i: usize) -> f32 {
         match self.slots.get(&i) {
-            Some(Slot::Ready(img)) => (self.column * img.h as f32 / img.w as f32).max(1.0),
-            _ => self.view.1,
+            Some(Slot::Ready(img)) => (self.column * img.h as f32 / img.w as f32).max(1.0) + self.gap,
+            _ => self.view.1 + self.gap,
         }
     }
 
@@ -433,7 +446,7 @@ impl Reader {
                     return Some(Rect::new(0.0, y, w, h));
                 }
                 let ph = self.height(i);
-                self.draw_page(p, i, Rect::new((w - self.column) / 2.0, y, self.column, ph), text);
+                self.draw_page(p, i, Rect::new((w - self.column) / 2.0, y, self.column, ph - self.gap), text);
                 y += ph;
                 i += 1;
             }

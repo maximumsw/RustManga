@@ -13,15 +13,19 @@ and is being extended in stages; it is not a full port.
 - Chapters as image folders, CBZ/ZIP, CBR/RAR, CB7/7Z, CBT/TAR or EPUB;
   JPEG, PNG, WebP, GIF and BMP pages
 - Right-to-left, left-to-right and long strip reading; zoom in the paged modes
+- Reader settings, in the reader's menu and in More: crop white or black
+  borders, black, grey or white background, space between strip pages, strip
+  width, page number, which way taps turn pages (or none), darker pages,
+  keeping the screen on, and on Android the volume keys
 - Two pages side by side in wide windows, with wide pages and covers alone
 - Search by title and source, and categories with a fixed order
 - Imports reading progress, categories and reading modes from Mihon backups
 - Progress, history and read marks, stored only in the app's private folder
 - Reads, searches and downloads from online sites: MANGA/in/UA, HoneyManga
   and Zenko (Ukrainian), MangaKatana, Mangatown and Weeb Central (English)
-  are built in, and 15 more can be added from Browse, as can sites from lists
-  of your own. Sites made with the WordPress themes Madara and MangaThemesia
-  need only a line in such a list
+  are built in, and 27 more can be added from Browse, as can sites from lists
+  of your own. Sites made with the WordPress themes Madara and MangaThemesia,
+  or by Iken or Keyoapp, need only a line in such a list
 - An Updates tab with the new chapters of the library, which the app looks
   for by itself (every 24 hours unless changed in More), and can download
   as soon as they are found
@@ -98,8 +102,10 @@ again on Refresh. A list is a JSON file like the one that comes with the app,
        "engine": "mangathemesia", "path": "comics"}
     ]}
 
-`engine` is `madara` or `mangathemesia`; `path` is the folder the site keeps
-its titles in, `manga` when left out. `lang` is a language code, as Mihon gives
+`engine` is `madara`, `mangathemesia`, `iken` or `keyoapp` (its second
+version, with addresses like `/title-name` instead of `/series/…`); `path` is
+the folder that Madara and MangaThemesia sites keep their titles in, `manga`
+when left out. `lang` is a language code, as Mihon gives
 it, and `name` should be the one Mihon uses, so that backups find the site.
 Only descriptions of sites are downloaded, never code. Sites behind Cloudflare's
 check, or with images in AVIF, cannot be read yet.

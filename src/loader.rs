@@ -36,6 +36,8 @@ pub struct PageJob {
     pub fit: (usize, Option<usize>),
     /// Upright pages only get half the width, as two are shown side by side.
     pub half: bool,
+    /// Plain margins are cut off.
+    pub crop: bool,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -366,6 +368,7 @@ fn load_page(shared: &Shared, j: &PageJob, stale: &dyn Fn() -> bool) -> Result<P
         Page::Online(r) => Bitmap::decode(&fetch(shared, r, stale)?)?,
         page => Bitmap::decode(&page.read(stale)?)?,
     };
+    let full = if j.crop { full.crop_borders().unwrap_or(full) } else { full };
     let (w, h) = (full.w, full.h);
     let width = if j.half && w <= h { j.fit.0 / 2 } else { j.fit.0 };
     let mut scale = width as f32 / w as f32;

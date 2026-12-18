@@ -31,6 +31,10 @@ pub enum Engine {
     Madara,
     /// The WordPress theme "MangaReader" by Themesia.
     Themesia,
+    /// Sites made by Iken, which have their data at `api.` and the domain.
+    Iken,
+    /// The second version of Keyoapp's sites.
+    Keyoapp,
 }
 
 impl Engine {
@@ -39,12 +43,14 @@ impl Engine {
         match self {
             Engine::Madara => "madara",
             Engine::Themesia => "mangathemesia",
+            Engine::Iken => "iken",
+            Engine::Keyoapp => "keyoapp",
             _ => "",
         }
     }
 
     fn parse(code: &str) -> Option<Engine> {
-        [Engine::Madara, Engine::Themesia].into_iter().find(|e| e.code() == code)
+        [Engine::Madara, Engine::Themesia, Engine::Iken, Engine::Keyoapp].into_iter().find(|e| e.code() == code)
     }
 
     /// The folder titles are in, where the site does not say otherwise.
@@ -325,6 +331,8 @@ impl Site {
         match self.engine() {
             Engine::Madara => self.madara_search(web, query, page),
             Engine::Themesia => self.themesia_search(web, query, page),
+            Engine::Iken => self.iken_search(web, query, page),
+            Engine::Keyoapp => self.keyoapp_search(web, query, page),
             Engine::MangaInUa => {
                 let url = format!("https://manga.in.ua/engine/ajax/mgsearch.php?mode=catalog&sort=pop&page={page}&per=36&q={q}");
                 let d = json(web, &url, Send::Nothing)?;
@@ -430,6 +438,8 @@ impl Site {
         let mut title = match self.engine() {
             Engine::Madara => self.madara_title(web, url)?,
             Engine::Themesia => self.themesia_title(web, url)?,
+            Engine::Iken => self.iken_title(web, url)?,
+            Engine::Keyoapp => self.keyoapp_title(web, url)?,
             Engine::MangaInUa => {
                 let d = html(web, &self.absolute(url))?;
                 let root = d.root_element();
@@ -560,6 +570,11 @@ impl Site {
         let images: Vec<String> = match self.engine() {
             Engine::Madara => self.madara_pages(web, chapter)?,
             Engine::Themesia => self.themesia_pages(web, chapter)?,
+            Engine::Iken => self.iken_pages(web, chapter)?,
+            Engine::Keyoapp => {
+                let d = html(web, &self.absolute(chapter))?;
+                select(d.root_element(), "#strip-reader img.reader-page").into_iter().map(image).collect()
+            }
             Engine::MangaInUa => {
                 let d = html(web, &self.absolute(chapter))?;
                 let images = select(d.root_element(), ".rd-pages img");
@@ -794,6 +809,121 @@ impl Site {
         let coded = select(root, "script").into_iter().map(|s| attr(s, "src")).find_map(|s| s.strip_prefix("data:text/javascript;base64,"));
         let script = coded.and_then(base64).map(|b| String::from_utf8_lossy(&b).into_owned());
         Ok(image_array(script.as_deref().unwrap_or(&page)))
+    }
+}
+
+const IKEN_PER_PAGE: u64 = 18;
+
+impl Site {
+    fn iken_api(self) -> String {
+        self.info().home.replacen("://", "://api.", 1)
+    }
+
+    fn iken_search(self, web: &dyn Web, query: &str, page: usize) -> Result<Found, String> {
+        let url = format!(
+            "{}/api/query?perPage={IKEN_PER_PAGE}&searchTerm={}&page={page}&orderBy=totalViews",
+            self.iken_api(),
+            escape(query)
+        );
+        let d = json(web, &url, Send::Nothing)?;
+        let titles = list(&d["posts"]).filter(|t| t["isNovel"] != true).map(|t| self.iken_title_of(t)).collect();
+        let more = d["totalCount"].as_u64().unwrap_or(0) > page as u64 * IKEN_PER_PAGE;
+        Ok(Found { titles, more })
+    }
+
+    /// Addresses are `slug#id`, as in Mihon.
+    fn iken_title_of(self, t: &Value) -> Title {
+        let url = format!("{}#{}", text(&t["slug"]), any(&t["id"]));
+        Title::new(self, &url, text(&t["postTitle"]), text(&t["featuredImage"]))
+    }
+
+    fn iken_title(self, web: &dyn Web, url: &str) -> Result<Title, String> {
+        let slug = url.split('#').next().unwrap_or(url);
+        let d = json(web, &format!("{}/api/post?postSlug={}", self.iken_api(), escape(slug)), Send::Nothing)?;
+        let post = &d["post"];
+        if text(&post["slug"]).is_empty() {
+            return Err("The site has changed, cannot read it".into());
+        }
+        if post["isNovel"] == true {
+            return Err("This is a novel, which this app cannot show".into());
+        }
+        let mut t = self.iken_title_of(post);
+        t.about = plain(text(&post["postContent"]));
+        let mut chapters: Vec<Value> = list(&post["chapters"]).cloned().collect();
+        // Long lists come separately.
+        if d["totalChapterCount"].as_u64().is_some_and(|n| n as usize > chapters.len()) {
+            let all = json(web, &format!("{}/api/chapters?postId={}", self.iken_api(), any(&post["id"])), Send::Nothing)?;
+            chapters = list(&all["post"]["chapters"]).cloned().collect();
+        }
+        // Chapters that have to be paid for, or wait for a date.
+        let free = |c: &&Value| c["isLocked"] != true && c["isTimeLocked"] != true && c["isAccessible"] != false;
+        let mut chapters: Vec<&Value> = chapters.iter().filter(free).collect();
+        chapters.sort_by(|a, b| a["number"].as_f64().unwrap_or(0.0).total_cmp(&b["number"].as_f64().unwrap_or(0.0)));
+        t.chapters = chapters
+            .iter()
+            .map(|c| {
+                let title = text(&c["title"]).trim();
+                let name = if title.is_empty() { format!("Chapter {}", any(&c["number"])) } else { format!("Chapter {} - {title}", any(&c["number"])) };
+                let url = format!("/series/{slug}/{}#{}", text(&c["slug"]), any(&c["id"]));
+                Entry { url, name: one_line(&name), ..Entry::default() }
+            })
+            .collect();
+        Ok(t)
+    }
+
+    fn iken_pages(self, web: &dyn Web, chapter: &str) -> Result<Vec<String>, String> {
+        let id = chapter.rsplit('#').next().unwrap_or_default();
+        let d = json(web, &format!("{}/api/chapter?chapterId={}", self.iken_api(), escape(id)), Send::Nothing)?;
+        let c = &d["chapter"];
+        if c["isLockedByCoins"] == true || c["isShortLinkLocked"] == true || c["isPermanentlyLocked"] == true {
+            return Err("The site wants this chapter paid for".into());
+        }
+        let mut images: Vec<&Value> = list(&c["images"]).collect();
+        images.sort_by_key(|i| i["order"].as_i64().unwrap_or(i64::MAX));
+        Ok(images.iter().map(|i| text(&i["url"]).replace(' ', "%20")).collect())
+    }
+}
+
+/// What Keyoapp marks novels with.
+const KEYOAPP_NOVEL: &str = r#"[data-type="novel" i], [aria-label="novel" i]"#;
+
+impl Site {
+    fn keyoapp_search(self, web: &dyn Web, query: &str, page: usize) -> Result<Found, String> {
+        let home = &self.info().home;
+        let ask = if query.is_empty() { "sort=popular".to_string() } else { format!("q={}", escape(query)) };
+        let d = json(web, &format!("{home}/?_ajax=search&{ask}&offset={}", (page - 1) * 20), Send::Nothing)?;
+        let cards = Html::parse_fragment(text(&d["html"]));
+        let mut titles: Vec<Title> = Vec::new();
+        for a in select(cards.root_element(), "a.group[href]") {
+            let novel = attr(a, "data-type").eq_ignore_ascii_case("novel") || first(a, KEYOAPP_NOVEL).is_some();
+            let Some(name) = first(a, "h2").map(words).filter(|n| !novel && !n.is_empty()) else { continue };
+            let cover = first(a, "img").map(image).unwrap_or_default();
+            titles.push(Title::new(self, attr(a, "href"), &name, &cover));
+        }
+        Ok(Found { titles, more: d["has_more"] == true })
+    }
+
+    fn keyoapp_title(self, web: &dyn Web, url: &str) -> Result<Title, String> {
+        let d = html(web, &self.absolute(url))?;
+        let root = d.root_element();
+        let name = first(root, "h1").map(words).filter(|n| !n.is_empty()).ok_or("The site has changed, cannot read it")?;
+        let cover = attr_of(root, "meta[property='og:image']", "content");
+        let mut t = Title::new(self, url, &name, cover);
+        t.about = first(root, "#series-desc").map(words).unwrap_or_default();
+        let slug = attr_of(root, "[data-series-slug]", "data-series-slug");
+        let slug = if slug.is_empty() { url.trim_matches('/').rsplit('/').next().unwrap_or_default() } else { slug };
+        let d = json(web, &format!("{}/?_chapters_html=1&series_slug={}", self.info().home, escape(slug)), Send::Nothing)?;
+        let rows = Html::parse_fragment(text(&d["rows_html"]));
+        // Newest first on the site; chapters that cost coins are left out.
+        for a in select(rows.root_element(), "a.chapter-row[href]").into_iter().rev() {
+            if attr(a, "data-ch-locked") == "1" {
+                continue;
+            }
+            let label = attr(a, "data-ch-label").trim();
+            let name = if label.is_empty() { words(a) } else { one_line(label) };
+            t.chapters.push(Entry { url: self.address(attr(a, "href")), name, ..Entry::default() });
+        }
+        Ok(t)
     }
 }
 

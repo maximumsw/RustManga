@@ -1,6 +1,6 @@
 //! Android front end: window, touches, the back button and the permission.
 
-use crate::app::{Action, App, Touch};
+use crate::app::{Action, App, Key, Touch};
 use crate::library::Root;
 use crate::loader::{Loader, Places};
 use crate::store::Store;
@@ -179,6 +179,15 @@ fn android_main(android: AndroidApp) {
                     };
                     app.touch(kind, p.pointer_id(), p.x(), p.y(), now);
                     redraw = true;
+                    InputStatus::Handled
+                }
+                InputEvent::KeyEvent(k)
+                    if matches!(k.key_code(), Keycode::VolumeUp | Keycode::VolumeDown) && app.volume_turns() =>
+                {
+                    if k.action() == KeyAction::Down {
+                        app.key(if k.key_code() == Keycode::VolumeDown { Key::PageDown } else { Key::PageUp });
+                        redraw = true;
+                    }
                     InputStatus::Handled
                 }
                 InputEvent::KeyEvent(k) if k.key_code() == Keycode::Back => {

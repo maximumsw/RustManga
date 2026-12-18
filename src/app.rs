@@ -94,6 +94,17 @@ enum Cmd {
     RemoveRepo(usize),
     /// Fetches the lists of sites again.
     RefreshRepos,
+    /// Shows the reader's settings: over the pages while reading, or as a page.
+    ReaderSettings,
+    Crop,
+    Background,
+    Gap,
+    StripWidth,
+    Counter,
+    Awake,
+    Taps,
+    Dim,
+    Volume,
     /// Swallows taps on bars that are not buttons.
     Nothing,
 }
@@ -124,7 +135,22 @@ fn engine_name(site: Site) -> &'static str {
     match site.engine() {
         crate::source::Engine::Madara => "Madara",
         crate::source::Engine::Themesia => "MangaThemesia",
+        crate::source::Engine::Iken => "Iken",
+        crate::source::Engine::Keyoapp => "Keyoapp",
         _ => "",
+    }
+}
+
+/// A Material switch whose right edge is at `right`.
+fn switch(p: &mut Painter, right: f32, cy: f32, on: bool, dp: f32) {
+    let track = Rect::new(right - 52.0 * dp, cy - 16.0 * dp, 52.0 * dp, 32.0 * dp);
+    if on {
+        p.round_rect(track, 16.0 * dp, PRIMARY);
+        p.circle(track.x + track.w - 16.0 * dp, cy, 12.0 * dp, ON_PRIMARY);
+    } else {
+        p.round_rect(track, 16.0 * dp, FAINT);
+        p.round_rect(track.inset(2.0 * dp), 14.0 * dp, HIGH);
+        p.circle(track.x + 16.0 * dp, cy, 8.0 * dp, FAINT);
     }
 }
 
@@ -154,6 +180,7 @@ enum Panel {
     Extensions,
     /// Address of a list of sites being typed.
     Repo(String),
+    Look,
 }
 
 /// One site, with what it was asked for.
@@ -293,6 +320,8 @@ pub struct App {
     /// look under way was started by the app rather than the user.
     next_check: u64,
     quiet: bool,
+    /// The reader's settings are shown over its menu.
+    sheet: bool,
     /// Covers that have been asked for.
     awaited: HashSet<PathBuf>,
     store: Store,
@@ -363,6 +392,7 @@ impl App {
             started: false,
             next_check: 0,
             quiet: false,
+            sheet: false,
             awaited: HashSet::new(),
             store,
             loader,
@@ -428,6 +458,11 @@ impl App {
 
     pub fn is_reading(&self) -> bool {
         self.reader.is_some()
+    }
+
+    /// Whether the volume keys should turn pages now.
+    pub fn volume_turns(&self) -> bool {
+        self.reader.is_some() && self.store.look.volume
     }
 
     /// True while nothing is waiting to load (used by tests and previews).
@@ -652,11 +687,13 @@ impl App {
         let opened = Progress { page, total: pages.len(), read: saved.read, time: unix_now() };
         self.store.set_progress(&k, opened);
         let epoch = self.loader.next_epoch();
-        if self.reader.is_none() {
+        if self.reader.is_none() && self.store.look.awake {
             self.actions.push(Action::KeepScreenOn(true));
         }
         let mut reader = Reader::new(m, c, mode, pages, page, epoch);
         reader.spread = self.store.spread(&key(&manga.path));
+        reader.crop = self.store.look.crop;
+        reader.gap = if self.store.look.gap { 16.0 * self.dp } else { 0.0 };
         archive::keep_only(manga.chapters[c].file.as_deref());
         self.reader = Some(reader);
         self.waiting_tap = None;
@@ -678,6 +715,7 @@ impl App {
     }
 
     fn close_reader(&mut self) {
+        self.sheet = false;
         self.note_progress();
         self.reader = None;
         self.loader.next_epoch();
@@ -713,6 +751,8 @@ impl App {
         self.doomed = None;
         if self.opening.take().is_some() && self.reader.is_none() {
             // Only the wait ends.
+        } else if self.reader.is_some() && self.sheet {
+            self.sheet = false;
         } else if self.reader.is_some() {
             self.close_reader();
         } else if let Some(panel) = self.panel.take() {
@@ -941,6 +981,23 @@ impl App {
                 self.store.touch();
                 self.store.save();
             }
+            Cmd::ReaderSettings => {
+                if let Some(r) = &mut self.reader {
+                    self.sheet = !self.sheet;
+                    r.menu = true;
+                } else {
+                    self.open_panel(Panel::Look);
+                }
+            }
+            Cmd::Crop
+            | Cmd::Background
+            | Cmd::Gap
+            | Cmd::StripWidth
+            | Cmd::Counter
+            | Cmd::Awake
+            | Cmd::Taps
+            | Cmd::Dim
+            | Cmd::Volume => self.change_look(cmd),
             Cmd::ReaderMode => {
                 let Some(r) = &mut self.reader else { return };
                 let page = r.shown();
@@ -1333,6 +1390,59 @@ impl App {
         }
     }
 
+    fn change_look(&mut self, cmd: Cmd) {
+        let l = &mut self.store.look;
+        match cmd {
+            Cmd::Crop => l.crop = !l.crop,
+            Cmd::Background => l.background = (l.background + 1) % 3,
+            Cmd::Gap => l.gap = !l.gap,
+            Cmd::StripWidth => l.width = if l.width <= 7 { 10 } else { l.width - 1 },
+            Cmd::Counter => l.counter = !l.counter,
+            Cmd::Awake => l.awake = !l.awake,
+            Cmd::Taps => l.taps = (l.taps + 1) % 3,
+            Cmd::Dim => l.dim = (l.dim + 2) % 8,
+            Cmd::Volume => l.volume = !l.volume,
+            _ => return,
+        }
+        let l = *l;
+        self.store.touch();
+        self.store.save();
+        let Some(r) = &mut self.reader else { return };
+        match cmd {
+            Cmd::Crop => {
+                r.crop = l.crop;
+                r.reset(self.loader.next_epoch());
+            }
+            Cmd::Gap => r.set_gap(if l.gap { 16.0 * self.dp } else { 0.0 }),
+            Cmd::Awake => self.actions.push(Action::KeepScreenOn(l.awake)),
+            _ => {}
+        }
+    }
+
+    /// The reader's settings, as icon, name, value and command; values that
+    /// are on or off come as `None` and `Some(on)`.
+    fn look_rows(&self) -> Vec<(Icon, &'static str, String, Option<bool>, Cmd)> {
+        let l = self.store.look;
+        let background = ["Black", "Grey", "White"][l.background as usize % 3];
+        let width = if l.width >= 10 { "Whole window".to_string() } else { format!("{}%", l.width as u32 * 10) };
+        let taps = ["Left and right side", "The other way round", "Only show the menu"][l.taps as usize % 3];
+        let dim = if l.dim == 0 { "Off".to_string() } else { format!("{}%", l.dim as u32 * 10) };
+        let mut rows = vec![
+            (Icon::ReaderMode, "Crop borders", String::new(), Some(l.crop), Cmd::Crop),
+            (Icon::Book, "Background", background.into(), None, Cmd::Background),
+            (Icon::TwoPages, "Space between strip pages", String::new(), Some(l.gap), Cmd::Gap),
+            (Icon::ExpandMore, "Width of the strip", width, None, Cmd::StripWidth),
+            (Icon::Info, "Page number", String::new(), Some(l.counter), Cmd::Counter),
+            (Icon::Play, "Tapping turns pages", taps.into(), None, Cmd::Taps),
+            (Icon::Stop, "Darken pages", dim, None, Cmd::Dim),
+            (Icon::Waiting, "Keep the screen on", String::new(), Some(l.awake), Cmd::Awake),
+        ];
+        if !self.desktop {
+            rows.push((Icon::Keyboard, "Volume keys turn pages", String::new(), Some(l.volume), Cmd::Volume));
+        }
+        rows
+    }
+
     fn add_repo(&mut self, text: String) {
         let url = if text.contains("://") { text } else { format!("https://{text}") };
         if crate::web::host(&url).is_empty() || !url.starts_with("http") || url.contains(char::is_whitespace) {
@@ -1578,11 +1688,15 @@ impl App {
         let Some(r) = &mut self.reader else { return };
         if r.menu {
             r.menu = false;
+            self.sheet = false;
             return;
         }
         // Pager: left and right thirds. Strip: Mihon's L-shaped zones.
         let third = |v: f32, of: f32| (v / of * 3.0) as i32;
-        let side = if r.strip() {
+        let taps = self.store.look.taps;
+        let side = if taps == 2 {
+            None
+        } else if r.strip() {
             match (third(x, w), third(y, h)) {
                 (_, 0) | (0, 1) => Some(false),
                 (_, 2) | (2, 1) => Some(true),
@@ -1595,6 +1709,7 @@ impl App {
                 _ => None,
             }
         };
+        let side = side.map(|forward| forward != (taps == 1));
         if let Some(forward) = side {
             let step = r.turn(forward);
             return self.after_step(step);
@@ -1687,6 +1802,7 @@ impl App {
             }
             Key::Menu => {
                 r.menu = !r.menu;
+                self.sheet &= r.menu;
                 return;
             }
             Key::Mode => return self.run(Cmd::ReaderMode),
@@ -1755,7 +1871,8 @@ impl App {
         let mut frame = std::mem::take(&mut self.frame);
         let mut fonts = std::mem::take(&mut self.fonts);
         frame.resize(w * h, BG);
-        frame.fill(if self.reader.is_some() { BLACK } else { BG });
+        let paper = [BLACK, hex(0x404040), WHITE][self.store.look.background as usize % 3];
+        frame.fill(if self.reader.is_some() { paper } else { BG });
         self.hits.clear();
         self.slider = None;
         self.left = 0.0;
@@ -1974,6 +2091,13 @@ impl App {
         let title = match panel {
             Panel::Downloads => return self.draw_downloads(p),
             Panel::Extensions => return self.draw_extensions(p),
+            Panel::Look => {
+                for (icon, name, value, on, cmd) in self.look_rows() {
+                    let detail = on.map_or(value, |on| if on { "On" } else { "Off" }.to_string());
+                    rows.push((Lead::Icon(icon), name.to_string(), detail, cmd, vec![]));
+                }
+                "Reader settings"
+            }
             Panel::Repo(text) => {
                 self.text_bar(p, text, "Address of a list of sites", Icon::Public);
                 let lines = ["A list of sites is a JSON file, for example", "on GitHub. The sites in it are read by this", "app itself: no code is downloaded."];
@@ -3022,6 +3146,7 @@ impl App {
             (Icon::Refresh, "Refresh library".into(), state, Cmd::Rescan),
             (Icon::Download, "Download queue".into(), downloads, Cmd::Downloads),
             (Icon::Update, "Look for new chapters".into(), every, Cmd::CheckEvery),
+            (Icon::ReaderMode, "Reader settings".into(), "Borders, background, taps, brightness".into(), Cmd::ReaderSettings),
             (Icon::Downloaded, "Download new chapters".into(), fetch.into(), Cmd::FetchNew),
             (Icon::Folder, "Folders".into(), if folders.is_empty() { "None found".into() } else { folders }, folder),
             (Icon::Storage, "Unsupported files".into(), format!("{} skipped (PDF, MOBI, AVIF)", self.skipped), Cmd::Nothing),
@@ -3029,7 +3154,7 @@ impl App {
         ];
         if self.desktop {
             let keys = "Arrows or Space: pages · M: menu · V: reading mode · D: two pages · Ctrl+F: search · F11: full screen · Esc: back";
-            rows.insert(10, (Icon::Keyboard, "Keyboard".into(), keys.into(), Cmd::Nothing));
+            rows.insert(11, (Icon::Keyboard, "Keyboard".into(), keys.into(), Cmd::Nothing));
         }
         let (row, logo) = (72.0 * dp, 160.0 * dp);
         let top = self.top;
@@ -3063,9 +3188,13 @@ impl App {
 
     fn draw_reader(&mut self, p: &mut Painter) {
         let (dp, w, h) = (self.dp, self.w, self.h);
+        let look = self.store.look;
         let r = self.reader.as_mut().unwrap();
-        r.update(&self.loader, w, h, 760.0 * dp);
+        r.update(&self.loader, w, h, (760.0 * dp).min(w * look.width as f32 / 10.0));
         let end = r.draw(p, 15.0 * dp);
+        if look.dim > 0 {
+            p.shade(Rect::new(0.0, 0.0, w, h), BLACK, look.dim as f32 / 10.0);
+        }
         let (m, c, n) = (r.manga, r.chapter, r.pages.len());
         let (shown, mode, menu) = (r.shown(), r.mode, r.menu);
         let last = r.together(shown).1;
@@ -3094,7 +3223,7 @@ impl App {
             first => format!("{} / {n}", first.min(n)),
         };
         if !menu {
-            if shown < n {
+            if shown < n && look.counter {
                 let size = 12.0 * dp;
                 let tw = p.fonts.width(&counter, size) + 16.0 * dp;
                 let r = Rect::new((w - tw) / 2.0, h - self.bottom - 24.0 * dp, tw, 20.0 * dp);
@@ -3158,6 +3287,7 @@ impl App {
         if let Some(spread) = spread {
             buttons.push((Icon::TwoPages, spread.label(), Cmd::ReaderSpread));
         }
+        buttons.push((Icon::Settings, "Settings", Cmd::ReaderSettings));
         let size = 14.0 * dp;
         let widths: Vec<f32> = buttons.iter().map(|b| p.fonts.width(b.1, size) + 64.0 * dp).collect();
         let mut x = (w - widths.iter().sum::<f32>() - 8.0 * dp * (widths.len() - 1) as f32) / 2.0;
@@ -3168,6 +3298,45 @@ impl App {
             p.text(label, size, r.x + 44.0 * dp, r.y + 27.0 * dp, TEXT);
             self.hits.push((r, cmd, None));
             x += bw + 8.0 * dp;
+        }
+        if self.sheet {
+            self.draw_sheet(p, y);
+        }
+    }
+
+    /// The reader's settings above its bottom bar, so that changes show at once.
+    fn draw_sheet(&mut self, p: &mut Painter, bottom: f32) {
+        let dp = self.dp;
+        let rows = self.look_rows();
+        let row = 52.0 * dp;
+        let width = (self.w - 16.0 * dp).min(480.0 * dp);
+        let height = rows.len() as f32 * row + 16.0 * dp;
+        let top = (bottom - 8.0 * dp - height).max(self.top + 72.0 * dp);
+        let card = Rect::new((self.w - width) / 2.0, top, width, bottom - 8.0 * dp - top);
+        p.round_rect(Rect { y: card.y + 2.0 * dp, ..card }, 20.0 * dp, SHADOW);
+        p.round_rect(card, 20.0 * dp, CARD);
+        self.hits.push((card, Cmd::Nothing, None));
+        let mut y = card.y + 8.0 * dp;
+        for (icon, name, value, on, cmd) in rows {
+            if y + row > card.y + card.h + 1.0 {
+                break;
+            }
+            let r = Rect::new(card.x, y, card.w, row);
+            p.icon(icon, r.x + 28.0 * dp, y + row / 2.0, 22.0 * dp, DIM);
+            let size = 15.0 * dp;
+            let name = p.fonts.fit(name, size, card.w * 0.55);
+            p.text(&name, size, r.x + 56.0 * dp, y + row / 2.0 + 5.0 * dp, TEXT);
+            let right = r.x + r.w - 16.0 * dp;
+            match on {
+                Some(on) => switch(p, right, y + row / 2.0, on, dp),
+                None => {
+                    let value = p.fonts.fit(&value, 14.0 * dp, card.w * 0.4);
+                    let vw = p.fonts.width(&value, 14.0 * dp);
+                    p.text(&value, 14.0 * dp, right - vw, y + row / 2.0 + 5.0 * dp, PRIMARY);
+                }
+            }
+            self.hits.push((r, cmd, None));
+            y += row;
         }
     }
 }

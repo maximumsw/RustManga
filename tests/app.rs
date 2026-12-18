@@ -770,3 +770,50 @@ fn sites_can_be_added() {
     d.settle();
     assert!(!shown(&mut d).contains(&"Тест".to_string()));
 }
+
+#[test]
+fn reader_settings() {
+    let t = fixture("look");
+    let mut d = Driver::new(&t);
+    d.press("Open(0)");
+    d.press("Resume(0)");
+    d.app.key(Key::Menu);
+    d.press("ReaderSettings");
+    d.app.render();
+    let names: Vec<String> = d.app.targets().into_iter().map(|t| t.0).collect();
+    for name in ["Crop", "Background", "Gap", "StripWidth", "Counter", "Taps", "Dim", "Awake"] {
+        assert!(names.iter().any(|n| n == name), "{name} is missing");
+    }
+    d.press("Crop");
+    d.press("Taps");
+    d.press("Dim");
+    // Back closes the settings first, then the reader.
+    assert!(d.app.back());
+    assert!(d.app.is_reading());
+    d.app.key(Key::Menu);
+    d.settle();
+    // Right to left, the other way round: the right side goes forward.
+    d.tap(520.0, 600.0);
+    assert!(d.state(&t).contains("ch\t1\t12\t0\t"), "{}", d.state(&t));
+    assert!(d.state(&t).contains("look\t1 0 0 10 1 1 1 2 0\n"), "{}", d.state(&t));
+    // Taps that only show the menu.
+    d.app.key(Key::Menu);
+    d.press("ReaderSettings");
+    d.press("Taps");
+    d.app.key(Key::Menu);
+    d.settle();
+    d.tap(520.0, 600.0);
+    assert!(d.state(&t).contains("ch\t1\t12\t0\t"), "{}", d.state(&t));
+    d.app.render();
+    assert!(d.app.targets().iter().any(|t| t.0 == "ReaderSettings"), "the menu is shown");
+    assert!(d.app.back());
+    d.settle();
+
+    // The same settings in More, kept after a restart.
+    let mut d = Driver::new(&t);
+    d.press("Tab(More)");
+    d.app.key(Key::End);
+    d.press("ReaderSettings");
+    d.press("Background");
+    assert!(d.state(&t).contains("look\t1 1 0 10 1 1 2 2 0\n"), "{}", d.state(&t));
+}
