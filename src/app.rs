@@ -455,6 +455,10 @@ impl App {
             bottom: 0.0,
         };
         app.set_permitted(permitted);
+        // Lists of sites not read yet, such as one added by itself.
+        for url in app.store.unread_lists.clone() {
+            app.loader.push(Job::Repo(url));
+        }
         app
     }
 
@@ -1675,6 +1679,10 @@ impl App {
                     Site::add(info);
                 }
                 self.store.keep_list(url, Some(&text));
+                self.store.unread_lists.retain(|r| r != url);
+                if self.store.shelf.revive() {
+                    self.rebuild();
+                }
                 self.say(match n {
                     1 => "1 site in the list".to_string(),
                     n => format!("{n} sites in the list"),

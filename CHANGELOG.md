@@ -1,5 +1,12 @@
 # Changes
 
+## Unreleased
+
+- The list of sites no longer comes with the app: it is kept in
+  [RustManga-sites](https://github.com/maximumsw/RustManga-sites) and added by
+  the app itself for those who used its sites. Titles of sites not known yet
+  are kept until their list arrives
+
 ## 0.10.0
 
 - Mihon's download menu on a site's title: next chapter, next 5, 10 or 25,

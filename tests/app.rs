@@ -110,6 +110,10 @@ impl Web for FakeWeb {
             "https://example.org/sites.json" => {
                 r#"{"sites":[{"name":"Тест","lang":"uk","url":"https://madara.example/","engine":"madara"},{"name":"Unknown","lang":"en","url":"https://x.example","engine":"other"}]}"#.into()
             }
+            // The list that came with the app before.
+            rustmanga::source::DEFAULT_LIST => {
+                r#"{"sites":[{"name":"Старий","lang":"en","url":"https://old.example","engine":"madara"}]}"#.into()
+            }
             "https://madara.example/wp-admin/admin-ajax.php" => {
                 r#"<div class="page-item-detail"><div class="post-title"><a href="https://madara.example/manga/a/">Альфа</a></div><img data-src="https://madara.example/a-175x238.jpg"></div>"#.into()
             }
@@ -823,13 +827,12 @@ fn sites_can_be_added() {
     };
     assert_eq!(shown(&mut d), ["MANGA/in/UA", "HoneyManga", "Zenko", "MangaKatana", "Mangatown", "Weeb Central"]);
 
-    // A site of the list that comes with the app.
+    // A site built in can be taken away.
     d.press("Extensions");
-    d.press("Install(Akaza Scans)");
     d.press("Install(Zenko)");
     assert!(d.app.back());
     d.settle();
-    assert_eq!(shown(&mut d), ["MANGA/in/UA", "HoneyManga", "MangaKatana", "Mangatown", "Weeb Central", "Akaza Scans"]);
+    assert_eq!(shown(&mut d), ["MANGA/in/UA", "HoneyManga", "MangaKatana", "Mangatown", "Weeb Central"]);
 
     // A list of the user's own, typed without "https://".
     d.press("Extensions");
@@ -851,7 +854,7 @@ fn sites_can_be_added() {
     assert!(kept.contains("madara.example"));
     let mut d = Driver::new(&t);
     d.press("Tab(Browse)");
-    assert_eq!(shown(&mut d), ["MANGA/in/UA", "HoneyManga", "Тест", "MangaKatana", "Mangatown", "Weeb Central", "Akaza Scans"]);
+    assert_eq!(shown(&mut d), ["MANGA/in/UA", "HoneyManga", "Тест", "MangaKatana", "Mangatown", "Weeb Central"]);
 
     // Taking the list away takes its sites with it.
     d.press("Extensions");
@@ -860,6 +863,27 @@ fn sites_can_be_added() {
     assert!(d.app.back());
     d.settle();
     assert!(!shown(&mut d).contains(&"Тест".to_string()));
+}
+
+#[test]
+fn sites_of_the_old_list_come_back() {
+    let t = fixture("oldlist");
+    let private = t.0.join("private");
+    fs::create_dir_all(&private).unwrap();
+    // Left by a version whose list of sites came with the app.
+    fs::write(private.join("state.tsv"), "sites\tzenko.online old.example\n").unwrap();
+    let title = r#"[{"site":"old.example","url":"/manga/a/","name":"Альфа","cover":"","about":"","checked":1,"chapters":[["/manga/a/1/","Chapter 1",""]]}]"#;
+    fs::write(private.join("online.json"), title).unwrap();
+    let mut d = Driver::new(&t);
+    d.settle();
+    let state = d.state(&t);
+    assert!(state.contains(&format!("repo\t{}\n", rustmanga::source::DEFAULT_LIST)), "{state}");
+    assert!(fs::read_to_string(private.join("online.json")).unwrap().contains("Альфа"));
+    d.app.render();
+    assert_eq!(d.app.targets().iter().filter(|t| t.0.starts_with("Open(")).count(), 3, "the title is in the library");
+    d.press("Tab(Browse)");
+    d.app.render();
+    assert!(d.app.targets().iter().any(|t| t.0 == "Site(Старий)"), "and its site is in Browse");
 }
 
 #[test]

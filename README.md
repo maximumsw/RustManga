@@ -23,9 +23,9 @@ and is being extended in stages; it is not a full port.
 - Progress, history and read marks, stored only in the app's private folder
 - Reads, searches and downloads from online sites: MANGA/in/UA, HoneyManga
   and Zenko (Ukrainian), MangaKatana, Mangatown and Weeb Central (English)
-  are built in, and 27 more can be added from Browse, as can sites from lists
-  of your own. Sites made with the WordPress themes Madara and MangaThemesia,
-  or by Iken or Keyoapp, need only a line in such a list
+  are built in. More can be added from lists of sites, kept apart from the
+  app. Sites made with the WordPress themes Madara and MangaThemesia, or by
+  Iken or Keyoapp, need only a line in such a list
 - An Updates tab with the new chapters of the library, which the app looks
   for by itself (every 24 hours unless changed in More), and can download
   as soon as they are found
@@ -93,19 +93,20 @@ The internet is only used for these sites, when you browse, read, refresh or
 open online titles and for their covers. Requests carry the app's name and
 version, no cookies and nothing about you. Sites change and may stop working;
 `cargo run --release --example check_sources` tells which ones still do
-(add `"" lists` for the sites of lists only). Some
+(add `"" lists` and the address or path of a list for the sites of a list). Some
 list no chapters for titles that have an official publisher.
 
 ## Lists of sites
 
 Below the sites, "Add a list" takes the address of a list of sites, such as a
 file on GitHub. The app reads it, shows its sites with the others and fetches it
-again on Refresh. A list is a JSON file like the one that comes with the app,
-`assets/sites.json`:
+again on Refresh. No list comes with the app. One that used to is now kept
+apart, and is added by itself for those who used its sites. A list is a JSON
+file like this:
 
     {"sites": [
-      {"name": "Mangasushi", "lang": "en", "url": "https://mangasushi.org", "engine": "madara"},
-      {"name": "Thunder Scans", "lang": "en", "url": "https://en-thunderscans.com",
+      {"name": "Some Site", "lang": "en", "url": "https://site.example", "engine": "madara"},
+      {"name": "Other Site", "lang": "en", "url": "https://other.example",
        "engine": "mangathemesia", "path": "comics"}
     ]}
 

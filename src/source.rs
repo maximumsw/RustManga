@@ -81,13 +81,14 @@ impl Info {
     }
 }
 
-/// The list of sites that comes with the app.
-pub const LIST: &str = include_str!("../assets/sites.json");
+/// The list of sites kept apart from the app, added by itself for those who
+/// used its sites when the list still came with the app.
+pub const DEFAULT_LIST: &str = "https://raw.githubusercontent.com/maximumsw/RustManga-sites/main/sites.json";
 
 /// Every site known, in the order they became known. Entries are never
 /// removed, so that a `Site` always stays valid; a changed one is replaced.
 static SITES: LazyLock<RwLock<Vec<&'static Info>>> = LazyLock::new(|| {
-    let mut all: Vec<&'static Info> = [
+    let all: Vec<&'static Info> = [
         Info::builtin("MANGA/in/UA", "uk", "manga.in.ua", Engine::MangaInUa),
         Info::builtin("HoneyManga", "uk", "honey-manga.com.ua", Engine::HoneyManga),
         Info::builtin("Zenko", "uk", "zenko.online", Engine::Zenko),
@@ -98,11 +99,6 @@ static SITES: LazyLock<RwLock<Vec<&'static Info>>> = LazyLock::new(|| {
     .into_iter()
     .map(|i| &*Box::leak(Box::new(i)))
     .collect();
-    for info in parse_list(LIST, "").unwrap_or_default() {
-        if !all.iter().any(|a| host(&a.home) == host(&info.home)) {
-            all.push(Box::leak(Box::new(info)));
-        }
-    }
     RwLock::new(all)
 });
 
@@ -1223,9 +1219,6 @@ mod tests {
 
     #[test]
     fn lists_of_sites() {
-        let sites = parse_list(LIST, "").unwrap();
-        assert!(sites.len() >= 10 && sites.iter().all(|s| s.lang == "en" && !s.path.is_empty()));
-        assert_eq!(Site::all()[6].info(), &sites[0], "the list that comes with the app is known");
         assert_eq!(Site::MangaInUa.folder(), "MANGA_in_UA (UK)");
         assert_eq!(Site::WeebCentral.folder(), "Weeb Central (EN)");
         let list = r#"{"sites":[{"name":" A\tB ","lang":"PT-BR","url":"https://a.example/x/","engine":"mangathemesia","path":"/comics/"},

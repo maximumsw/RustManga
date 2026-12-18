@@ -9,6 +9,8 @@ use std::path::PathBuf;
 pub struct Shelf {
     file: Option<PathBuf>,
     pub titles: Vec<Title>,
+    /// Titles of sites not known now, kept as they are until their list arrives.
+    unknown: Vec<Value>,
 }
 
 impl Shelf {
@@ -19,8 +21,27 @@ impl Shelf {
             // Out of the way of the next save, but not lost.
             let _ = std::fs::rename(f, f.with_extension("damaged"));
         }
-        let titles = data.as_array().into_iter().flatten().filter_map(read).collect();
-        Shelf { file, titles }
+        let mut shelf = Shelf { file, titles: Vec::new(), unknown: data.as_array().cloned().unwrap_or_default() };
+        shelf.revive();
+        shelf
+    }
+
+    /// Reads the titles whose sites have become known; true if there were any.
+    pub fn revive(&mut self) -> bool {
+        let before = self.titles.len();
+        for v in std::mem::take(&mut self.unknown) {
+            match read(&v) {
+                Some(t) => self.titles.push(t),
+                None if v["site"].as_str().is_some_and(|d| Site::by_domain(d).is_none()) => self.unknown.push(v),
+                None => {}
+            }
+        }
+        self.titles.len() > before
+    }
+
+    /// Whether some titles wait for their site to become known.
+    pub fn waiting(&self) -> bool {
+        !self.unknown.is_empty()
     }
 
     pub fn find(&mut self, site: Site, url: &str) -> Option<&mut Title> {
@@ -29,7 +50,7 @@ impl Shelf {
 
     pub fn save(&self) {
         let Some(file) = &self.file else { return };
-        let data: Vec<Value> = self.titles.iter().map(write).collect();
+        let data: Vec<Value> = self.titles.iter().map(write).chain(self.unknown.iter().cloned()).collect();
         // Written aside first, so a crash cannot leave a half-written file.
         let tmp = file.with_extension("tmp2");
         let _ = std::fs::write(&tmp, Value::from(data).to_string()).and_then(|_| std::fs::rename(&tmp, file));
@@ -74,9 +95,17 @@ mod tests {
         t.chapters.push(Entry { url: "/titles/1/2".into(), name: "Розділ 1".into(), group: "Т".into(), found: 0 });
         t.chapters.push(Entry { url: "/titles/1/3".into(), name: "Розділ 2".into(), group: "".into(), found: 9 });
         t.checked = 5;
-        let shelf = Shelf { file: Some(file.clone()), titles: vec![t.clone()] };
+        let shelf = Shelf { file: Some(file.clone()), titles: vec![t.clone()], unknown: Vec::new() };
         shelf.save();
         assert_eq!(Shelf::load(Some(file.clone())).titles, [t]);
+        // A title of a site not known yet stays in the file.
+        let other = r#"{"site":"later.example","url":"/t","name":"N","chapters":[]}"#;
+        let text = std::fs::read_to_string(&file).unwrap().replacen('[', &format!("[{other},"), 1);
+        std::fs::write(&file, text).unwrap();
+        let shelf = Shelf::load(Some(file.clone()));
+        assert!(shelf.waiting() && shelf.titles.len() == 1);
+        shelf.save();
+        assert!(std::fs::read_to_string(&file).unwrap().contains("later.example"));
         std::fs::write(&file, "{broken").unwrap();
         assert!(Shelf::load(Some(file.clone())).titles.is_empty());
         std::fs::remove_file(file.with_extension("damaged")).unwrap();

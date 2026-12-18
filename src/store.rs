@@ -182,6 +182,10 @@ pub struct Store {
     installed: Option<BTreeSet<String>>,
     /// Addresses of lists of sites the user added.
     pub repos: Vec<String>,
+    /// Lists of sites added but not read yet.
+    pub unread_lists: Vec<String>,
+    /// Downloads of sites not known now, as they were written.
+    held: Vec<String>,
     pub look: Look,
     /// Which read chapter's download goes once a chapter is read: 0 none,
     /// 1 that one, 2 the one before it, and so on up to 5.
@@ -227,6 +231,8 @@ impl Store {
             seen: 0,
             installed: None,
             repos: Vec::new(),
+            unread_lists: Vec::new(),
+            held: Vec::new(),
             look: Look::default(),
             delete_after: 0,
             ahead: 0,
@@ -265,6 +271,8 @@ impl Store {
                     if let Some(site) = Site::by_domain(site) {
                         let (url, title, name, id) = (url.into(), title.into(), name.into(), id.into());
                         s.queue.push(Download { site, url, id, title, name });
+                    } else {
+                        s.held.push(line.to_string());
                     }
                 }
                 ["in", name, key] => {
@@ -296,6 +304,14 @@ impl Store {
         }
         s.shown = s.shown.filter(|n| s.categories.contains(n));
         s.dirty = false;
+        // The sites of the list that came with the app before are now in a
+        // list of their own, added for those who used them.
+        let unknown = s.installed.iter().flatten().any(|d| Site::by_domain(d).is_none());
+        if (unknown || s.shelf.waiting()) && !s.repos.iter().any(|r| r == source::DEFAULT_LIST) {
+            s.repos.push(source::DEFAULT_LIST.to_string());
+            s.dirty = true;
+        }
+        s.unread_lists = s.repos.iter().filter(|r| !lists.contains_key(*r)).cloned().collect();
         s
     }
 
@@ -476,6 +492,10 @@ impl Store {
             if [d.url.as_str(), &d.title, &d.name, &id].iter().all(|f| plain(f)) {
                 out += &format!("dl\t{}\t{}\t{}\t{}\t{id}\n", d.site.domain(), d.url, d.title, d.name);
             }
+        }
+        for line in &self.held {
+            out += line;
+            out.push('\n');
         }
         for (k, names) in self.members.iter().filter(|(k, _)| plain(k)) {
             names.iter().for_each(|n| out += &format!("in\t{n}\t{k}\n"));
