@@ -154,6 +154,43 @@ impl Driver {
         self.settle();
     }
 
+    /// Taps whatever runs the command, named as `Debug` writes it.
+    fn press(&mut self, cmd: &str) {
+        self.press_like(|c| c == cmd);
+    }
+
+    /// Taps the topmost thing whose command passes `test`.
+    fn press_like(&mut self, test: impl Fn(&str) -> bool) {
+        self.app.render();
+        let targets = self.app.targets();
+        let (_, x, y) = targets.into_iter().rev().find(|t| test(&t.0)).expect("nothing on the screen does that");
+        self.tap(x, y);
+    }
+
+    /// Height of the middle of chapter row `i` on a manga's page, from the top.
+    fn chapter_row(&mut self, i: usize) -> f32 {
+        self.app.render();
+        let mut rows: Vec<f32> = self.app.targets().into_iter().filter(|t| t.0.starts_with("Read(")).map(|t| t.2).collect();
+        rows.sort_by(f32::total_cmp);
+        rows[i]
+    }
+
+    /// Opens chapter row `i`.
+    fn read_row(&mut self, i: usize) {
+        let y = self.chapter_row(i);
+        self.tap(100.0, y);
+    }
+
+    /// Taps the download button of chapter row `i`.
+    fn download_row(&mut self, i: usize) {
+        let y = self.chapter_row(i);
+        let targets = self.app.targets();
+        let on_row = |t: &&(String, f32, f32)| (t.2 - y).abs() < 1.0 && !t.0.starts_with("Read(");
+        let (_, x, y) = targets.iter().rev().find(on_row).expect("a download button");
+        let (x, y) = (*x, *y);
+        self.tap(x, y);
+    }
+
     fn state(&mut self, t: &Temp) -> String {
         self.app.save();
         fs::read_to_string(t.0.join("private/state.tsv")).unwrap_or_default()
@@ -178,8 +215,8 @@ fn reading_session() {
     let before = listing(&t.0.join("MANGA"));
     let mut d = Driver::new(&t);
 
-    d.tap(80.0, 200.0); // first cover
-    d.tap(W / 2.0, 36.0 + 78.0 + 193.0 * 1.5); // "Start reading"
+    d.press("Open(0)");
+    d.press("Resume(0)");
     assert!(d.app.is_reading());
     assert_eq!(d.app.actions, [Action::KeepScreenOn(true)]);
 
@@ -203,7 +240,7 @@ fn reading_session() {
     assert!(!d.app.is_reading());
     assert!(d.app.back());
     d.settle();
-    d.tap(W * 3.0 / 8.0, H - 18.0 - 40.0);
+    d.press("Tab(History)");
     assert_eq!(d.app.tab, Tab::History);
     assert!(d.app.back());
     assert!(!d.app.back());
@@ -230,8 +267,8 @@ fn desktop_folders_can_be_picked_at_any_level() {
 fn keyboard_and_wheel() {
     let t = fixture("keys");
     let mut d = Driver::new(&t);
-    d.tap(80.0, 200.0);
-    d.tap(W / 2.0, 36.0 + 78.0 + 193.0 * 1.5);
+    d.press("Open(0)");
+    d.press("Resume(0)");
     assert!(d.app.is_reading());
     let press = |d: &mut Driver, k| {
         d.app.key(k);
@@ -319,8 +356,8 @@ fn rough_handling_does_not_panic() {
 fn two_pages_on_a_wide_window() {
     let t = fixture("wide");
     let mut d = Driver::new(&t);
-    d.tap(80.0, 200.0);
-    d.tap(W / 2.0, 36.0 + 78.0 + 193.0 * 1.5);
+    d.press("Open(0)");
+    d.press("Resume(0)");
     d.app.set_view(1400.0, 900.0, 1.0, 0.0, 0.0);
     d.settle();
     let press = |d: &mut Driver, k| {
@@ -442,31 +479,21 @@ fn mihon_progress_is_merged() {
     assert_eq!((again.read, again.started, again.categories), (0, 0, 0));
 }
 
-/// Middle of a row on the More tab and on panels.
-fn more_row(i: usize) -> f32 {
-    36.0 + (56.0 + 33.0 + 66.0 * i as f32) * 1.5
-}
-
-fn panel_row(i: usize) -> f32 {
-    36.0 + (56.0 + 30.0 + 60.0 * i as f32) * 1.5
-}
-
 #[test]
 fn import_search_and_categories() {
     let t = fixture("stage");
     write_backup(&t);
     let before = listing(&t.0.join("MANGA"));
     let mut d = Driver::new(&t);
-    let tabs = H - 18.0 - 40.0;
     let press = |d: &mut Driver, k| {
         d.app.key(k);
         d.settle();
     };
 
     // More, Import from Mihon, the only backup found.
-    d.tap(W - 60.0, tabs);
-    d.tap(100.0, more_row(3));
-    d.tap(100.0, panel_row(0));
+    d.press("Tab(More)");
+    d.press("Backups");
+    d.press("Import(0)");
     let state = d.state(&t);
     assert!(state.contains("category\tУлюблене\n") && state.contains("in\tУлюблене\t"), "{state}");
     assert!(state.contains("ch\t2\t0\t0\t1700000000\t"), "{state}");
@@ -474,18 +501,17 @@ fn import_search_and_categories() {
     d.settle();
 
     // A new category, typed on the phone's keyboard: first key of row two.
-    d.tap(100.0, more_row(2));
-    d.tap(100.0, panel_row(0));
+    d.press("Categories");
+    d.press("NewCategory");
     assert!(d.app.typing());
-    let keys = H - 18.0 - (5.0 * 46.0 + 8.0) * 1.5 + 6.0;
-    d.tap(20.0, keys + 1.5 * 69.0);
-    d.tap(20.0, keys + 1.5 * 69.0);
-    d.tap(W - 40.0, keys + 4.5 * 69.0);
+    d.press("Type('Q')");
+    d.press("Type('q')");
+    d.press("Enter");
     assert!(d.state(&t).contains("category\tQq\n"), "{}", d.state(&t));
     // "Delete" wants a second tap.
-    d.tap(W - 50.0, panel_row(2));
+    d.press("DeleteCategory(1)");
     assert!(d.state(&t).contains("category\tQq\n"));
-    d.tap(W - 50.0, panel_row(2));
+    d.press("DeleteCategory(1)");
     assert!(!d.state(&t).contains("Qq"), "{}", d.state(&t));
     assert!(d.app.back() && d.app.back());
 
@@ -494,8 +520,8 @@ fn import_search_and_categories() {
     d.app.text("бЕТ");
     d.settle();
     press(&mut d, Key::Enter); // closes the keyboard
-    d.tap(80.0, 200.0);
-    d.tap(W / 2.0, 36.0 + 78.0 + 193.0 * 1.5);
+    d.press("Open(1)");
+    d.press("Resume(1)");
     assert!(d.app.is_reading());
     assert!(d.state(&t).contains("Розділ 1\n"));
     assert!(d.app.back() && d.app.back() && d.app.typing());
@@ -531,22 +557,17 @@ fn online_titles() {
     fs::write(own.join("x.cbz.part"), b"x").unwrap();
 
     let mut d = Driver::online(&t, web.clone());
-    let tabs = H - 18.0 - 40.0;
-    let (browse, library, cover) = (W * 5.0 / 8.0, W / 8.0, (80.0, 36.0 + 78.0 + 60.0));
-    d.tap(browse, tabs);
-    d.tap(100.0, 36.0 + (52.0 + 4.0 + 33.0 + 2.0 * 66.0) * 1.5);
+    d.press("Tab(Browse)");
+    d.press("Site(Zenko)");
     assert!(d.app.typing(), "a site opens with its search field");
-    d.tap(cover.0, cover.1);
-    // Below the header, one line of description and the two buttons.
-    let buttons = 36.0 + (52.0 + 238.0 + 18.0 + 5.0) * 1.5;
-    let chapter = |i: usize| 36.0 + (52.0 + 216.0 + 44.0 + 18.0 + 8.0 + 30.0 + 60.0 * i as f32) * 1.5;
+    d.press("Result(0)");
     let shelf = || fs::read_to_string(t.0.join("private/online.json")).unwrap_or_default();
     assert!(!shelf().contains("Гамма"), "looking is not adding");
-    d.tap(100.0, buttons);
+    d.press_like(|c| c.starts_with("Keep("));
     assert!(shelf().contains("Гамма"));
 
     // Reading without a download.
-    d.tap(100.0, chapter(0));
+    d.read_row(0);
     assert!(d.app.is_reading());
     d.app.key(Key::End);
     d.settle();
@@ -557,16 +578,16 @@ fn online_titles() {
     web.more.store(true, Ordering::Relaxed);
     assert!(d.app.back() && d.app.back());
     d.settle();
-    d.tap(W - 60.0, tabs);
-    d.tap(100.0, more_row(4));
+    d.press("Tab(More)");
+    d.press("Rescan");
     assert!(shelf().contains("Розділ 3"));
-    d.tap(library, tabs);
+    d.press("Tab(Library)");
     d.app.key(Key::Search);
     d.app.text("гам");
     d.app.key(Key::Enter);
     d.settle();
-    d.tap(cover.0, cover.1);
-    d.tap(W - 90.0, chapter(0));
+    d.press_like(|c| c.starts_with("Open("));
+    d.download_row(0);
     let hash = Site::Zenko.hashes("/titles/7", "/titles/7/30").remove(0);
     let file = own.join(format!("Т_Том 1 Розділ 3_{hash}.cbz"));
     assert_eq!(library::pages(&file).unwrap().len(), 3);
@@ -580,9 +601,9 @@ fn online_titles() {
     d.app.text("гам");
     d.app.key(Key::Enter);
     d.settle();
-    d.tap(cover.0, cover.1);
+    d.press_like(|c| c.starts_with("Open("));
     for (row, opens) in [(0, true), (1, false), (2, true)] {
-        d.tap(100.0, chapter(row));
+        d.read_row(row);
         assert_eq!(d.app.is_reading(), opens, "row {row}");
         if opens {
             assert!(d.app.back());
@@ -591,15 +612,15 @@ fn online_titles() {
     }
 
     // Deleting takes two taps, and only works for the app's own file.
-    d.tap(W - 90.0, chapter(2));
-    d.tap(W - 90.0, chapter(2));
-    d.tap(W - 90.0, chapter(0));
+    d.download_row(2);
+    d.download_row(2);
+    d.download_row(0);
     assert!(file.exists());
-    d.tap(W - 90.0, chapter(0));
+    d.download_row(0);
     assert!(!file.exists());
 
     // Out of the library, the old download is a title of its own again.
-    d.tap(100.0, buttons);
+    d.press_like(|c| c.starts_with("Keep("));
     assert!(!shelf().contains("Гамма"));
     assert_eq!(listing(&t.0.join("MANGA")), before, "Mihon's folder must never be modified");
 }

@@ -20,6 +20,10 @@ and is being extended in stages; it is not a full port.
 - Reads, searches and downloads from five sites, and finds new chapters:
   MANGA/in/UA, HoneyManga and Zenko (Ukrainian), MangaKatana and Mangatown
   (English)
+- Looks like Mihon: its dark Material 3 colours and icons, a cover grid with
+  unread and download counts, category tabs, a manga page with the cover
+  blurred behind it, and tabs at the side on wide windows. All drawn by the
+  app itself, with 10 KB of icons
 - Opens your manga files for reading only. The app writes only to its own
   folders, and only deletes its own downloads
 

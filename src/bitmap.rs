@@ -47,6 +47,38 @@ impl Bitmap {
         Bitmap { w, h, px }
     }
 
+    /// Box blur, run twice for something close to a Gaussian.
+    pub fn blur(&self, radius: usize) -> Bitmap {
+        let mut b = Bitmap { w: self.w, h: self.h, px: self.px.clone() };
+        for _ in 0..2 {
+            b = b.blur_rows(radius).turned().blur_rows(radius).turned();
+        }
+        b
+    }
+
+    fn blur_rows(&self, r: usize) -> Bitmap {
+        let mut px = Vec::with_capacity(self.px.len());
+        for row in self.px.chunks_exact(self.w) {
+            for x in 0..self.w {
+                let (a, b) = (x.saturating_sub(r), (x + r + 1).min(self.w));
+                let mut s = [0u32; 3];
+                for p in &row[a..b] {
+                    s[0] += p & 255;
+                    s[1] += p >> 8 & 255;
+                    s[2] += p >> 16 & 255;
+                }
+                let n = (b - a) as u32;
+                px.push(rgb((s[0] / n) as u8, (s[1] / n) as u8, (s[2] / n) as u8));
+            }
+        }
+        Bitmap { w: self.w, h: self.h, px }
+    }
+
+    fn turned(&self) -> Bitmap {
+        let px = (0..self.w).flat_map(|x| (0..self.h).map(move |y| self.px[y * self.w + x])).collect();
+        Bitmap { w: self.h, h: self.w, px }
+    }
+
     /// Centre crop to the given shape, then reduction to at most that size.
     pub fn thumbnail(&self, w: usize, h: usize) -> Bitmap {
         let scale = (self.w as f32 / w as f32).min(self.h as f32 / h as f32);

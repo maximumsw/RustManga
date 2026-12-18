@@ -1,6 +1,6 @@
 [package]
 name = "rustmanga"
-version = "0.5.0"
+version = "0.6.0"
 description = "A fast native manga reader for Linux, Windows and Android"
 edition = "2021"
 license = "Apache-2.0"
@@ -10,6 +10,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 ab_glyph = "0.2"
+ab_glyph_rasterizer = "0.1"
 flate2 = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
 md5 = "0.7"

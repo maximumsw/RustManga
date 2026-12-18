@@ -1,7 +1,8 @@
 //! Software drawing: rectangles, text and scaled images.
 
-use crate::bitmap::{rgb, Bitmap};
-use ab_glyph::{Font, FontVec, GlyphId, PxScale, ScaleFont};
+use crate::bitmap::Bitmap;
+use crate::icon::{self, Icon};
+use ab_glyph::{Font, FontVec, GlyphId, PxScale, ScaleFont, VariableFont};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -52,6 +53,24 @@ fn installed_fonts(families: &[&str], or_default: bool) -> Vec<FontVec> {
     ids.into_iter().filter_map(load).take(if or_default { 1 } else { 4 }).collect()
 }
 
+/// A heavier weight of the first font found, for titles.
+#[cfg(not(target_os = "android"))]
+fn installed_bold(families: &[&str]) -> Option<FontVec> {
+    use fontdb::{Database, Family, Query, Weight};
+    let mut db = Database::new();
+    db.load_system_fonts();
+    let families: Vec<Family> = families.iter().map(|n| Family::Name(n)).chain([Family::SansSerif]).collect();
+    let id = families.iter().find_map(|f| {
+        let id = db.query(&Query { families: &[*f], weight: Weight::SEMIBOLD, ..Query::default() })?;
+        // The nearest match may be the normal weight.
+        (db.face(id)?.weight.0 >= 500).then_some(id)
+    })?;
+    db.with_face_data(id, |d, i| FontVec::try_from_vec_and_index(d.to_vec(), i).ok()).flatten()
+}
+
+/// Index of the bold font in glyph caches.
+const BOLD: usize = usize::MAX;
+
 struct Glyph {
     x: i32,
     y: i32,
@@ -64,9 +83,13 @@ struct Glyph {
 #[derive(Default)]
 pub struct Fonts {
     fonts: Vec<FontVec>,
+    heavy: Option<FontVec>,
+    /// Whether text is drawn and measured in the heavier weight.
+    pub bold: bool,
     tried_fallback: bool,
-    lookup: HashMap<char, (usize, GlyphId)>,
+    lookup: HashMap<(char, bool), (usize, GlyphId)>,
     glyphs: HashMap<(usize, GlyphId, u32), Glyph>,
+    icons: HashMap<(Icon, u32), Vec<u8>>,
 }
 
 impl Fonts {
@@ -79,7 +102,23 @@ impl Fonts {
             let names = ["Inter", "Roboto", "Noto Sans", "Ubuntu", "Cantarell", "DejaVu Sans", "Liberation Sans", "Arial"];
             f.fonts.extend(installed_fonts(&names, true).into_iter().next());
         }
+        // Variable fonts, as on newer Androids, have every weight in one file.
+        let variable = f.fonts.first().and_then(|r| FontVec::try_from_vec(r.as_slice().to_vec()).ok());
+        f.heavy = variable.and_then(|mut v| v.set_variation(b"wght", 600.0).then_some(v));
+        if f.heavy.is_none() {
+            let heavy = ["Roboto-Medium.ttf", "seguisb.ttf", "segoeuib.ttf", "arialbd.ttf"];
+            f.heavy = font_files(&heavy).into_iter().next();
+        }
+        #[cfg(not(target_os = "android"))]
+        if f.heavy.is_none() {
+            let names = ["Inter", "Roboto", "Noto Sans", "Ubuntu", "Cantarell", "DejaVu Sans", "Liberation Sans", "Arial"];
+            f.heavy = installed_bold(&names);
+        }
         f
+    }
+
+    fn face(&self, i: usize) -> Option<&FontVec> {
+        if i == BOLD { self.heavy.as_ref() } else { self.fonts.get(i) }
     }
 
     fn load_fallbacks(&mut self) {
@@ -99,8 +138,12 @@ impl Fonts {
     }
 
     fn find(&mut self, c: char) -> (usize, GlyphId) {
-        if let Some(hit) = self.lookup.get(&c) {
+        if let Some(hit) = self.lookup.get(&(c, self.bold)) {
             return *hit;
+        }
+        if let Some(id) = self.heavy.as_ref().filter(|_| self.bold).map(|h| h.glyph_id(c)).filter(|id| id.0 != 0) {
+            self.lookup.insert((c, true), (BOLD, id));
+            return (BOLD, id);
         }
         let search = |fonts: &[FontVec]| {
             fonts.iter().map(|f| f.glyph_id(c)).enumerate().find(|(_, id)| id.0 != 0)
@@ -112,7 +155,7 @@ impl Fonts {
             hit = search(&self.fonts);
         }
         let hit = hit.unwrap_or((0, GlyphId(0)));
-        self.lookup.insert(c, hit);
+        self.lookup.insert((c, self.bold), hit);
         hit
     }
 
@@ -124,7 +167,7 @@ impl Fonts {
 
     fn advance(&mut self, c: char, size: f32) -> f32 {
         let (i, id) = self.find(c);
-        let Some(font) = self.fonts.get(i) else { return size * 0.5 };
+        let Some(font) = self.face(i) else { return size * 0.5 };
         font.as_scaled(Self::scale(font, size)).h_advance(id)
     }
 
@@ -179,7 +222,7 @@ impl Fonts {
         if self.glyphs.len() > 4000 {
             self.glyphs.clear();
         }
-        let font = &self.fonts[i];
+        let font = if i == BOLD { self.heavy.as_ref() } else { self.fonts.get(i) }.expect("found fonts exist");
         self.glyphs.entry((i, id, (size * 4.0) as u32)).or_insert_with(|| {
             let outline = font.outline_glyph(id.with_scale(Self::scale(font, size)));
             let Some(o) = outline else { return Glyph { x: 0, y: 0, w: 0, cover: Vec::new() } };
@@ -193,6 +236,15 @@ impl Fonts {
             });
             Glyph { x: b.min.x as i32, y: b.min.y as i32, w, cover }
         })
+    }
+}
+
+impl Fonts {
+    fn icon(&mut self, icon: Icon, size: u32) -> &[u8] {
+        if self.icons.len() > 300 {
+            self.icons.clear();
+        }
+        self.icons.entry((icon, size)).or_insert_with(|| icon::render(icon, size as usize))
     }
 }
 
@@ -279,11 +331,91 @@ impl Painter<'_> {
         }
     }
 
+    /// Draws an icon centred on a point.
+    pub fn icon(&mut self, icon: Icon, cx: f32, cy: f32, size: f32, c: u32) {
+        let n = size.round().max(1.0) as u32;
+        let (x0, y0) = ((cx - n as f32 / 2.0).round() as i32, (cy - n as f32 / 2.0).round() as i32);
+        let cover = self.fonts.icon(icon, n).to_vec();
+        for (i, &v) in cover.iter().enumerate() {
+            if v > 0 {
+                let (x, y) = (x0 + (i % n as usize) as i32, y0 + (i / n as usize) as i32);
+                self.blend(x, y, c, v as u32 + (v >> 7) as u32);
+            }
+        }
+    }
+
+    /// Fills with a colour whose opacity changes from top to bottom.
+    pub fn gradient(&mut self, r: Rect, c: u32, from: f32, to: f32) {
+        let (_, y0, _, y1) = self.clip(r);
+        for y in y0..y1 {
+            let f = (y as f32 + 0.5 - r.y) / r.h.max(1.0);
+            self.shade(Rect { y: y as f32, h: 1.0, ..r }, c, from + (to - from) * f.clamp(0.0, 1.0));
+        }
+    }
+
+    pub fn circle(&mut self, cx: f32, cy: f32, radius: f32, c: u32) {
+        self.round_rect(Rect::new(cx - radius, cy - radius, radius * 2.0, radius * 2.0), radius, c);
+    }
+
+    /// A ring of the given thickness; `part` of it, clockwise from the top.
+    pub fn ring(&mut self, cx: f32, cy: f32, radius: f32, width: f32, c: u32, part: f32) {
+        let outer = radius + 1.0;
+        let (x0, y0) = ((cx - outer).floor() as i32, (cy - outer).floor() as i32);
+        let (x1, y1) = ((cx + outer).ceil() as i32, (cy + outer).ceil() as i32);
+        let inner = radius - width;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+                let d = dx.hypot(dy);
+                let f = (radius + 0.5 - d).min(d - inner + 0.5).clamp(0.0, 1.0);
+                if f <= 0.0 {
+                    continue;
+                }
+                let angle = (dx.atan2(-dy) / std::f32::consts::TAU).rem_euclid(1.0);
+                if angle <= part {
+                    self.blend(x, y, c, (f * 256.0) as u32);
+                }
+            }
+        }
+    }
+
+    /// Draws `b` into `r` with rounded corners over whatever is below.
+    pub fn rounded_image(&mut self, b: &Bitmap, r: Rect, radius: f32) {
+        let n = radius.ceil() as i32;
+        let (x0, y0) = (r.x.round() as i32, r.y.round() as i32);
+        let (x1, y1) = ((r.x + r.w).round() as i32 - 1, (r.y + r.h).round() as i32 - 1);
+        let mut below = Vec::new();
+        for j in 0..n {
+            for i in 0..n {
+                let (dx, dy) = (radius - i as f32 - 0.5, radius - j as f32 - 0.5);
+                let f = ((dx * dx + dy * dy).sqrt() - radius + 0.5).clamp(0.0, 1.0);
+                if f > 0.0 {
+                    for (x, y) in [(x0 + i, y0 + j), (x1 - i, y0 + j), (x0 + i, y1 - j), (x1 - i, y1 - j)] {
+                        if x >= 0 && y >= 0 && (x as usize) < self.w && (y as usize) < self.h {
+                            below.push((x, y, self.px[y as usize * self.w + x as usize], f));
+                        }
+                    }
+                }
+            }
+        }
+        self.image(b, r);
+        for (x, y, c, f) in below {
+            self.blend(x, y, c, (f * 256.0) as u32);
+        }
+    }
+
+    /// Text in the heavier weight.
+    pub fn strong(&mut self, s: &str, size: f32, x: f32, baseline: f32, c: u32) {
+        self.fonts.bold = true;
+        self.text(s, size, x, baseline, c);
+        self.fonts.bold = false;
+    }
+
     pub fn text(&mut self, s: &str, size: f32, x: f32, baseline: f32, c: u32) {
         let mut pen = x;
         for ch in s.chars() {
             let (i, id) = self.fonts.find(ch);
-            if i >= self.fonts.fonts.len() {
+            if self.fonts.face(i).is_none() {
                 return;
             }
             let g = self.fonts.glyph(i, id, size);
@@ -356,17 +488,33 @@ impl Painter<'_> {
     }
 }
 
-pub const BG: u32 = 0xff15_1211;
-pub const BAR: u32 = 0xff24_1f1e;
-pub const CARD: u32 = 0xff32_2c2a;
-pub const TEXT: u32 = 0xffec_e6e6;
-pub const DIM: u32 = 0xffa0_9898;
-pub const FAINT: u32 = 0xff6a_6464;
-pub const BLACK: u32 = 0xff00_0000;
-
-pub fn accent() -> u32 {
-    rgb(120, 168, 255)
+/// A colour written as 0xRRGGBB.
+pub const fn hex(v: u32) -> u32 {
+    0xff00_0000 | (v >> 16 & 255) | (v & 0xff00) | (v & 255) << 16
 }
+
+// Mihon's default dark theme (Material 3).
+pub const BG: u32 = hex(0x1b1b1f);
+/// Surface containers: navigation, cards, then fields and keys.
+pub const BAR: u32 = hex(0x211f26);
+pub const CARD: u32 = hex(0x292730);
+pub const HIGH: u32 = hex(0x302e38);
+pub const TEXT: u32 = hex(0xe3e2e6);
+pub const DIM: u32 = hex(0xc5c6d0);
+pub const FAINT: u32 = hex(0x8f9099);
+/// Read chapters: the text colour at 38 %.
+pub const READ: u32 = hex(0x66666b);
+pub const LINE: u32 = hex(0x44464f);
+pub const PRIMARY: u32 = hex(0xb0c6ff);
+pub const ON_PRIMARY: u32 = hex(0x002d6e);
+pub const PRIMARY_BOX: u32 = hex(0x00429b);
+pub const ON_PRIMARY_BOX: u32 = hex(0xd9e2ff);
+pub const TERTIARY: u32 = hex(0x7adc77);
+pub const ON_TERTIARY: u32 = hex(0x003909);
+pub const ERROR: u32 = hex(0xffb4ab);
+pub const BLACK: u32 = 0xff00_0000;
+pub const WHITE: u32 = 0xffff_ffff;
+pub const SHADOW: u32 = hex(0x121215);
 
 #[cfg(test)]
 mod tests {
@@ -395,5 +543,6 @@ mod tests {
     fn mixing() {
         assert_eq!(mix(TEXT, BG, 0), TEXT);
         assert_eq!(mix(TEXT, BG, 256), BG);
+        assert_eq!(hex(0x102030), crate::bitmap::rgb(0x10, 0x20, 0x30));
     }
 }

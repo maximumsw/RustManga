@@ -74,6 +74,13 @@ impl Sim {
         self.app.touch(Touch::Up, 0, x, y, self.t);
         self.settle();
     }
+    fn press(&mut self, cmd: &str) {
+        self.app.render();
+        let targets = self.app.targets();
+        let (_, x, y) = targets.iter().rev().find(|t| t.0 == cmd).unwrap_or_else(|| panic!("no {cmd}"));
+        let (x, y) = (*x, *y);
+        self.tap(x, y);
+    }
     fn shot(&mut self, name: &str) {
         let raw: Vec<u8> = self.app.render().iter().flat_map(|p| [*p as u8, (p >> 8) as u8, (p >> 16) as u8]).collect();
         image::save_buffer(self.out.join(name), &raw, W as u32, H as u32, image::ColorType::Rgb8).unwrap();
@@ -90,8 +97,8 @@ fn main() {
     s.settle();
     s.shot("1library.png");
     let (w, h) = (W as f32, H as f32);
-    s.tap(150.0, 450.0);
-    s.tap(w / 2.0, 765.0);
+    s.press("Open(0)");
+    s.press("Resume(0)");
     s.tap(60.0, h / 2.0);
     s.tap(60.0, h / 2.0);
     s.shot("3page.png");
@@ -107,18 +114,19 @@ fn main() {
     s.shot("2manga.png");
     s.app.back();
     s.settle();
-    s.tap(w / 2.0, h - 110.0);
+    s.press("Tab(History)");
     s.shot("6history.png");
-    s.tap(w * 0.85, h - 110.0);
+    s.press("Tab(Browse)");
+    s.shot("6browse.png");
+    s.press("Tab(More)");
     s.shot("7more.png");
     s.app.back();
     s.settle();
-    // Strip mode: last title, resume, menu, mode button twice.
-    s.tap(w * 0.8, 1100.0);
-    s.tap(w / 2.0, 765.0);
+    s.press("Open(7)");
+    s.press("Resume(7)");
     s.tap(w / 2.0, h / 2.0);
-    s.tap(w - 200.0, h - 40.0 - 33.0 * 2.75);
-    s.tap(w - 200.0, h - 40.0 - 33.0 * 2.75);
+    s.press("ReaderMode");
+    s.press("ReaderMode");
     s.tap(w / 2.0, h / 2.0);
     s.tap(w / 2.0, h * 0.9);
     s.shot("8strip.png");
@@ -127,8 +135,6 @@ fn main() {
         s.app.render();
     }
     println!("strip frame: {:?}", strip.elapsed() / 60);
-    // Search, then a category made from a manga's page.
-    s.app.key(Key::Search);
     s.app.back();
     s.app.back();
     s.settle();
@@ -136,9 +142,11 @@ fn main() {
     s.app.text("зраз");
     s.settle();
     s.shot("9search.png");
-    s.tap(150.0, 450.0);
-    s.tap(w - 150.0, 90.0 + 26.0 * 2.75);
-    s.tap(150.0, 90.0 + 86.0 * 2.75);
+    s.app.key(Key::Enter);
+    s.app.key(Key::Enter);
+    s.settle();
+    s.press("Categories");
+    s.press("NewCategory");
     s.shot("10name.png");
     s.app.text("Favourites");
     s.app.key(Key::Enter);
@@ -147,4 +155,23 @@ fn main() {
     s.app.back();
     s.settle();
     s.shot("12manga.png");
+    s.app.back();
+    s.app.back();
+    s.app.back();
+    s.settle();
+    s.shot("13library.png");
+    let frame = Instant::now();
+    for _ in 0..30 {
+        s.app.render();
+    }
+    println!("library frame: {:?}", frame.elapsed() / 30);
+    // A desktop window: tabs at the side.
+    let (w, h) = (1400usize, 900usize);
+    s.app.set_view(w as f32, h as f32, 1.0, 0.0, 0.0);
+    s.settle();
+    let raw: Vec<u8> = s.app.render().iter().flat_map(|p| [*p as u8, (p >> 8) as u8, (p >> 16) as u8]).collect();
+    image::save_buffer(s.out.join("14desktop.png"), &raw, w as u32, h as u32, image::ColorType::Rgb8).unwrap();
+    s.press("Open(3)");
+    let raw: Vec<u8> = s.app.render().iter().flat_map(|p| [*p as u8, (p >> 8) as u8, (p >> 16) as u8]).collect();
+    image::save_buffer(s.out.join("15desktop.png"), &raw, w as u32, h as u32, image::ColorType::Rgb8).unwrap();
 }

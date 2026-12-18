@@ -2615,9 +2615,10 @@ dependencies = [
 
 [[package]]
 name = "rustmanga"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ab_glyph",
+ "ab_glyph_rasterizer",
  "android-activity",
  "dirs",
  "flate2",

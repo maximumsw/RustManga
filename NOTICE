@@ -7,3 +7,7 @@ Not affiliated with or endorsed by the Mihon project.
 What to ask the online sources for (src/source.rs) was taken from the
 extensions of the Keiyoushi project, https://github.com/keiyoushi/extensions-source,
 licensed under the Apache License, Version 2.0.
+
+The icons (assets/icons.bin, made by examples/make_icons.rs) are outlines
+from Google's Material Icons, licensed under the Apache License, Version 2.0.
+The colours follow Mihon's default theme.
