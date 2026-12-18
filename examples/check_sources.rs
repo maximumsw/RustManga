@@ -1,22 +1,20 @@
 //! Asks every online source for a title, its chapters and its first page:
-//! cargo run --release --example check_sources -- [search text] [site, or "lists"] [list address or file]
-//! "lists" checks the sites of a list, by default the one for this app.
+//! Asks every site of a list for a title, its chapters and its first page:
+//! cargo run --release --example check_sources -- <list address or file> [search text] [site]
 use rustmanga::bitmap::Bitmap;
-use rustmanga::source::{parse_list, Site, DEFAULT_LIST};
+use rustmanga::source::{parse_list, Site};
 use rustmanga::web::{self, Internet, Web};
 
 fn main() {
-    let query = std::env::args().nth(1).unwrap_or_default();
-    let only = std::env::args().nth(2);
+    let list = std::env::args().nth(1).expect("the address or path of a list of sites");
+    let query = std::env::args().nth(2).unwrap_or_default();
+    let only = std::env::args().nth(3);
     let web = Internet::new();
-    if only.as_deref() == Some("lists") {
-        let list = std::env::args().nth(3).unwrap_or(DEFAULT_LIST.into());
-        let text = if list.starts_with("http") { web.text(&list, web::Send::Nothing) } else { std::fs::read_to_string(&list).map_err(|e| e.to_string()) };
-        for info in parse_list(&text.expect("the list"), &list).expect("a list of sites") {
-            Site::add(info);
-        }
+    let text = if list.starts_with("http") { web.text(&list, web::Send::Nothing) } else { std::fs::read_to_string(&list).map_err(|e| e.to_string()) };
+    for info in parse_list(&text.expect("the list"), &list).expect("a list of sites") {
+        Site::add(info);
     }
-    for site in Site::all().into_iter().filter(|s| only.as_deref().is_none_or(|o| s.name() == o || (o == "lists" && !s.builtin()))) {
+    for site in Site::all().into_iter().filter(|s| only.as_deref().is_none_or(|o| s.name() == o)) {
         let result = site.search(&web, &query, 1).and_then(|found| {
             println!("{}: {} titles, more: {}", site.name(), found.titles.len(), found.more);
             let t = found.titles.first().ok_or("nothing found")?;

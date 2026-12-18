@@ -2,10 +2,13 @@
 
 ## 0.10.1
 
-- The list of sites no longer comes with the app: it is kept in
-  [RustManga-sites](https://github.com/maximumsw/RustManga-sites) and added by
-  the app itself for those who used its sites. Titles of sites not known yet
-  are kept until their list arrives
+- No site comes with the app any more: all sites, with their addresses, come
+  from lists of sites, added by their address in Browse, "Add sites". A new
+  start shows no sites. Titles of sites not known yet are kept until a list
+  with their site is added
+- Paste into text fields: a long press, or the paste button of an empty field
+- Lists of sites can give a site's other addresses (`urls`) and a longer
+  pause between requests (`pause`)
 
 ## 0.10.0
 
@@ -39,7 +42,7 @@
 
 - Updates tab, with new chapters looked for by the app itself
 - A download queue that survives restarts, with pause and cancel
-- Weeb Central
+- One more site engine
 
 ## 0.6.0
 
@@ -48,7 +51,7 @@
 
 ## 0.5.0
 
-- Online sites: MANGA/in/UA, HoneyManga, Zenko, MangaKatana, Mangatown
+- Online sites, with engines for five of them
 - Downloads, and online titles from Mihon backups
 
 ## 0.4.0

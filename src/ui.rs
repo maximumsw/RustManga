@@ -64,6 +64,30 @@ fn open_settings(app: &AndroidApp, action: &str, with_package: bool) -> bool {
     .is_some()
 }
 
+/// The text the clipboard holds, if any.
+fn clipboard(app: &AndroidApp) -> Option<String> {
+    java(app, |env, activity| {
+        let name = env.new_string("clipboard")?;
+        let manager =
+            env.call_method(activity, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;", &[JValue::Object(&name)])?.l()?;
+        let clip = env.call_method(&manager, "getPrimaryClip", "()Landroid/content/ClipData;", &[])?.l()?;
+        if clip.is_null() || env.call_method(&clip, "getItemCount", "()I", &[])?.i()? == 0 {
+            return Ok(None);
+        }
+        let item = env.call_method(&clip, "getItemAt", "(I)Landroid/content/ClipData$Item;", &[JValue::Int(0)])?.l()?;
+        let text = env
+            .call_method(&item, "coerceToText", "(Landroid/content/Context;)Ljava/lang/CharSequence;", &[JValue::Object(activity)])?
+            .l()?;
+        if text.is_null() {
+            return Ok(None);
+        }
+        let text = env.call_method(&text, "toString", "()Ljava/lang/String;", &[])?.l()?;
+        let text: String = env.get_string(&text.into())?.into();
+        Ok(Some(text))
+    })
+    .flatten()
+}
+
 fn perform(android: &AndroidApp, app: &mut App) {
     for action in std::mem::take(&mut app.actions) {
         match action {
@@ -72,6 +96,11 @@ fn perform(android: &AndroidApp, app: &mut App) {
                 let _ = open_settings(android, "android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION", true)
                     || open_settings(android, "android.settings.MANAGE_ALL_FILES_ACCESS_PERMISSION", false);
             }
+            Action::Paste => match clipboard(android) {
+                // One line: a field here holds a name or an address.
+                Some(text) if !text.trim().is_empty() => app.text(text.split_whitespace().collect::<Vec<_>>().join(" ").as_str()),
+                _ => app.say("Nothing to paste"),
+            },
             // Android finds the library and the backups by itself.
             Action::ChooseFolder | Action::ChooseBackup => {}
             Action::KeepScreenOn(on) => {

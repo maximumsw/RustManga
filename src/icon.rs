@@ -65,6 +65,7 @@ icons! {
     RemoveDone = "remove_done",
     Palette = "palette",
     Translate = "translate",
+    Paste = "content_paste",
 }
 
 static DATA: &[u8] = include_bytes!("../assets/icons.bin");

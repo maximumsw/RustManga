@@ -304,12 +304,9 @@ impl Store {
         }
         s.shown = s.shown.filter(|n| s.categories.contains(n));
         s.dirty = false;
-        // The sites of the list that came with the app before are now in a
-        // list of their own, added for those who used them.
-        let unknown = s.installed.iter().flatten().any(|d| Site::by_domain(d).is_none());
-        if (unknown || s.shelf.waiting()) && !s.repos.iter().any(|r| r == source::DEFAULT_LIST) {
-            s.repos.push(source::DEFAULT_LIST.to_string());
-            s.dirty = true;
+        // A new start shows no sites until some are added.
+        if s.installed.is_none() && text.trim().is_empty() {
+            s.installed = Some(BTreeSet::new());
         }
         s.unread_lists = s.repos.iter().filter(|r| !lists.contains_key(*r)).cloned().collect();
         s
@@ -424,16 +421,18 @@ impl Store {
         self.dirty |= changed;
     }
 
-    /// Whether the site is among those shown in Browse.
+    /// Whether the site is among those shown in Browse. Versions that had
+    /// sites built in showed those of engines for a single site, unless the
+    /// user chose otherwise.
     pub fn installed(&self, site: Site) -> bool {
-        self.installed.as_ref().map_or(site.builtin(), |set| set.contains(site.domain()))
+        self.installed.as_ref().map_or(site.engine().single(), |set| set.contains(site.domain()))
     }
 
     pub fn install(&mut self, site: Site, yes: bool) {
         if self.installed(site) == yes {
             return;
         }
-        let set = self.installed.get_or_insert_with(|| Site::all().into_iter().filter(|s| s.builtin()).map(|s| s.domain().to_string()).collect());
+        let set = self.installed.get_or_insert_with(|| Site::all().into_iter().filter(|s| s.engine().single()).map(|s| s.domain().to_string()).collect());
         if yes {
             set.insert(site.domain().to_string());
         } else {
@@ -539,7 +538,7 @@ mod tests {
         s.set_spread("/a", Spread::Single);
         s.folder = Some("/книги/манга".into());
         let d = Download {
-            site: Site::Zenko,
+            site: crate::source::example("Zenko", "uk", "https://zenko.online", "zenko"),
             url: "/titles/1/2".into(),
             id: "online:zenko.online/titles/1/2".into(),
             title: "Назва".into(),

@@ -91,7 +91,7 @@ mod tests {
     #[test]
     fn survives_a_restart() {
         let file = std::env::temp_dir().join(format!("rustmanga-shelf-{}.json", std::process::id()));
-        let mut t = Title::new(Site::Zenko, "/titles/1", "Назва \"у лапках\"", "https://a/b");
+        let mut t = Title::new(crate::source::example("Zenko", "uk", "https://zenko.online", "zenko"), "/titles/1", "Назва \"у лапках\"", "https://a/b");
         t.chapters.push(Entry { url: "/titles/1/2".into(), name: "Розділ 1".into(), group: "Т".into(), found: 0 });
         t.chapters.push(Entry { url: "/titles/1/3".into(), name: "Розділ 2".into(), group: "".into(), found: 9 });
         t.checked = 5;

@@ -140,7 +140,7 @@ impl Desktop {
             match action {
                 Action::ChooseFolder => self.choose(false),
                 Action::ChooseBackup => self.choose(true),
-                Action::AskPermission | Action::KeepScreenOn(_) => {}
+                Action::AskPermission | Action::KeepScreenOn(_) | Action::Paste => {}
             }
         }
         let typing = self.app.typing();

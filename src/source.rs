@@ -4,6 +4,7 @@
 use crate::web::{escape, host, Send, Web};
 use scraper::{ElementRef, Html, Selector};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{LazyLock, RwLock};
 
@@ -17,8 +18,8 @@ impl std::fmt::Debug for Site {
     }
 }
 
-/// How a site is read: one of the sites built in, or a kind of site that
-/// many share, so that a description of the site is all that is needed.
+/// How a site is read. Lists of sites name the engine of each site; the app
+/// itself names no site.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Engine {
     MangaInUa,
@@ -45,12 +46,35 @@ impl Engine {
             Engine::Themesia => "mangathemesia",
             Engine::Iken => "iken",
             Engine::Keyoapp => "keyoapp",
-            _ => "",
+            Engine::MangaInUa => "mangainua",
+            Engine::HoneyManga => "honeymanga",
+            Engine::Zenko => "zenko",
+            Engine::MangaKatana => "mangakatana",
+            Engine::Mangatown => "mangatown",
+            Engine::WeebCentral => "weebcentral",
         }
     }
 
+    const ALL: [Engine; 10] = [
+        Engine::MangaInUa,
+        Engine::HoneyManga,
+        Engine::Zenko,
+        Engine::MangaKatana,
+        Engine::Mangatown,
+        Engine::WeebCentral,
+        Engine::Madara,
+        Engine::Themesia,
+        Engine::Iken,
+        Engine::Keyoapp,
+    ];
+
     fn parse(code: &str) -> Option<Engine> {
-        [Engine::Madara, Engine::Themesia, Engine::Iken, Engine::Keyoapp].into_iter().find(|e| e.code() == code)
+        Engine::ALL.into_iter().find(|e| e.code() == code)
+    }
+
+    /// Whether the engine reads one site only, rather than a kind of site.
+    pub fn single(self) -> bool {
+        !matches!(self, Engine::Madara | Engine::Themesia | Engine::Iken | Engine::Keyoapp)
     }
 
     /// The folder titles are in, where the site does not say otherwise.
@@ -70,39 +94,21 @@ pub struct Info {
     pub engine: Engine,
     /// Folder of the titles, for engines that need it.
     pub path: String,
-    /// Address of the list this came from; empty for the app's own.
+    /// Address of the list this came from.
     pub repo: String,
+    /// Other addresses the engine needs, such as `api` or `images`.
+    pub urls: BTreeMap<String, String>,
+    /// Seconds to wait between requests, if the site asks for more than usual.
+    pub pause: u64,
 }
-
-impl Info {
-    fn builtin(name: &str, lang: &str, domain: &str, engine: Engine) -> Info {
-        let home = format!("https://{domain}");
-        Info { name: name.into(), lang: lang.into(), home, engine, path: String::new(), repo: String::new() }
-    }
-}
-
-/// The list of sites kept apart from the app, added by itself for those who
-/// used its sites when the list still came with the app.
-pub const DEFAULT_LIST: &str = "https://raw.githubusercontent.com/maximumsw/RustManga-sites/main/sites.json";
 
 /// Every site known, in the order they became known. Entries are never
 /// removed, so that a `Site` always stays valid; a changed one is replaced.
-static SITES: LazyLock<RwLock<Vec<&'static Info>>> = LazyLock::new(|| {
-    let all: Vec<&'static Info> = [
-        Info::builtin("MANGA/in/UA", "uk", "manga.in.ua", Engine::MangaInUa),
-        Info::builtin("HoneyManga", "uk", "honey-manga.com.ua", Engine::HoneyManga),
-        Info::builtin("Zenko", "uk", "zenko.online", Engine::Zenko),
-        Info::builtin("MangaKatana", "en", "mangakatana.com", Engine::MangaKatana),
-        Info::builtin("Mangatown", "en", "www.mangatown.com", Engine::Mangatown),
-        Info::builtin("Weeb Central", "en", "weebcentral.com", Engine::WeebCentral),
-    ]
-    .into_iter()
-    .map(|i| &*Box::leak(Box::new(i)))
-    .collect();
-    RwLock::new(all)
-});
+/// None comes with the app: all are read from lists of sites.
+static SITES: LazyLock<RwLock<Vec<&'static Info>>> = LazyLock::new(RwLock::default);
 
-/// Reads a list of sites: `{"sites": [{"name", "lang", "url", "engine", "path"?}]}`.
+/// Reads a list of sites:
+/// `{"sites": [{"name", "lang", "url", "engine", "path"?, "urls"?, "pause"?}]}`.
 /// Sites this app cannot read are left out.
 pub fn parse_list(text: &str, repo: &str) -> Result<Vec<Info>, String> {
     let wrong = || "This is not a list of sites for this app".to_string();
@@ -123,7 +129,15 @@ pub fn parse_list(text: &str, repo: &str) -> Result<Vec<Info>, String> {
         // Addresses within the site start at its root.
         let scheme = if home.starts_with("http://") { "http" } else { "https" };
         let home = format!("{scheme}://{}", host(home));
-        out.push(Info { name, lang, home, engine, path: path.to_string(), repo });
+        let mut urls = BTreeMap::new();
+        for (key, url) in s["urls"].as_object().into_iter().flatten() {
+            let url = text_of(url).trim_end_matches('/');
+            if plain(key) && plain(url) && url.starts_with("https://") {
+                urls.insert(key.clone(), url.to_string());
+            }
+        }
+        let pause = s["pause"].as_u64().unwrap_or(0).min(10);
+        out.push(Info { name, lang, home, engine, path: path.to_string(), repo, urls, pause });
     }
     Ok(out)
 }
@@ -170,10 +184,6 @@ pub struct Remote {
     pub wrapped: bool,
 }
 
-const HONEY_IMAGES: &str = "https://hmvolumestorage.b-cdn.net/public-resources";
-const HONEY_API: &str = "https://data.api.honey-manga.com.ua";
-const ZENKO_API: &str = "https://api.zenko.online";
-const ZENKO_IMAGES: &str = "https://storage.zenko.online";
 /// Zenko puts volume, chapter and name into one text with this in between.
 const ZENKO_GAP: &str = "@#%&;№%#&**#!@";
 
@@ -195,18 +205,8 @@ impl Title {
     }
 }
 
-#[allow(non_upper_case_globals)]
 impl Site {
-    pub const MangaInUa: Site = Site(0);
-    pub const HoneyManga: Site = Site(1);
-    pub const Zenko: Site = Site(2);
-    pub const MangaKatana: Site = Site(3);
-    pub const Mangatown: Site = Site(4);
-    pub const WeebCentral: Site = Site(5);
-}
-
-impl Site {
-    /// Every site known: those built in, then those of lists.
+    /// Every site known, from all lists.
     pub fn all() -> Vec<Site> {
         (0..SITES.read().unwrap().len() as u16).map(Site).collect()
     }
@@ -217,10 +217,12 @@ impl Site {
 
     /// Makes a site known, or updates what is known about it.
     pub fn add(info: Info) -> Site {
+        if info.pause > 0 {
+            crate::web::set_pause(host(&info.home), std::time::Duration::from_secs(info.pause));
+        }
         let mut all = SITES.write().unwrap();
         match all.iter().position(|a| host(&a.home) == host(&info.home)) {
-            // The sites built in are not for lists to change.
-            Some(i) if i < 6 || *all[i] == info => Site(i as u16),
+            Some(i) if *all[i] == info => Site(i as u16),
             Some(i) => {
                 all[i] = Box::leak(Box::new(info));
                 Site(i as u16)
@@ -237,9 +239,10 @@ impl Site {
         self.0 as usize
     }
 
-    /// Whether the app has the site in it, rather than in a list.
-    pub fn builtin(self) -> bool {
-        self.0 < 6
+    /// Another address of the site that its list gives, or its home page.
+    pub fn url(self, key: &str) -> &'static str {
+        let info = self.info();
+        info.urls.get(key).unwrap_or(&info.home)
     }
 
     pub fn engine(self) -> Engine {
@@ -285,7 +288,7 @@ impl Site {
             Some((_, rest)) => rest.find('/').map_or("/", |i| &rest[i..]),
             None => url,
         };
-        if self == Site::HoneyManga {
+        if self.engine() == Engine::HoneyManga {
             let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
             return match parts[..] {
                 ["book" | "read", id, ..] | [id] => id.to_string(),
@@ -299,7 +302,7 @@ impl Site {
     /// used for new downloads, the others by older versions.
     pub fn hashes(self, title: &str, chapter: &str) -> Vec<String> {
         let mut forms = vec![chapter.to_string()];
-        if self == Site::HoneyManga {
+        if self.engine() == Engine::HoneyManga {
             forms.push(format!("https://{}/read/{chapter}/{title}", self.domain()));
         }
         forms.iter().map(|f| format!("{:x}", md5::compute(f))[..6].to_string()).collect()
@@ -324,13 +327,14 @@ impl Site {
     pub fn search(self, web: &dyn Web, query: &str, page: usize) -> Result<Found, String> {
         let query = query.trim();
         let q = escape(query);
+        let (home, api, images) = (&self.info().home, self.url("api"), self.url("images"));
         match self.engine() {
             Engine::Madara => self.madara_search(web, query, page),
             Engine::Themesia => self.themesia_search(web, query, page),
             Engine::Iken => self.iken_search(web, query, page),
             Engine::Keyoapp => self.keyoapp_search(web, query, page),
             Engine::MangaInUa => {
-                let url = format!("https://manga.in.ua/engine/ajax/mgsearch.php?mode=catalog&sort=pop&page={page}&per=36&q={q}");
+                let url = format!("{home}/engine/ajax/mgsearch.php?mode=catalog&sort=pop&page={page}&per=36&q={q}");
                 let d = json(web, &url, Send::Nothing)?;
                 // Entries without a picture have been deleted.
                 let titles = list(&d["items"])
@@ -341,16 +345,16 @@ impl Site {
             Engine::HoneyManga => {
                 let (d, more) = if query.is_empty() {
                     let body = json!({"page": page, "pageSize": 30, "sort": {"sortBy": "likes", "sortOrder": "DESC"}});
-                    let d = json(web, &format!("{HONEY_API}/v2/manga/cursor-list"), Send::Json(&body.to_string()))?;
+                    let d = json(web, &format!("{api}/v2/manga/cursor-list"), Send::Json(&body.to_string()))?;
                     let more = d["cursorNext"].as_object().is_some_and(|c| !c.is_empty());
                     (d["data"].clone(), more)
                 } else if query.chars().count() < 3 {
                     return Err("This site needs at least 3 letters".into());
                 } else {
-                    let url = format!("https://search.api.honey-manga.com.ua/v2/manga/pattern?query={q}");
+                    let url = format!("{}/v2/manga/pattern?query={q}", self.url("search"));
                     (json(web, &url, Send::Nothing)?, false)
                 };
-                let titles = list(&d).filter(|t| text(&t["type"]) != "Новела").map(honey_title);
+                let titles = list(&d).filter(|t| text(&t["type"]) != "Новела").map(|t| honey_title(t, self, images));
                 Ok(Found { titles: titles.collect(), more })
             }
             Engine::Zenko => {
@@ -358,19 +362,19 @@ impl Site {
                     return Err("This site needs at least 2 letters".into());
                 }
                 let offset = (page - 1) * 30;
-                let mut url = format!("{ZENKO_API}/titles?limit=30&offset={offset}&sortBy=viewsCount&order=DESC");
+                let mut url = format!("{api}/titles?limit=30&offset={offset}&sortBy=viewsCount&order=DESC");
                 if !query.is_empty() {
                     url += &format!("&name={q}");
                 }
                 let d = json(web, &url, Send::Nothing)?;
-                let titles = list(&d["data"]).filter(|t| text(&t["category"]) != "RANOBE").map(zenko_title);
+                let titles = list(&d["data"]).filter(|t| text(&t["category"]) != "RANOBE").map(|t| zenko_title(t, self, images));
                 Ok(Found { titles: titles.collect(), more: d["meta"]["hasNextPage"] == true })
             }
             Engine::MangaKatana => {
                 let url = if query.is_empty() {
-                    format!("https://mangakatana.com/page/{page}")
+                    format!("{home}/page/{page}")
                 } else {
-                    format!("https://mangakatana.com/page/{page}?search={q}&search_by=book_name")
+                    format!("{home}/page/{page}?search={q}&search_by=book_name")
                 };
                 // Without results, the site says "not found"; with a single
                 // one, it goes straight to that title.
@@ -393,9 +397,9 @@ impl Site {
             }
             Engine::Mangatown => {
                 let url = if query.is_empty() {
-                    format!("https://www.mangatown.com/directory/0-0-0-0-0-0/{page}.htm")
+                    format!("{home}/directory/0-0-0-0-0-0/{page}.htm")
                 } else {
-                    format!("https://www.mangatown.com/search?page={page}&name={q}")
+                    format!("{home}/search?page={page}&name={q}")
                 };
                 let d = html(web, &url)?;
                 let mut titles = Vec::new();
@@ -412,7 +416,7 @@ impl Site {
                 // The site reads these as separators.
                 let text: String = query.chars().map(|c| if "!#:(),-".contains(c) { ' ' } else { c }).collect();
                 let url = format!(
-                    "https://weebcentral.com/search/data?text={}&sort={sort}&order=Descending&official=Any&anime=Any&adult=Any&display_mode=Full%20Display&limit=32&offset={}",
+                    "{home}/search/data?text={}&sort={sort}&order=Descending&official=Any&anime=Any&adult=Any&display_mode=Full%20Display&limit=32&offset={}",
                     escape(text.trim()),
                     (page - 1) * 32
                 );
@@ -431,6 +435,7 @@ impl Site {
 
     /// Everything about one title, with its chapters.
     pub fn title(self, web: &dyn Web, url: &str) -> Result<Title, String> {
+        let (home, api, images) = (&self.info().home, self.url("api"), self.url("images"));
         let mut title = match self.engine() {
             Engine::Madara => self.madara_title(web, url)?,
             Engine::Themesia => self.themesia_title(web, url)?,
@@ -449,8 +454,7 @@ impl Site {
                 let file = url.rsplit('/').next().unwrap_or(url);
                 let number: String = file.chars().take_while(char::is_ascii_digit).collect();
                 let form = format!("news_id={number}");
-                let api = "https://manga.in.ua/engine/ajax/controller.php?mod=mgchapters";
-                let d = json(web, api, Send::Form(&form))?;
+                let d = json(web, &format!("{home}/engine/ajax/controller.php?mod=mgchapters"), Send::Form(&form))?;
                 t.chapters = list(&d["chapters"])
                     .map(|c| Entry {
                         url: self.address(text(&c["link"])),
@@ -462,12 +466,12 @@ impl Site {
                 t
             }
             Engine::HoneyManga => {
-                let d = json(web, &format!("{HONEY_API}/manga/{url}"), Send::Nothing)?;
-                let mut t = honey_title(&d);
+                let d = json(web, &format!("{api}/manga/{url}"), Send::Nothing)?;
+                let mut t = honey_title(&d, self, images);
                 t.about = text(&d["description"]).to_string();
                 for page in 1..50 {
-                    let api = format!("{HONEY_API}/v3/comics/{url}/chapters?sortOrder=ASC&page={page}&pageSize=1000");
-                    let d = json(web, &api, Send::Nothing)?;
+                    let address = format!("{api}/v3/comics/{url}/chapters?sortOrder=ASC&page={page}&pageSize=1000");
+                    let d = json(web, &address, Send::Nothing)?;
                     // Paid chapters cannot be read here.
                     t.chapters.extend(list(&d["data"]).filter(|c| c["isMonetized"] != true).map(honey_chapter));
                     if page * 1000 >= d["total"].as_u64().unwrap_or(0) {
@@ -478,10 +482,10 @@ impl Site {
             }
             Engine::Zenko => {
                 let id = url.rsplit('/').next().unwrap_or(url);
-                let d = json(web, &format!("{ZENKO_API}/titles/{id}"), Send::Nothing)?;
-                let mut t = zenko_title(&d);
+                let d = json(web, &format!("{api}/titles/{id}"), Send::Nothing)?;
+                let mut t = zenko_title(&d, self, images);
                 t.about = text(&d["description"]).to_string();
-                let d = json(web, &format!("{ZENKO_API}/titles/{id}/chapters"), Send::Nothing)?;
+                let d = json(web, &format!("{api}/titles/{id}/chapters"), Send::Nothing)?;
                 let mut chapters: Vec<_> = list(&d).map(|c| zenko_chapter(c, id)).collect();
                 chapters.sort_by(|a, b| a.0.total_cmp(&b.0));
                 t.chapters = chapters.into_iter().map(|c| c.1).collect();
@@ -540,7 +544,7 @@ impl Site {
                     }
                 }
                 let id = url.split('/').filter(|p| !p.is_empty()).nth(1).unwrap_or_default();
-                let d = html(web, &format!("https://weebcentral.com/series/{id}/full-chapter-list"))?;
+                let d = html(web, &format!("{home}/series/{id}/full-chapter-list"))?;
                 // Newest first on the site.
                 for a in select(d.root_element(), "div[x-data] > a").into_iter().rev() {
                     let Some(name) = first(a, "span.grow > span").map(words) else { continue };
@@ -563,6 +567,7 @@ impl Site {
 
     pub fn pages(self, web: &dyn Web, chapter: &str) -> Result<Vec<Remote>, String> {
         let referer = self.referer();
+        let (api, storage) = (self.url("api"), self.url("images"));
         let images: Vec<String> = match self.engine() {
             Engine::Madara => self.madara_pages(web, chapter)?,
             Engine::Themesia => self.themesia_pages(web, chapter)?,
@@ -577,18 +582,18 @@ impl Site {
                 images.iter().map(|i| i.attr("data-src").unwrap_or(attr(*i, "src")).to_string()).collect()
             }
             Engine::HoneyManga => {
-                let d = json(web, &format!("{HONEY_API}/v3/chapters/{chapter}/frames"), Send::Nothing)?;
+                let d = json(web, &format!("{api}/v3/chapters/{chapter}/frames"), Send::Nothing)?;
                 let mut frames: Vec<&Value> = list(&d).collect();
                 frames.sort_by_key(|f| f["frameIndex"].as_i64());
-                let address = |f: &&Value| format!("{HONEY_IMAGES}{}", text(&f["dataUrl"]).trim_start_matches("public-resources"));
+                let address = |f: &&Value| format!("{storage}{}", text(&f["dataUrl"]).trim_start_matches("public-resources"));
                 frames.iter().map(address).collect()
             }
             Engine::Zenko => {
                 let id = chapter.rsplit('/').next().unwrap_or(chapter);
-                let d = json(web, &format!("{ZENKO_API}/chapters/{id}"), Send::Nothing)?;
+                let d = json(web, &format!("{api}/chapters/{id}"), Send::Nothing)?;
                 let mut pages: Vec<&Value> = list(&d["pages"]).collect();
                 pages.sort_by_key(|p| p["order"].as_i64());
-                pages.iter().map(|p| format!("{ZENKO_IMAGES}/{}", text(&p["content"]))).collect()
+                pages.iter().map(|p| format!("{storage}/{}", text(&p["content"]))).collect()
             }
             Engine::MangaKatana => katana_images(&web.text(&self.absolute(chapter), Send::Nothing)?),
             Engine::Mangatown => {
@@ -1039,7 +1044,13 @@ impl Remote {
         if image.is_empty() {
             return Err("The site shows no page here".into());
         }
-        web.fetch(&Site::Mangatown.absolute(image), Send::Nothing, &self.referer, stale)
+        // Relative to the site, whose home the referer is.
+        let image = match image {
+            i if i.contains("://") => i.to_string(),
+            i if i.starts_with("//") => format!("https:{i}"),
+            i => format!("{}/{}", self.referer.trim_end_matches('/'), i.trim_start_matches('/')),
+        };
+        web.fetch(&image, Send::Nothing, &self.referer, stale)
     }
 }
 
@@ -1051,9 +1062,9 @@ fn central_cover(e: ElementRef) -> String {
     }
 }
 
-fn honey_title(d: &Value) -> Title {
-    let cover = format!("{HONEY_IMAGES}/{}", text(&d["posterId"]));
-    Title::new(Site::HoneyManga, text(&d["id"]), text(&d["title"]), &cover)
+fn honey_title(d: &Value, site: Site, images: &str) -> Title {
+    let cover = format!("{images}/{}", text(&d["posterId"]));
+    Title::new(site, text(&d["id"]), text(&d["title"]), &cover)
 }
 
 fn honey_chapter(c: &Value) -> Entry {
@@ -1068,9 +1079,9 @@ fn honey_chapter(c: &Value) -> Entry {
     Entry { url: text(&c["id"]).to_string(), name: one_line(&name), ..Entry::default() }
 }
 
-fn zenko_title(d: &Value) -> Title {
-    let cover = format!("{ZENKO_IMAGES}/{}", text(&d["coverImg"]));
-    Title::new(Site::Zenko, &format!("/titles/{}", any(&d["id"])), text(&d["name"]), &cover)
+fn zenko_title(d: &Value, site: Site, images: &str) -> Title {
+    let cover = format!("{images}/{}", text(&d["coverImg"]));
+    Title::new(site, &format!("/titles/{}", any(&d["id"])), text(&d["name"]), &cover)
 }
 
 /// With a number to sort by: volume first, then chapter.
@@ -1194,16 +1205,23 @@ fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// A site for tests, as a list would give it.
+#[cfg(test)]
+pub fn example(name: &str, lang: &str, home: &str, engine: &str) -> Site {
+    let list = json!({"sites": [{"name": name, "lang": lang, "url": home, "engine": engine}]});
+    Site::add(parse_list(&list.to_string(), "https://lists.example/sites.json").unwrap().remove(0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn addresses_of_all_versions_are_equal() {
-        let s = Site::HoneyManga;
+        let s = example("HoneyManga", "uk", "https://honey-manga.com.ua", "honeymanga");
         assert_eq!(s.address("https://honey-manga.com.ua/read/c-1/t-2"), "c-1");
         assert_eq!(s.address("https://honey-manga.com.ua/book/t-2"), s.address("t-2"));
-        let s = Site::MangaInUa;
+        let s = example("MANGA/in/UA", "uk", "https://manga.in.ua", "mangainua");
         assert_eq!(s.address("https://manga.in.ua/chapters/1-a.html"), "/chapters/1-a.html");
         assert_eq!(s.id("/chapters/1-a.html"), PathBuf::from("online:manga.in.ua/chapters/1-a.html"));
         // Made by Mihon for this very address.
@@ -1219,12 +1237,17 @@ mod tests {
 
     #[test]
     fn lists_of_sites() {
-        assert_eq!(Site::MangaInUa.folder(), "MANGA_in_UA (UK)");
-        assert_eq!(Site::WeebCentral.folder(), "Weeb Central (EN)");
+        assert_eq!(example("MANGA/in/UA", "uk", "https://manga.in.ua", "mangainua").folder(), "MANGA_in_UA (UK)");
+        assert_eq!(example("Weeb Central", "en", "https://weebcentral.com", "weebcentral").folder(), "Weeb Central (EN)");
         let list = r#"{"sites":[{"name":" A\tB ","lang":"PT-BR","url":"https://a.example/x/","engine":"mangathemesia","path":"/comics/"},
+            {"name":"Z","lang":"uk","url":"https://z.example","engine":"zenko","urls":{"api":"https://api.z.example/","images":"http://plain.example","bad\tkey":"https://x"}},
             {"name":"No engine","lang":"en","url":"https://b.example","engine":"apk"},{"name":"C","lang":"en","url":"ftp://c","engine":"madara"}]}"#;
         let sites = parse_list(list, "r").unwrap();
-        assert_eq!(sites.len(), 1);
+        assert_eq!(sites.len(), 2);
+        let z = &sites[1];
+        assert_eq!((z.engine, z.urls.len(), z.urls["api"].as_str()), (Engine::Zenko, 1, "https://api.z.example"));
+        let z = Site::add(z.clone());
+        assert_eq!((z.url("api"), z.url("images")), ("https://api.z.example", "https://z.example"));
         let a = &sites[0];
         assert_eq!((a.name.as_str(), a.lang.as_str(), a.home.as_str(), a.path.as_str()), ("A B", "pt-br", "https://a.example", "comics"));
         assert!(parse_list("[]", "").is_err());
@@ -1234,9 +1257,6 @@ mod tests {
         assert_eq!(site.name(), "New");
         assert_eq!(site.absolute("https://a.example/comics/t/"), "https://a.example/comics/t/");
         assert_eq!(site.absolute(&site.address("https://a.example/comics/t/")), "https://a.example/comics/t/");
-        // Lists cannot change the sites built in.
-        Site::add(Info { home: "https://zenko.online".into(), ..a.clone() });
-        assert_eq!(Site::Zenko.name(), "Zenko");
     }
 
     #[test]

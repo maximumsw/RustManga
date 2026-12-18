@@ -56,4 +56,10 @@ jobs:
           # The part of CHANGELOG.md about this version.
           awk -v h="## $v" '$0 == h { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md > notes.md
           printf '\nThe Android app (rustmanga.apk) is added separately.\n' >> notes.md
-          gh release create "$GITHUB_REF_NAME" dist/* --title "RustManga $v" --notes-file notes.md
+          # A tag moved to a fixed commit replaces what the release holds.
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+            gh release edit "$GITHUB_REF_NAME" --title "RustManga $v" --notes-file notes.md
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --title "RustManga $v" --notes-file notes.md
+          fi

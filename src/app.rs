@@ -125,6 +125,9 @@ enum Cmd {
     Ahead,
     /// Closes the menu that is open.
     ClosePopup,
+    /// Asks for the clipboard's text, or offers to (a long press on a text field).
+    Paste,
+    PasteMenu,
     /// Swallows taps on bars that are not buttons.
     Nothing,
 }
@@ -138,7 +141,7 @@ enum Lead {
 }
 
 /// Sites grouped by language: Ukrainian, English, then the rest by name;
-/// those built in first, in their order, then the others by name.
+/// within a language, by name.
 fn by_language(sites: impl Iterator<Item = Site>) -> Vec<Site> {
     let mut sites: Vec<Site> = sites.collect();
     let rank = |s: &Site| match s.language() {
@@ -146,8 +149,7 @@ fn by_language(sites: impl Iterator<Item = Site>) -> Vec<Site> {
         "English" => (1, ""),
         other => (2, other),
     };
-    let place = |s: &Site| if s.builtin() { s.index() } else { 0 };
-    sites.sort_by_cached_key(|s| (rank(s), !s.builtin(), place(s), s.name().to_lowercase()));
+    sites.sort_by_cached_key(|s| (rank(s), s.name().to_lowercase()));
     sites
 }
 
@@ -241,6 +243,8 @@ pub enum Action {
     ChooseFolder,
     ChooseBackup,
     KeepScreenOn(bool),
+    /// Types what the clipboard holds, through `App::text`.
+    Paste,
 }
 
 /// Keyboard commands, named after what they usually do.
@@ -517,7 +521,7 @@ impl App {
         self.scanned && covers && online && self.reader.as_ref().is_none_or(|r| !r.loading())
     }
 
-    fn say(&mut self, text: impl Into<String>) {
+    pub fn say(&mut self, text: impl Into<String>) {
         self.message = Some((text.into(), self.now + 2.5));
     }
 
@@ -924,6 +928,12 @@ impl App {
             }
             Cmd::Download(m, c) => self.download(m, c),
             Cmd::ClosePopup => {}
+            Cmd::Paste => self.actions.push(Action::Paste),
+            Cmd::PasteMenu => {
+                let (x, y) = self.last_down;
+                let items = vec![("Paste".to_string(), None, Cmd::Paste)];
+                self.popup = Some(Popup { items, at: (x + 80.0 * self.dp, y + 16.0 * self.dp) });
+            }
             Cmd::DownloadMenu(m) => {
                 let items = [
                     ("Next chapter", Cmd::DownloadNext(m, 1)),
@@ -1044,7 +1054,7 @@ impl App {
                 self.store.save();
             }
             Cmd::AddRepo => {
-                self.open_panel(Panel::Repo("https://".into()));
+                self.open_panel(Panel::Repo(String::new()));
                 self.keyboard = !self.desktop;
             }
             Cmd::RemoveRepo(i) => {
@@ -2232,7 +2242,7 @@ impl App {
         self.bar(p, "", true);
         let r = Rect::new(self.left + 60.0 * dp, self.top + 10.0 * dp, self.w - self.left - 72.0 * dp, 44.0 * dp);
         p.round_rect(r, r.h / 2.0, HIGH);
-        self.hits.push((r, Cmd::Focus, None));
+        self.hits.push((r, Cmd::Focus, Some(Cmd::PasteMenu)));
         p.icon(icon, r.x + 24.0 * dp, r.y + r.h / 2.0, 22.0 * dp, DIM);
         let (size, x, y) = (16.0 * dp, r.x + 46.0 * dp, r.y + 28.0 * dp);
         let room = r.w - 96.0 * dp;
@@ -2245,6 +2255,9 @@ impl App {
         if text.is_empty() {
             let hint = p.fonts.fit(hint, size, room);
             p.text(&hint, size, x + 4.0 * dp, y, FAINT);
+            if !self.desktop {
+                self.icon_button(p, r.x + r.w - 24.0 * dp, r.y + r.h / 2.0, Icon::Paste, DIM, Cmd::Paste);
+            }
         } else {
             p.text(shown, size, x, y, TEXT);
             self.icon_button(p, r.x + r.w - 24.0 * dp, r.y + r.h / 2.0, Icon::Close, DIM, Cmd::Clear);
@@ -3193,6 +3206,12 @@ impl App {
         }
         lines.push((Some("Lists of sites"), None));
         let repos = self.store.repos.clone();
+        if repos.is_empty() {
+            let hint = ["No sites come with the app. Add a list of", "sites by its address; its sites appear here."];
+            for (i, line) in hint.iter().enumerate() {
+                p.text(line, 14.0 * dp, l + 16.0 * dp, self.h - self.bottom - 60.0 * dp + i as f32 * 22.0 * dp, DIM);
+            }
+        }
         let height: f32 = lines.iter().map(|l| if l.0.is_some() { head } else { row }).sum::<f32>() + (repos.len() + 1) as f32 * row;
         let s = &mut self.scroll[4];
         s.max = (height + 16.0 * dp - (self.h - self.bottom - top)).max(0.0);
@@ -3218,10 +3237,10 @@ impl App {
                 let room = self.w - x - bw - 28.0 * dp;
                 let name = p.fonts.fit(site.name(), 16.0 * dp, room);
                 p.text(&name, 16.0 * dp, x, y + 29.0 * dp, TEXT);
-                let kind = match site.engine().code() {
-                    "" => "built in".to_string(),
-                    _ if site.info().repo.is_empty() => format!("{} site", engine_name(site)),
-                    _ => format!("{} site, from {}", engine_name(site), crate::web::host(&site.info().repo)),
+                let from = crate::web::host(&site.info().repo);
+                let kind = match engine_name(site) {
+                    "" => format!("from {from}"),
+                    engine => format!("{engine} site, from {from}"),
                 };
                 let detail = p.fonts.fit(&format!("{}  ·  {kind}", site.domain()), 13.0 * dp, room);
                 p.text(&detail, 13.0 * dp, x, y + 48.0 * dp, DIM);
@@ -3371,8 +3390,10 @@ impl App {
                         y += row;
                     }
                     (None, None) => {
-                        let known = Site::all().len();
-                        let detail = format!("{known} sites to choose from, or your own lists");
+                        let detail = match Site::all().len() {
+                            0 => "Add a list of sites first".to_string(),
+                            known => format!("{known} sites to choose from, or more lists"),
+                        };
                         self.row(p, y, row, Lead::Icon(Icon::Add), "Add sites", &detail, PRIMARY, self.w - 16.0 * dp);
                         self.hits.push((Rect::new(l, y, self.w - l, row), Cmd::Extensions, None));
                         y += row;

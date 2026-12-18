@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use ureq::http::header::{CONTENT_TYPE, REFERER};
 use ureq::Agent;
@@ -12,6 +12,14 @@ use ureq::Agent;
 const MAX_BYTES: u64 = 64 << 20;
 /// Shortest time between two requests to one server.
 const PAUSE: Duration = Duration::from_millis(150);
+
+/// Longer pauses between requests that some sites ask for, by host.
+static PAUSES: LazyLock<RwLock<HashMap<String, Duration>>> = LazyLock::new(RwLock::default);
+
+/// Spaces requests to a host further apart than usual.
+pub fn set_pause(host: &str, pause: Duration) {
+    PAUSES.write().unwrap().insert(host.to_string(), pause);
+}
 
 /// What to send along with a request.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -57,7 +65,7 @@ impl Internet {
             let slot = next.entry(host(url).to_string()).or_insert_with(Instant::now);
             let at = (*slot).max(Instant::now());
             // As slow as the site's Mihon extension asks for.
-            let pause = if host(url) == "weebcentral.com" { Duration::from_secs(2) } else { PAUSE };
+            let pause = PAUSES.read().unwrap().get(host(url)).copied().unwrap_or(PAUSE);
             *slot = at + pause;
             at
         };

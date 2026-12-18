@@ -21,11 +21,10 @@ and is being extended in stages; it is not a full port.
 - Search by title and source, and categories with a fixed order
 - Imports reading progress, categories and reading modes from Mihon backups
 - Progress, history and read marks, stored only in the app's private folder
-- Reads, searches and downloads from online sites: MANGA/in/UA, HoneyManga
-  and Zenko (Ukrainian), MangaKatana, Mangatown and Weeb Central (English)
-  are built in. More can be added from lists of sites, kept apart from the
-  app. Sites made with the WordPress themes Madara and MangaThemesia, or by
-  Iken or Keyoapp, need only a line in such a list
+- Reads, searches and downloads from online sites. No site comes with the
+  app: sites come from lists of sites, which are not part of this project and
+  are added by their address. Sites made with the WordPress themes Madara and
+  MangaThemesia, or by Iken or Keyoapp, need only a line in such a list
 - An Updates tab with the new chapters of the library, which the app looks
   for by itself (every 24 hours unless changed in More), and can download
   as soon as they are found
@@ -65,8 +64,8 @@ because Android offers no read-only permission that covers CBZ files.
 
 ## Online titles
 
-Browse lists the sites that are added; "Add sites" shows all the sites the app
-knows, by language, with a button to add or remove each. A title opened there can be read at once, added to the
+Browse lists the sites that are added; "Add sites" shows all the sites of the
+lists added, by language, with a button to add or remove each. A title opened there can be read at once, added to the
 library, or downloaded by chapter (the arrow in a circle) or several at once
 (the download button: next chapter, next 5, 10 or 25, unread or all). Tapping a chapter that is loading stops it; tapping the
 check mark twice deletes the file.
@@ -92,17 +91,16 @@ with a button to pause and go on, and one to cancel all.
 The internet is only used for these sites, when you browse, read, refresh or
 open online titles and for their covers. Requests carry the app's name and
 version, no cookies and nothing about you. Sites change and may stop working;
-`cargo run --release --example check_sources` tells which ones still do
-(add `"" lists` and the address or path of a list for the sites of a list). Some
+`cargo run --release --example check_sources -- <list>` tells which sites of a
+list still do (the list by its address or as a file). Some
 list no chapters for titles that have an official publisher.
 
 ## Lists of sites
 
 Below the sites, "Add a list" takes the address of a list of sites, such as a
 file on GitHub. The app reads it, shows its sites with the others and fetches it
-again on Refresh. No list comes with the app. One that used to is now kept
-apart, and is added by itself for those who used its sites. A list is a JSON
-file like this:
+again on Refresh. No list comes with the app. The address can be pasted: a
+long press on the field, or its paste button. A list is a JSON file like this:
 
     {"sites": [
       {"name": "Some Site", "lang": "en", "url": "https://site.example", "engine": "madara"},
@@ -113,7 +111,10 @@ file like this:
 `engine` is `madara`, `mangathemesia`, `iken` or `keyoapp` (its second
 version, with addresses like `/title-name` instead of `/series/…`); `path` is
 the folder that Madara and MangaThemesia sites keep their titles in, `manga`
-when left out. `lang` is a language code, as Mihon gives
+when left out. A few engines read one site each; for those, `urls` gives the
+site's other addresses (such as `{"api": "https://api.site.example"}`), and
+`pause` the seconds to wait between requests if the site asks for more than
+usual. `lang` is a language code, as Mihon gives
 it, and `name` should be the one Mihon uses, so that backups find the site.
 Only descriptions of sites are downloaded, never code. Sites behind Cloudflare's
 check, or with images in AVIF, cannot be read yet.

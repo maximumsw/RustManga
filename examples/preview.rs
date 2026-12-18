@@ -128,10 +128,12 @@ fn main() {
     s.press("Tab(Browse)");
     s.shot("6browse.png");
     s.press("Extensions");
-    s.press("Install(Akaza Scans)");
     s.shot("6sites.png");
     s.press("AddRepo");
     s.shot("6list.png");
+    s.app.secondary(W as f32 / 2.0, 140.0);
+    s.shot("6paste.png");
+    s.press("ClosePopup");
     s.app.back();
     s.app.back();
     s.settle();

@@ -111,7 +111,7 @@ impl Web for FakeWeb {
                 r#"{"sites":[{"name":"Тест","lang":"uk","url":"https://madara.example/","engine":"madara"},{"name":"Unknown","lang":"en","url":"https://x.example","engine":"other"}]}"#.into()
             }
             // The list that came with the app before.
-            rustmanga::source::DEFAULT_LIST => {
+            "https://lists.example/old.json" => {
                 r#"{"sites":[{"name":"Старий","lang":"en","url":"https://old.example","engine":"madara"}]}"#.into()
             }
             "https://madara.example/wp-admin/admin-ajax.php" => {
@@ -121,6 +121,13 @@ impl Web for FakeWeb {
         };
         Ok(reply.into_bytes())
     }
+}
+
+/// Zenko, as a list of sites gives it; the app itself knows no site.
+fn zenko() -> Site {
+    let list = r#"{"sites":[{"name":"Zenko","lang":"uk","url":"https://zenko.online","engine":"zenko",
+        "urls":{"api":"https://api.zenko.online","images":"https://storage.zenko.online"}}]}"#;
+    Site::add(rustmanga::source::parse_list(list, "https://lists.example/sites.json").unwrap().remove(0))
 }
 
 struct Driver {
@@ -136,7 +143,9 @@ impl Driver {
     fn online(t: &Temp, web: FakeWeb) -> Driver {
         let private = t.0.join("private");
         fs::create_dir_all(&private).unwrap();
-        let store = Store::load(Some(private.join("state.tsv")));
+        let zenko = zenko();
+        let mut store = Store::load(Some(private.join("state.tsv")));
+        store.install(zenko, true);
         let loader = Loader::new(Places::new(Some(&private), Some(t.0.join("own"))), web, || ());
         let mut app = App::new(Some(Root::Storage(t.0.clone())), store, loader, true);
         app.set_view(W, H, 1.5, 36.0, 18.0);
@@ -548,12 +557,12 @@ fn online_titles() {
     let t = fixture("online");
     let web = FakeWeb::default();
     // Downloaded by Mihon before: the name ends with the address's hash.
-    let hash = Site::Zenko.hashes("/titles/7", "/titles/7/10").remove(0);
+    let hash = zenko().hashes("/titles/7", "/titles/7/10").remove(0);
     let mihon = t.0.join("MANGA/downloads/Zenko (UK)/Гамма");
     fs::create_dir_all(&mihon).unwrap();
     cbz(&mihon.join(format!("Т_Том 1 Розділ 1_{hash}.cbz")), 2);
     let scan = || library::scan(&Root::Storage(t.0.clone())).manga;
-    let mut title = rustmanga::source::Title::new(Site::Zenko, "/titles/7", "Гамма", "");
+    let mut title = rustmanga::source::Title::new(zenko(), "/titles/7", "Гамма", "");
     for (url, group) in [("/a", "Інші"), ("/b", "Т"), ("/c", "Т")] {
         let name = format!("Том 1 Розділ {}", if url == "/c" { 2 } else { 1 });
         title.chapters.push(rustmanga::source::Entry { url: url.into(), name, group: group.into(), found: 0 });
@@ -601,7 +610,7 @@ fn online_titles() {
     d.settle();
     d.press_like(|c| c.starts_with("Open("));
     d.download_row(0);
-    let hash = Site::Zenko.hashes("/titles/7", "/titles/7/30").remove(0);
+    let hash = zenko().hashes("/titles/7", "/titles/7/30").remove(0);
     let file = own.join(format!("Т_Том 1 Розділ 3_{hash}.cbz"));
     assert_eq!(library::pages(&file).unwrap().len(), 3);
     assert_eq!(fs::read_dir(&own).unwrap().count(), 1, "nothing half-finished stays");
@@ -709,7 +718,7 @@ fn updates_and_the_download_queue() {
     d.press("Rescan");
     assert_eq!(count(&mut d, "Read("), 1);
     let own = t.0.join("own/downloads/Zenko (UK)/Гамма");
-    let hash = |c: &str| Site::Zenko.hashes("/titles/7", c).remove(0);
+    let hash = |c: &str| zenko().hashes("/titles/7", c).remove(0);
     assert!(own.join(format!("Т_Том 1 Розділ 3_{}.cbz", hash("/titles/7/30"))).is_file());
 
     // A paused queue waits through a restart, and goes on when asked.
@@ -735,7 +744,7 @@ fn chapter_menus_and_downloads() {
     web.more.store(true, Ordering::Relaxed);
     let mut d = Driver::online(&t, web.clone());
     let own = t.0.join("own/downloads/Zenko (UK)/Гамма");
-    let file = |n: u32| own.join(format!("Т_Том 1 Розділ {n}_{}.cbz", Site::Zenko.hashes("/titles/7", &format!("/titles/7/{n}0")).remove(0)));
+    let file = |n: u32| own.join(format!("Т_Том 1 Розділ {n}_{}.cbz", zenko().hashes("/titles/7", &format!("/titles/7/{n}0")).remove(0)));
     let rows = |d: &mut Driver| {
         d.app.render();
         d.app.targets().iter().filter(|t| t.0.starts_with("Read(")).count()
@@ -825,18 +834,21 @@ fn sites_can_be_added() {
         d.app.render();
         d.app.targets().into_iter().filter_map(|t| t.0.strip_prefix("Site(").map(|s| s.trim_end_matches(')').to_string())).collect::<Vec<_>>()
     };
-    assert_eq!(shown(&mut d), ["MANGA/in/UA", "HoneyManga", "Zenko", "MangaKatana", "Mangatown", "Weeb Central"]);
-
-    // A site built in can be taken away.
-    d.press("Extensions");
-    d.press("Install(Zenko)");
-    assert!(d.app.back());
-    d.settle();
-    assert_eq!(shown(&mut d), ["MANGA/in/UA", "HoneyManga", "MangaKatana", "Mangatown", "Weeb Central"]);
+    assert_eq!(shown(&mut d), ["Zenko"], "the tests add only this one");
+    assert!(!Store::load(Some(t.0.join("new/state.tsv"))).installed(zenko()), "a new start shows no sites");
 
     // A list of the user's own, typed without "https://".
     d.press("Extensions");
     d.press("AddRepo");
+    // The paste button and a long press both ask for the clipboard.
+    d.press("Paste");
+    assert!(d.app.actions.iter().any(|a| matches!(a, Action::Paste)));
+    d.app.actions.clear();
+    d.app.render();
+    let (_, x, y) = d.app.targets().into_iter().find(|t| t.0 == "Focus").unwrap();
+    d.app.secondary(x, y);
+    d.press("Paste");
+    assert!(d.app.actions.iter().any(|a| matches!(a, Action::Paste)));
     d.app.text("example.org/sites.json");
     d.press("Enter");
     d.settle();
@@ -854,7 +866,7 @@ fn sites_can_be_added() {
     assert!(kept.contains("madara.example"));
     let mut d = Driver::new(&t);
     d.press("Tab(Browse)");
-    assert_eq!(shown(&mut d), ["MANGA/in/UA", "HoneyManga", "Тест", "MangaKatana", "Mangatown", "Weeb Central"]);
+    assert_eq!(shown(&mut d), ["Zenko", "Тест"]);
 
     // Taking the list away takes its sites with it.
     d.press("Extensions");
@@ -866,19 +878,33 @@ fn sites_can_be_added() {
 }
 
 #[test]
-fn sites_of_the_old_list_come_back() {
+fn titles_wait_for_their_list() {
     let t = fixture("oldlist");
     let private = t.0.join("private");
     fs::create_dir_all(&private).unwrap();
-    // Left by a version whose list of sites came with the app.
+    // Left by a version whose list of sites came with the app, which is now
+    // to be added by hand.
     fs::write(private.join("state.tsv"), "sites\tzenko.online old.example\n").unwrap();
     let title = r#"[{"site":"old.example","url":"/manga/a/","name":"Альфа","cover":"","about":"","checked":1,"chapters":[["/manga/a/1/","Chapter 1",""]]}]"#;
     fs::write(private.join("online.json"), title).unwrap();
     let mut d = Driver::new(&t);
     d.settle();
-    let state = d.state(&t);
-    assert!(state.contains(&format!("repo\t{}\n", rustmanga::source::DEFAULT_LIST)), "{state}");
-    assert!(fs::read_to_string(private.join("online.json")).unwrap().contains("Альфа"));
+    let count = |d: &mut Driver| {
+        d.app.render();
+        d.app.targets().iter().filter(|t| t.0.starts_with("Open(")).count()
+    };
+    assert_eq!(count(&mut d), 2, "only the local titles");
+    d.app.save();
+    assert!(fs::read_to_string(private.join("online.json")).unwrap().contains("Альфа"), "kept for later");
+    d.press("Tab(Browse)");
+    d.press("Extensions");
+    d.press("AddRepo");
+    d.app.text("lists.example/old.json");
+    d.press("Enter");
+    d.settle();
+    assert!(d.app.back());
+    d.settle();
+    d.press("Tab(Library)");
     d.app.render();
     assert_eq!(d.app.targets().iter().filter(|t| t.0.starts_with("Open(")).count(), 3, "the title is in the library");
     d.press("Tab(Browse)");
