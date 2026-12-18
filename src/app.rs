@@ -125,6 +125,10 @@ enum Cmd {
     Ahead,
     /// Closes the menu that is open.
     ClosePopup,
+    /// Shows every version's changes.
+    Changes,
+    /// Closes the news.
+    GotIt,
     /// Asks for the clipboard's text, or offers to (a long press on a text field).
     Paste,
     PasteMenu,
@@ -204,6 +208,70 @@ enum Panel {
     Repo(String),
     Look,
     DownloadSettings,
+    /// What changed, by version, newest first.
+    News(News, Vec<(String, Vec<String>)>),
+}
+
+/// Why the changes are shown, as Mihon does after an update.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum News {
+    /// The first start: a welcome, then what this version has.
+    Welcome,
+    /// The first start after an update.
+    Update,
+    /// Asked for, in More.
+    All,
+}
+
+const CHANGELOG: &str = include_str!("../CHANGELOG.md");
+
+/// Versions of the change log newer than `since` and not newer than this
+/// one, newest first, with their items as plain text. An empty `since`
+/// gives this version only.
+fn changes(since: &str) -> Vec<(String, Vec<String>)> {
+    let number = |v: &str| -> Vec<u32> { v.split('.').map(|n| n.trim().parse().unwrap_or(0)).collect() };
+    let now = number(env!("CARGO_PKG_VERSION"));
+    let since = if since.is_empty() { None } else { Some(number(since)) };
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    for line in CHANGELOG.lines() {
+        if let Some(v) = line.strip_prefix("## ") {
+            let n = number(v);
+            let wanted = n <= now && since.as_ref().map_or(n == now, |s| n > *s);
+            out.push((if wanted { v.trim().to_string() } else { String::new() }, Vec::new()));
+            continue;
+        }
+        let Some((_, items)) = out.last_mut() else { continue };
+        let line = line.trim();
+        if let Some(item) = line.strip_prefix("- ") {
+            items.push(plain_markdown(item));
+        } else if let (false, Some(last)) = (line.is_empty(), items.last_mut()) {
+            *last = format!("{last} {}", plain_markdown(line));
+        }
+    }
+    out.retain(|(v, _)| !v.is_empty());
+    out
+}
+
+/// Markdown's links and code marks taken out.
+fn plain_markdown(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find('[') {
+        out += &rest[..i];
+        let after = &rest[i + 1..];
+        match after.split_once("](").and_then(|(text, more)| Some((text, more.split_once(')')?.1))) {
+            Some((text, more)) => {
+                out += text;
+                rest = more;
+            }
+            None => {
+                out.push('[');
+                rest = after;
+            }
+        }
+    }
+    out += rest;
+    out.replace('`', "")
 }
 
 /// A small menu over everything else, as Mihon's drop-down menus.
@@ -459,6 +527,18 @@ impl App {
             bottom: 0.0,
         };
         app.set_permitted(permitted);
+        // Once after an update or the first start, as Mihon does.
+        let now = env!("CARGO_PKG_VERSION");
+        if app.store.version != now {
+            let kind = if app.store.fresh { News::Welcome } else { News::Update };
+            let items = changes(&app.store.version);
+            if !items.is_empty() {
+                app.panel = Some(Panel::News(kind, items));
+            }
+            app.store.version = now.to_string();
+            app.store.touch();
+            app.store.save();
+        }
         // Lists of sites not read yet, such as one added by itself.
         for url in app.store.unread_lists.clone() {
             app.loader.push(Job::Repo(url));
@@ -928,6 +1008,8 @@ impl App {
             }
             Cmd::Download(m, c) => self.download(m, c),
             Cmd::ClosePopup => {}
+            Cmd::Changes => self.open_panel(Panel::News(News::All, changes("0"))),
+            Cmd::GotIt => self.panel = None,
             Cmd::Paste => self.actions.push(Action::Paste),
             Cmd::PasteMenu => {
                 let (x, y) = self.last_down;
@@ -2357,6 +2439,7 @@ impl App {
         let title = match panel {
             Panel::Downloads => return self.draw_downloads(p),
             Panel::Extensions => return self.draw_extensions(p),
+            Panel::News(kind, items) => return self.draw_news(p, *kind, items),
             Panel::DownloadSettings => {
                 for (icon, name, value, _) in self.download_rows() {
                     let cmd = match icon {
@@ -2472,6 +2555,73 @@ impl App {
             self.row(p, y, row, lead, &name, &detail, ink, right);
         }
         self.bar(p, title, true);
+    }
+
+    /// What is new, as Mihon shows it after an update.
+    fn draw_news(&mut self, p: &mut Painter, kind: News, items: &[(String, Vec<String>)]) {
+        let dp = self.dp;
+        let (l, top) = (self.left, self.top + 64.0 * dp);
+        let (x, width) = (l + 24.0 * dp, (self.w - l - 48.0 * dp).min(680.0 * dp));
+        let (size, gap) = (15.0 * dp, 22.0 * dp);
+        // Heading or not, then the line.
+        let mut lines: Vec<(u8, String)> = Vec::new();
+        if kind == News::Welcome {
+            let intro = [
+                "A fast manga reader for your own files and for online sites.",
+                "Your manga folder is only read, never changed. Online sites come from lists of sites: add one in Browse, \"Add sites\".",
+            ];
+            for text in intro {
+                lines.extend(p.fonts.wrap(text, size, width, 20).into_iter().map(|l| (0, l)));
+                lines.push((0, String::new()));
+            }
+        }
+        for (version, changes) in items {
+            lines.push((1, format!("Version {version}")));
+            for change in changes {
+                for (i, l) in p.fonts.wrap(change, size, width - 20.0 * dp, 20).into_iter().enumerate() {
+                    lines.push((if i == 0 { 2 } else { 3 }, l));
+                }
+            }
+            lines.push((0, String::new()));
+        }
+        let button = kind != News::All;
+        let bottom = self.h - self.bottom - if button { 88.0 } else { 16.0 } * dp;
+        let height = lines.iter().map(|(k, _)| if *k == 1 { 40.0 * dp } else { gap }).sum::<f32>();
+        let s = &mut self.scroll[4];
+        s.max = (height - (bottom - top - 16.0 * dp)).max(0.0);
+        s.by(0.0);
+        let mut y = top + 8.0 * dp - s.y;
+        for (k, line) in lines {
+            let h = if k == 1 { 40.0 * dp } else { gap };
+            if y + h > top && y < bottom {
+                match k {
+                    1 => {
+                        p.fonts.bold = true;
+                        p.text(&line, 17.0 * dp, x, y + 30.0 * dp, PRIMARY);
+                        p.fonts.bold = false;
+                    }
+                    2 | 3 => {
+                        if k == 2 {
+                            p.circle(x + 5.0 * dp, y + 11.0 * dp, 2.5 * dp, DIM);
+                        }
+                        p.text(&line, size, x + 20.0 * dp, y + 16.0 * dp, TEXT);
+                    }
+                    _ => p.text(&line, size, x, y + 16.0 * dp, TEXT),
+                }
+            }
+            y += h;
+        }
+        if button {
+            p.fill(Rect::new(0.0, bottom, self.w, self.h - bottom), BG);
+            let r = Rect::new(self.w / 2.0 - 80.0 * dp, bottom + 20.0 * dp, 160.0 * dp, 48.0 * dp);
+            self.button(p, r, "Got it", PRIMARY, ON_PRIMARY, Cmd::GotIt);
+        }
+        let title = match kind {
+            News::Welcome => "Welcome to RustManga".to_string(),
+            News::Update => format!("What's new in {}", env!("CARGO_PKG_VERSION")),
+            News::All => "Changes".into(),
+        };
+        self.bar(p, &title, true);
     }
 
     /// Category tabs below the top bar; returns the height they take.
@@ -3489,7 +3639,7 @@ impl App {
             (Icon::Downloaded, "Downloads".into(), fetch, Cmd::DownloadSettings),
             (Icon::Folder, "Folders".into(), if folders.is_empty() { "None found".into() } else { folders }, folder),
             (Icon::Storage, "Unsupported files".into(), format!("{} skipped (PDF, MOBI, AVIF)", self.skipped), Cmd::Nothing),
-            (Icon::Info, "About".into(), "Based on Mihon (Apache 2.0). Not affiliated.".into(), Cmd::Nothing),
+            (Icon::Info, format!("About · version {}", env!("CARGO_PKG_VERSION")), "Based on Mihon (Apache 2.0). Not affiliated. Tap for the changes.".into(), Cmd::Changes),
         ];
         if self.desktop {
             let keys = "Arrows or Space: pages · M: menu · V: reading mode · D: two pages · Ctrl+F: search · F11: full screen · Esc: back";
@@ -3711,3 +3861,21 @@ fn when(secs: u64) -> String {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changes_by_version() {
+        let now = env!("CARGO_PKG_VERSION");
+        let only = changes("");
+        assert_eq!(only.len(), 1);
+        assert_eq!(only[0].0, now);
+        assert!(!only[0].1.is_empty());
+        let since = changes("0.9.0");
+        assert!(since.len() >= 2 && since[0].0 == now && since.iter().all(|(v, _)| v != "0.9.0"));
+        assert!(changes("0").iter().any(|(v, _)| v == "0.1.0"));
+        assert_eq!(plain_markdown("See [a list](https://x/y) and `code` [not"), "See a list and code [not");
+    }
+}

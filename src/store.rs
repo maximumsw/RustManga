@@ -177,6 +177,10 @@ pub struct Store {
     pub paused: bool,
     /// When the updates were last looked at.
     pub seen: u64,
+    /// Version whose news were last shown; empty before 0.10.2.
+    pub version: String,
+    /// Whether nothing was stored yet: the app is new here.
+    pub fresh: bool,
     /// Domains of the sites shown in Browse; `None` until the user picks,
     /// which shows the sites built in.
     installed: Option<BTreeSet<String>>,
@@ -229,6 +233,8 @@ impl Store {
             queue: Vec::new(),
             paused: false,
             seen: 0,
+            version: String::new(),
+            fresh: false,
             installed: None,
             repos: Vec::new(),
             unread_lists: Vec::new(),
@@ -255,6 +261,7 @@ impl Store {
                 ["fetchnew", v] => s.fetch_new = v == "1",
                 ["paused", v] => s.paused = v == "1",
                 ["seen", v] => s.seen = v.parse().unwrap_or(0),
+                ["version", v] => s.version = v.into(),
                 ["sites", picked] => {
                     let set = s.installed.get_or_insert_with(BTreeSet::new);
                     set.extend(picked.split(' ').filter(|d| !d.is_empty()).map(str::to_string));
@@ -305,7 +312,8 @@ impl Store {
         s.shown = s.shown.filter(|n| s.categories.contains(n));
         s.dirty = false;
         // A new start shows no sites until some are added.
-        if s.installed.is_none() && text.trim().is_empty() {
+        s.fresh = text.trim().is_empty();
+        if s.installed.is_none() && s.fresh {
             s.installed = Some(BTreeSet::new());
         }
         s.unread_lists = s.repos.iter().filter(|r| !lists.contains_key(*r)).cloned().collect();
@@ -475,6 +483,9 @@ impl Store {
         }
         out += &format!("check\t{}\nfetchnew\t{}\n", self.check_hours, self.fetch_new as u8);
         out += &format!("paused\t{}\nseen\t{}\n", self.paused as u8, self.seen);
+        if !self.version.is_empty() && !self.version.contains(['\t', '\n']) {
+            out += &format!("version\t{}\n", self.version);
+        }
         out += &format!("look\t{}\n", self.look.code());
         out += &format!("delafter\t{}\nahead\t{}\nchview\t{}\n", self.delete_after, self.ahead, self.chapter_view);
         for k in self.bookmarks.iter().filter(|k| plain(k)) {

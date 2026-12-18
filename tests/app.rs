@@ -151,6 +151,11 @@ impl Driver {
         app.set_view(W, H, 1.5, 36.0, 18.0);
         let mut d = Driver { app, t: 1.0 };
         d.settle();
+        // The news shown once after the first start or an update.
+        d.app.render();
+        if d.app.targets().iter().any(|t| t.0 == "GotIt") {
+            d.press("GotIt");
+        }
         d
     }
 
@@ -912,6 +917,45 @@ fn titles_wait_for_their_list() {
     d.press("Tab(Browse)");
     d.app.render();
     assert!(d.app.targets().iter().any(|t| t.0 == "Site(Старий)"), "and its site is in Browse");
+}
+
+#[test]
+fn news_once_after_an_update() {
+    let t = fixture("news");
+    let private = t.0.join("private");
+    fs::create_dir_all(&private).unwrap();
+    let news = |d: &mut Driver| {
+        d.app.render();
+        d.app.targets().iter().any(|t| t.0 == "GotIt")
+    };
+    let start = |t: &Temp| {
+        let store = Store::load(Some(t.0.join("private/state.tsv")));
+        let loader = Loader::new(Places::new(Some(&t.0.join("private")), None), FakeWeb::default(), || ());
+        let mut app = App::new(Some(Root::Storage(t.0.clone())), store, loader, true);
+        app.set_view(W, H, 1.5, 36.0, 18.0);
+        Driver { app, t: 1.0 }
+    };
+    // The first start welcomes.
+    let mut d = start(&t);
+    assert!(news(&mut d));
+    d.press("GotIt");
+    assert!(!news(&mut d));
+    d.app.save();
+    assert!(!news(&mut start(&t)), "only once");
+    // An update from a version before this one.
+    let state = fs::read_to_string(private.join("state.tsv")).unwrap();
+    let older = state.lines().filter(|l| !l.starts_with("version\t")).map(|l| format!("{l}\n")).collect::<String>() + "version\t0.10.0\n";
+    fs::write(private.join("state.tsv"), older).unwrap();
+    let mut d = start(&t);
+    assert!(news(&mut d));
+    assert!(d.app.back(), "back closes it too");
+    assert!(!news(&mut d));
+    // All the changes, from More.
+    d.press("Tab(More)");
+    d.app.key(Key::End);
+    d.press("Changes");
+    d.app.render();
+    assert!(d.app.targets().iter().any(|t| t.0 == "Back"));
 }
 
 #[test]
