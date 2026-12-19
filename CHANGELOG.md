@@ -1,5 +1,20 @@
 # Changes
 
+## 0.12.0
+
+- Library sheet, as in Mihon: the filter button above the library opens
+  Filter, Sort and Display
+- Filters: downloaded, unread, started, bookmarked, from sites. A tap
+  shows only those, a second tap hides them, a third turns the filter off.
+  The button lights up while a filter is on
+- Sort: alphabetically, last read, latest chapter, unread chapters or total
+  chapters; tapping the chosen order turns it round
+- Display: compact grid, comfortable grid (titles under covers) or a list;
+  covers in a row; badges for unread and downloaded chapters, language and
+  local titles; the continue reading button; numbers in category tabs
+- Fixed: "Last read" order could be wrong, or close the app, while a search
+  or a category was open
+
 ## 0.11.0
 
 - Updates of the app: once a day, when the app starts, it looks for a new

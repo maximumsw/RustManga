@@ -9,7 +9,7 @@ use crate::loader::{Done, Download, Job, Loader, THUMB};
 use crate::paint::*;
 use crate::reader::{Reader, Step};
 use crate::source::{Found, Site, Title};
-use crate::store::{Mode, Progress, Store};
+use crate::store::{Mode, Progress, Store, BADGE_DOWNLOADED, BADGE_LANGUAGE, BADGE_LOCAL, BADGE_UNREAD, CONTINUE_BUTTON, FILTERS, SORTS, TAB_COUNTS};
 use crate::update;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -140,6 +140,13 @@ enum Cmd {
     /// Asks for the clipboard's text, or offers to (a long press on a text field).
     Paste,
     PasteMenu,
+    /// Opens or closes the library's sheet, on one of its pages.
+    LibrarySheet(Option<u8>),
+    LibraryFilter(usize),
+    LibrarySort(u8),
+    LibraryDisplay(u8),
+    LibraryColumns,
+    LibraryBadge(u8),
     /// Swallows taps on bars that are not buttons.
     Nothing,
 }
@@ -457,6 +464,8 @@ pub struct App {
     to_delete: Vec<PathBuf>,
     /// Covers that have been asked for.
     awaited: HashSet<PathBuf>,
+    /// Page of the library's sheet that is open: filter, sort or display.
+    library_sheet: Option<u8>,
     /// A newer version of the app, once found.
     release: Option<update::Release>,
     updating: Updating,
@@ -467,8 +476,9 @@ pub struct App {
     fonts: Fonts,
     frame: Vec<u32>,
     hits: Vec<(Rect, Cmd, Option<Cmd>)>,
-    /// Library, history, more, the manga page, panels, and browsing.
-    scroll: [Scroll; 7],
+    /// Library, history, more, the manga page, panels, browsing, updates
+    /// and the library's sheet.
+    scroll: [Scroll; 8],
     slider: Option<Rect>,
     message: Option<(String, f64)>,
     pub actions: Vec<Action>,
@@ -535,6 +545,7 @@ impl App {
             last_down: (0.0, 0.0),
             to_delete: Vec::new(),
             awaited: HashSet::new(),
+            library_sheet: None,
             release: None,
             updating: Updating::Idle,
             update_offered: false,
@@ -667,6 +678,7 @@ impl App {
         match (&self.panel, self.manga) {
             (Some(_), _) => 4,
             (_, Some(_)) => 3,
+            _ if self.tab == Tab::Library && self.library_sheet.is_some() => 7,
             _ => self.tab as usize,
         }
     }
@@ -834,6 +846,35 @@ impl App {
         self.sort();
     }
 
+    /// Changes from the library's sheet, which show at once.
+    fn shelving(&mut self, cmd: Cmd) {
+        let s = &mut self.store.shelving;
+        match cmd {
+            Cmd::LibrarySheet(page) => {
+                self.library_sheet = page;
+                self.scroll[7] = Scroll::default();
+                return;
+            }
+            Cmd::Sort => {
+                self.library_sheet = Some(0);
+                self.scroll[7] = Scroll::default();
+                return;
+            }
+            Cmd::LibraryFilter(f) => s.next_filter(f),
+            // The chosen order turns round; another starts as Mihon's do.
+            Cmd::LibrarySort(k) if k == s.sort => s.descending = !s.descending,
+            Cmd::LibrarySort(k) => (s.sort, s.descending) = (k, k != 0),
+            Cmd::LibraryDisplay(d) => s.display = d,
+            Cmd::LibraryColumns => s.columns = if s.columns == 0 { 2 } else if s.columns >= 8 { 0 } else { s.columns + 1 },
+            Cmd::LibraryBadge(b) => s.badges ^= b,
+            _ => return,
+        }
+        self.store.touch();
+        self.store.save();
+        self.scroll[0].by(0.0);
+        self.sort();
+    }
+
     /// Brings the list of shown manga up to date.
     fn sort(&mut self) {
         let keys: Vec<String> = self.library.iter().map(|m| key(&m.path)).collect();
@@ -852,15 +893,44 @@ impl App {
             };
             shown && query.split_whitespace().all(|word| text.contains(word))
         };
-        self.order = (0..self.library.len()).filter(in_library).filter(matches).collect();
-        if self.store.recent_first {
-            let last = |i: &usize| {
-                let times = self.library[*i].chapters.iter();
-                times.map(|c| self.store.progress(&key(&c.path)).time).max().unwrap_or(0)
-            };
-            let times: Vec<u64> = self.order.iter().map(last).collect();
-            self.order.sort_by_key(|i| std::cmp::Reverse(times[*i]));
-        }
+        let shelving = self.store.shelving;
+        let passes = |i: &usize| {
+            let m = &self.library[*i];
+            let has = [
+                m.online.is_none() || m.chapters.iter().any(|c| c.file.is_some()),
+                self.unread(*i) > 0,
+                m.chapters.iter().any(|c| self.store.progress(&key(&c.path)).time > 0),
+                m.chapters.iter().any(|c| self.store.bookmarked(&key(&c.path))),
+                m.online.is_some(),
+            ];
+            has.iter().enumerate().all(|(f, has)| match shelving.filter(f) {
+                1 => *has,
+                2 => !*has,
+                _ => true,
+            })
+        };
+        // A search finds titles whatever the filters say, as in Mihon.
+        let searching = !query.trim().is_empty();
+        self.order = (0..self.library.len()).filter(in_library).filter(matches).filter(|i| searching || passes(i)).collect();
+        let value = |i: usize| -> u64 {
+            let m = &self.library[i];
+            match shelving.sort {
+                1 => m.chapters.iter().map(|c| self.store.progress(&key(&c.path)).time).max().unwrap_or(0),
+                2 => m.chapters.iter().map(|c| c.found).max().unwrap_or(0),
+                3 => self.unread(i) as u64,
+                4 => m.chapters.len() as u64,
+                _ => 0,
+            }
+        };
+        // Worked out once for each title, then put in order with its title.
+        let mut keyed: Vec<(u64, String, usize)> =
+            self.order.iter().map(|&i| (value(i), self.library[i].title.to_lowercase(), i)).collect();
+        keyed.sort_by(|a, b| {
+            let by_value = if shelving.descending { b.0.cmp(&a.0) } else { a.0.cmp(&b.0) };
+            let by_name = if shelving.sort == 0 && shelving.descending { b.1.cmp(&a.1) } else { a.1.cmp(&b.1) };
+            by_value.then(by_name)
+        });
+        self.order = keyed.into_iter().map(|k| k.2).collect();
     }
 
     fn open_chapter(&mut self, m: usize, c: usize, at_end: bool) {
@@ -1004,6 +1074,8 @@ impl App {
             // Only the wait ends.
         } else if self.reader.is_some() && self.sheet {
             self.sheet = false;
+        } else if self.view_index() == 7 && self.library_sheet.take().is_some() {
+            // Only the sheet closes.
         } else if self.reader.is_some() {
             self.close_reader();
         } else if let Some(panel) = self.panel.take() {
@@ -1045,6 +1117,7 @@ impl App {
                     self.store.touch();
                 }
                 self.tab = t;
+                self.library_sheet = None;
                 self.keyboard = false;
                 if self.search.take().is_some() {
                     self.keyboard = false;
@@ -1352,11 +1425,8 @@ impl App {
                     self.refreshing += usize::from(self.look_up(site, url));
                 }
             }
-            Cmd::Sort => {
-                self.store.recent_first = !self.store.recent_first;
-                self.store.touch();
-                self.store.save();
-                self.sort();
+            Cmd::Sort | Cmd::LibrarySheet(_) | Cmd::LibraryFilter(_) | Cmd::LibrarySort(_) | Cmd::LibraryDisplay(_) | Cmd::LibraryColumns | Cmd::LibraryBadge(_) => {
+                self.shelving(cmd)
             }
             Cmd::DefaultMode => {
                 self.store.default_mode = self.store.default_mode.next();
@@ -2334,6 +2404,10 @@ impl App {
                 Tab::Updates => self.draw_updates(&mut p),
             }
             self.draw_tabs(&mut p);
+            // Over the tabs, as Mihon's sheets are.
+            if let (Tab::Library, Some(page)) = (self.tab, self.library_sheet) {
+                self.draw_library_sheet(&mut p, page);
+            }
         }
         if self.keyboard && self.typing() {
             self.draw_keyboard(&mut p);
@@ -2814,8 +2888,8 @@ impl App {
             let label = p.fonts.fit(&label, size, self.w * 0.6);
             let tw = p.fonts.width(&label, size);
             p.fonts.bold = false;
-            let count = count.to_string();
-            let cw = p.fonts.width(&count, small) + 12.0 * dp;
+            let count = if self.store.shelving.has(TAB_COUNTS) { count.to_string() } else { String::new() };
+            let cw = if count.is_empty() { 0.0 } else { p.fonts.width(&count, small) + 12.0 * dp };
             let w = tw + cw + 6.0 * dp + 32.0 * dp;
             if x + w > self.w - 8.0 * dp && x > self.left + 8.0 * dp {
                 (x, y) = (self.left + 8.0 * dp, y + height);
@@ -2832,9 +2906,11 @@ impl App {
             p.fonts.bold = true;
             p.text(&label, size, x, r.y + 29.0 * dp, ink);
             p.fonts.bold = false;
-            let b = Rect::new(x + tw + 6.0 * dp, r.y + 15.0 * dp, cw, 18.0 * dp);
-            p.round_rect(b, 9.0 * dp, if on { PRIMARY_BOX } else { CARD });
-            p.centered(&count, small, b, if on { ON_PRIMARY_BOX } else { DIM });
+            if !count.is_empty() {
+                let b = Rect::new(x + tw + 6.0 * dp, r.y + 15.0 * dp, cw, 18.0 * dp);
+                p.round_rect(b, 9.0 * dp, if on { PRIMARY_BOX } else { CARD });
+                p.centered(&count, small, b, if on { ON_PRIMARY_BOX } else { DIM });
+            }
             if on {
                 p.round_rect(Rect::new(r.x + 12.0 * dp, r.y + r.h - 4.0 * dp, r.w - 24.0 * dp, 3.0 * dp), 1.5 * dp, PRIMARY);
             }
@@ -2963,7 +3039,10 @@ impl App {
     /// Columns, gap, and the size of a cover in a grid.
     fn grid(&self) -> (usize, f32, f32, f32) {
         let width = self.w - self.left;
-        let cols = ((width / (112.0 * self.dp)) as usize).max(2);
+        let cols = match self.store.shelving.columns {
+            0 => ((width / (112.0 * self.dp)) as usize).max(2),
+            n => n as usize,
+        };
         let gap = 8.0 * self.dp;
         let cw = (width - gap * (cols as f32 + 1.0)) / cols as f32;
         (cols, gap, cw, cw * THUMB.1 as f32 / THUMB.0 as f32)
@@ -2982,7 +3061,10 @@ impl App {
             }
         }
         let lines = p.fonts.wrap(title, 12.5 * dp, r.w - room - 16.0 * dp, 2);
-        p.gradient(Rect { y: r.y + r.h * 0.55, h: r.h * 0.45, ..r }, BLACK, 0.0, 0.75);
+        // The shadow is only there for the title on the cover.
+        if !title.is_empty() {
+            p.gradient(Rect { y: r.y + r.h * 0.55, h: r.h * 0.45, ..r }, BLACK, 0.0, 0.75);
+        }
         p.round_corners(r, 6.0 * dp, BG);
         p.fonts.bold = true;
         let n = lines.len() as f32;
@@ -3037,7 +3119,14 @@ impl App {
                 "or use an existing Mihon folder.",
             ]);
         }
-        let (cols, gap, cw, ch) = self.grid();
+        let shelving = self.store.shelving;
+        let (cols, gap, cw, cover_h) = if shelving.display == 2 {
+            (1, 0.0, self.w - l, 72.0 * dp)
+        } else {
+            self.grid()
+        };
+        // Comfortable grids have the title under the cover.
+        let ch = cover_h + if shelving.display == 1 { 42.0 * dp } else { 0.0 };
         let row = ch + gap;
         let rows = self.order.len().div_ceil(cols) as f32;
         let s = &mut self.scroll[0];
@@ -3047,8 +3136,14 @@ impl App {
         s.by(0.0);
         let scroll = s.y;
         if self.order.is_empty() && self.kept > 0 {
-            let searching = self.search.is_some();
-            self.empty(p, &[if searching { "Nothing found." } else { "This category is empty." }]);
+            let text = if self.search.is_some() {
+                "Nothing found."
+            } else if shelving.filters != 0 {
+                "No titles pass the filters."
+            } else {
+                "This category is empty."
+            };
+            self.empty(p, &[text]);
         }
         for (i, m) in self.order.clone().into_iter().enumerate() {
             let x = l + gap + (i % cols) as f32 * (cw + gap);
@@ -3059,29 +3154,56 @@ impl App {
             let r = Rect::new(x, y, cw, ch);
             let manga = &self.library[m];
             let started = manga.chapters.iter().any(|c| self.store.progress(&key(&c.path)).time > 0);
-            let play = started && cw > 80.0 * dp;
-            self.grid_item(p, &manga.path, &manga.title, r, if play { 30.0 * dp } else { 0.0 });
             let mut badges = Vec::new();
-            if manga.online.is_some() {
+            if let Some(o) = &manga.online {
                 let saved = manga.chapters.iter().filter(|c| c.file.is_some()).count();
-                if saved > 0 {
+                if saved > 0 && shelving.has(BADGE_DOWNLOADED) {
                     badges.push((saved.to_string(), TERTIARY, ON_TERTIARY));
                 }
+                if shelving.has(BADGE_LANGUAGE) {
+                    badges.push((o.site.info().lang.to_uppercase(), HIGH, TEXT));
+                }
+            } else if shelving.has(BADGE_LOCAL) {
+                badges.push(("Local".into(), HIGH, TEXT));
             }
             let left = self.unread(m);
-            if left > 0 {
+            if left > 0 && shelving.has(BADGE_UNREAD) {
                 badges.push((left.to_string(), PRIMARY, ON_PRIMARY));
             }
-            self.badges(p, x + 4.0 * dp, y + 4.0 * dp, &badges);
-            self.hits.push((r, Cmd::Open(m), None));
-            if play {
-                // Mihon's "continue reading" button.
-                let (cx, cy) = (x + cw - 20.0 * dp, y + ch - 20.0 * dp);
-                p.circle(cx, cy, 14.0 * dp, PRIMARY_BOX);
-                p.icon(Icon::Play, cx, cy, 18.0 * dp, ON_PRIMARY_BOX);
-                let r = Rect::new(cx - 20.0 * dp, cy - 20.0 * dp, 40.0 * dp, 40.0 * dp);
-                self.hits.push((r, Cmd::Resume(m), None));
+            let path = manga.path.clone();
+            let title = manga.title.clone();
+            if shelving.display == 2 {
+                let detail = match (left, manga.chapters.len()) {
+                    (0, n) => chapters(n),
+                    (u, n) => format!("{u} unread of {n}"),
+                };
+                let source = manga.online.as_ref().map_or("Local".to_string(), |o| o.site.name().to_string());
+                self.list_item(p, &path, &title, &format!("{source} · {detail}"), r, &badges);
+            } else {
+                let play = started && cw > 80.0 * dp && shelving.has(CONTINUE_BUTTON);
+                let cover = Rect { h: cover_h, ..r };
+                if shelving.display == 1 {
+                    self.grid_item(p, &path, "", cover, 0.0);
+                    let lines = p.fonts.wrap(&title, 12.5 * dp, cw - 4.0 * dp, 2);
+                    for (n, line) in lines.iter().enumerate() {
+                        p.text(line, 12.5 * dp, x + 2.0 * dp, y + cover_h + 17.0 * dp + n as f32 * 16.0 * dp, TEXT);
+                    }
+                } else {
+                    self.grid_item(p, &path, &title, cover, if play { 30.0 * dp } else { 0.0 });
+                }
+                self.badges(p, x + 4.0 * dp, y + 4.0 * dp, &badges);
+                if play {
+                    // Mihon's "continue reading" button.
+                    let (cx, cy) = (x + cw - 20.0 * dp, y + cover_h - 20.0 * dp);
+                    p.circle(cx, cy, 14.0 * dp, PRIMARY_BOX);
+                    p.icon(Icon::Play, cx, cy, 18.0 * dp, ON_PRIMARY_BOX);
+                    let b = Rect::new(cx - 20.0 * dp, cy - 20.0 * dp, 40.0 * dp, 40.0 * dp);
+                    self.hits.push((r, Cmd::Open(m), None));
+                    self.hits.push((b, Cmd::Resume(m), None));
+                    continue;
+                }
             }
+            self.hits.push((r, Cmd::Open(m), None));
         }
         // Covers scrolled under the tabs are hidden again.
         if tabs > 0.0 {
@@ -3092,8 +3214,168 @@ impl App {
         }
         self.bar(p, "Library", false);
         if self.kept > 0 {
-            self.actions(p, &[(Icon::Refresh, Cmd::Rescan), (Icon::Sort, Cmd::Sort), (Icon::Search, Cmd::Search)]);
+            self.actions(p, &[(Icon::Refresh, Cmd::Rescan)]);
+            // Lit while some filter hides titles, as in Mihon.
+            let ink = if self.store.shelving.filters != 0 { PRIMARY } else { DIM };
+            self.icon_button(p, self.w - 76.0 * dp, self.top + 32.0 * dp, Icon::Filter, ink, Cmd::Sort);
+            self.icon_button(p, self.w - 124.0 * dp, self.top + 32.0 * dp, Icon::Search, DIM, Cmd::Search);
         }
+    }
+
+    /// A row of the library's list: small cover, title, where it comes from.
+    fn list_item(&self, p: &mut Painter, id: &Path, title: &str, detail: &str, r: Rect, badges: &[(String, u32, u32)]) {
+        let dp = self.dp;
+        let cover = Rect::new(r.x + 16.0 * dp, r.y + 8.0 * dp, 40.0 * dp, r.h - 16.0 * dp);
+        self.grid_item(p, id, "", cover, 0.0);
+        let room = badges.iter().map(|b| p.fonts.width(&b.0, 11.0 * dp) + 10.0 * dp).sum::<f32>();
+        let x = cover.x + cover.w + 16.0 * dp;
+        let width = r.x + r.w - x - room - 24.0 * dp;
+        let title = p.fonts.fit(title, 15.0 * dp, width);
+        p.text(&title, 15.0 * dp, x, r.y + r.h / 2.0 - 3.0 * dp, TEXT);
+        let detail = p.fonts.fit(detail, 13.0 * dp, width);
+        p.text(&detail, 13.0 * dp, x, r.y + r.h / 2.0 + 16.0 * dp, DIM);
+        self.badges(p, r.x + r.w - room - 16.0 * dp, r.y + r.h / 2.0 - 10.0 * dp, badges);
+    }
+
+    /// Mihon's library sheet: filters, order and how titles look.
+    fn draw_library_sheet(&mut self, p: &mut Painter, page: u8) {
+        let dp = self.dp;
+        let l = self.left;
+        let full = Rect::new(l, 0.0, self.w - l, self.h);
+        p.shade(full, BLACK, 0.5);
+        self.hits.push((full, Cmd::LibrarySheet(None), None));
+        let s = self.store.shelving;
+        // A heading, or a row: what is at its start, its name, and on/off.
+        enum Lead {
+            Heading,
+            Filter(u8),
+            Arrow(Option<bool>),
+            Radio(bool),
+            Value(String),
+            Switch(bool),
+        }
+        let mut rows: Vec<(Lead, String, Cmd)> = Vec::new();
+        match page {
+            0 => {
+                for (i, name) in FILTERS.iter().enumerate() {
+                    rows.push((Lead::Filter(s.filter(i)), name.to_string(), Cmd::LibraryFilter(i)));
+                }
+            }
+            1 => {
+                for (i, name) in SORTS.iter().enumerate() {
+                    let arrow = (s.sort == i as u8).then_some(s.descending);
+                    rows.push((Lead::Arrow(arrow), name.to_string(), Cmd::LibrarySort(i as u8)));
+                }
+            }
+            _ => {
+                rows.push((Lead::Heading, "Display mode".into(), Cmd::Nothing));
+                for (i, name) in ["Compact grid", "Comfortable grid", "List"].iter().enumerate() {
+                    rows.push((Lead::Radio(s.display == i as u8), name.to_string(), Cmd::LibraryDisplay(i as u8)));
+                }
+                if s.display != 2 {
+                    let n = if s.columns == 0 { "Auto".to_string() } else { s.columns.to_string() };
+                    rows.push((Lead::Value(n), "Covers in a row".into(), Cmd::LibraryColumns));
+                }
+                rows.push((Lead::Heading, "Badges".into(), Cmd::Nothing));
+                let switches = [
+                    (BADGE_UNREAD, "Unread chapters"),
+                    (BADGE_DOWNLOADED, "Downloaded chapters"),
+                    (BADGE_LANGUAGE, "Language"),
+                    (BADGE_LOCAL, "Local titles"),
+                ];
+                for (bit, name) in switches {
+                    rows.push((Lead::Switch(s.has(bit)), name.into(), Cmd::LibraryBadge(bit)));
+                }
+                rows.push((Lead::Heading, "Other".into(), Cmd::Nothing));
+                rows.push((Lead::Switch(s.has(CONTINUE_BUTTON)), "Continue reading button".into(), Cmd::LibraryBadge(CONTINUE_BUTTON)));
+                rows.push((Lead::Switch(s.has(TAB_COUNTS)), "Number of titles in category tabs".into(), Cmd::LibraryBadge(TAB_COUNTS)));
+            }
+        }
+        let (row, heading, tabs) = (52.0 * dp, 40.0 * dp, 52.0 * dp);
+        let content: f32 = rows.iter().map(|r| if matches!(r.0, Lead::Heading) { heading } else { row }).sum();
+        let width = (self.w - l).min(640.0 * dp);
+        let bottom = self.h;
+        let room = bottom - self.top - 72.0 * dp;
+        let height = (tabs + content + 16.0 * dp + self.bottom).min(room);
+        let card = Rect::new(l + (self.w - l - width) / 2.0, bottom - height, width, height);
+        p.round_rect(card, 24.0 * dp, CARD);
+        p.fill(Rect { y: card.y + 24.0 * dp, h: card.h - 24.0 * dp, ..card }, CARD);
+        self.hits.push((card, Cmd::Nothing, None));
+        // Scrolls when the window is too low for all of it.
+        let view = card.h - tabs - self.bottom;
+        let sc = &mut self.scroll[7];
+        sc.max = (content + 16.0 * dp - view).max(0.0);
+        sc.by(0.0);
+        let mut y = card.y + tabs + 8.0 * dp - sc.y;
+        let (top_edge, end_edge) = (card.y + tabs, card.y + card.h - self.bottom);
+        for (lead, name, cmd) in rows {
+            let h = if matches!(lead, Lead::Heading) { heading } else { row };
+            if y + h <= top_edge || y >= end_edge {
+                y += h;
+                continue;
+            }
+            let r = Rect::new(card.x, y, card.w, h);
+            let (cy, size) = (y + h / 2.0, 15.0 * dp);
+            let lx = r.x + 32.0 * dp;
+            match &lead {
+                Lead::Heading => {
+                    p.fonts.bold = true;
+                    p.text(&name, 13.0 * dp, r.x + 20.0 * dp, y + 28.0 * dp, PRIMARY);
+                    p.fonts.bold = false;
+                }
+                Lead::Filter(v) => {
+                    let b = Rect::new(lx - 10.0 * dp, cy - 10.0 * dp, 20.0 * dp, 20.0 * dp);
+                    if *v == 0 {
+                        p.round_rect(b, 3.0 * dp, DIM);
+                        p.round_rect(b.inset(2.0 * dp), 2.0 * dp, CARD);
+                    } else {
+                        p.round_rect(b, 3.0 * dp, PRIMARY);
+                        let icon = if *v == 1 { Icon::Check } else { Icon::Close };
+                        p.icon(icon, lx, cy, 18.0 * dp, ON_PRIMARY);
+                    }
+                }
+                Lead::Arrow(Some(down)) => p.icon(if *down { Icon::ArrowDown } else { Icon::Up }, lx, cy, 22.0 * dp, PRIMARY),
+                Lead::Arrow(None) => {}
+                Lead::Radio(on) => {
+                    p.ring(lx, cy, 10.0 * dp, 2.0 * dp, if *on { PRIMARY } else { DIM }, 1.0);
+                    if *on {
+                        p.circle(lx, cy, 5.0 * dp, PRIMARY);
+                    }
+                }
+                Lead::Value(v) => {
+                    let vw = p.fonts.width(v, 14.0 * dp);
+                    p.text(v, 14.0 * dp, r.x + r.w - 20.0 * dp - vw, cy + 5.0 * dp, PRIMARY);
+                }
+                Lead::Switch(on) => switch(p, r.x + r.w - 20.0 * dp, cy, *on, dp),
+            }
+            if !matches!(lead, Lead::Heading) {
+                let x = if matches!(lead, Lead::Value(_) | Lead::Switch(_)) { r.x + 20.0 * dp } else { r.x + 64.0 * dp };
+                let name = p.fonts.fit(&name, size, r.w - (x - r.x) - 90.0 * dp);
+                p.text(&name, size, x, cy + 5.0 * dp, TEXT);
+                let hit = Rect { y: r.y.max(top_edge), h: (r.y + r.h).min(end_edge) - r.y.max(top_edge), ..r };
+                self.hits.push((hit, cmd, None));
+            }
+            y += h;
+        }
+        // Page tabs over the rows scrolled under them.
+        p.round_rect(Rect { h: tabs, ..card }, 24.0 * dp, CARD);
+        p.fill(Rect { y: card.y + tabs / 2.0, h: tabs / 2.0, ..card }, CARD);
+        let tw = card.w / 3.0;
+        for (i, name) in ["Filter", "Sort", "Display"].iter().enumerate() {
+            let r = Rect::new(card.x + i as f32 * tw, card.y, tw, tabs);
+            let on = i as u8 == page;
+            p.fonts.bold = true;
+            p.centered(name, 14.0 * dp, r, if on { PRIMARY } else { DIM });
+            p.fonts.bold = false;
+            if on {
+                p.round_rect(Rect::new(r.x + tw / 2.0 - 28.0 * dp, r.y + r.h - 3.0 * dp, 56.0 * dp, 3.0 * dp), 1.5 * dp, PRIMARY);
+            }
+            self.hits.push((r, Cmd::LibrarySheet(Some(i as u8)), None));
+        }
+        if self.bottom > 0.0 {
+            p.fill(Rect::new(card.x, end_edge, card.w, self.bottom), CARD);
+        }
+        p.fill(Rect::new(card.x, card.y + tabs - 1.0, card.w, 1.0), LINE);
     }
 
     /// The cover, blurred, for the top of a manga's page.

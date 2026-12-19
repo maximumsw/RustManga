@@ -1029,7 +1029,7 @@ fn app_updates() {
     loop {
         d.settle();
         d.app.render();
-        if d.app.targets().iter().any(|t| (t.0 == "GetUpdate" || t.0 == "ReleasePage")) {
+        if d.app.targets().iter().any(|t| t.0 == "GetUpdate" || t.0 == "ReleasePage") {
             break;
         }
         if d.app.targets().iter().any(|t| t.0 == "Tab(More)") {
@@ -1042,13 +1042,13 @@ fn app_updates() {
     }
     d.press("GotIt");
     d.app.render();
-    assert!(!d.app.targets().iter().any(|t| (t.0 == "GetUpdate" || t.0 == "ReleasePage")));
+    assert!(!d.app.targets().iter().any(|t| t.0 == "GetUpdate" || t.0 == "ReleasePage"));
     // Offered again from More; the daily look can be turned off.
     d.press("Tab(More)");
     d.app.key(Key::End);
     d.press("Updates");
     d.app.render();
-    assert!(d.app.targets().iter().any(|t| (t.0 == "GetUpdate" || t.0 == "ReleasePage")));
+    assert!(d.app.targets().iter().any(|t| t.0 == "GetUpdate" || t.0 == "ReleasePage"));
     d.press("GotIt");
     d.app.key(Key::End);
     d.press("AutoUpdate");
@@ -1059,5 +1059,50 @@ fn app_updates() {
     let mut d = Driver::online(&t, web);
     d.settle();
     d.app.render();
-    assert!(!d.app.targets().iter().any(|t| (t.0 == "GetUpdate" || t.0 == "ReleasePage")));
+    assert!(!d.app.targets().iter().any(|t| t.0 == "GetUpdate" || t.0 == "ReleasePage"));
+}
+
+#[test]
+fn library_sheet() {
+    let t = fixture("shelving");
+    let mut d = Driver::new(&t);
+    // Titles in the library, in the order shown.
+    let shown = |d: &mut Driver| -> Vec<String> {
+        d.app.render();
+        let mut v: Vec<(i64, i64, String)> =
+            d.app.targets().into_iter().filter(|t| t.0.starts_with("Open(")).map(|t| (t.2 as i64, t.1 as i64, t.0)).collect();
+        v.sort();
+        v.into_iter().map(|t| t.2).collect()
+    };
+    let all = shown(&mut d);
+    assert_eq!(all.len(), 2);
+    d.press("Sort");
+    d.press("LibrarySheet(Some(1))");
+    // The same order again turns it round.
+    d.press("LibrarySort(0)");
+    let mut reversed = all.clone();
+    reversed.reverse();
+    assert_eq!(shown(&mut d), reversed);
+    d.press("LibrarySort(0)");
+    assert_eq!(shown(&mut d), all);
+    // Only titles from sites, all but those, then any again.
+    d.press("LibrarySheet(Some(0))");
+    d.press("LibraryFilter(4)");
+    assert!(shown(&mut d).is_empty());
+    d.press("LibraryFilter(4)");
+    assert_eq!(shown(&mut d).len(), 2);
+    d.press("LibraryFilter(4)");
+    d.press("LibraryFilter(2)");
+    assert!(shown(&mut d).is_empty(), "nothing was started");
+    // A list, then back to the grid; the sheet closes with Back.
+    d.press("LibrarySheet(Some(2))");
+    d.press("LibraryDisplay(2)");
+    assert_eq!(shown(&mut d).len(), 0);
+    d.press("LibraryBadge(4)");
+    assert!(d.app.back());
+    d.app.render();
+    assert!(!d.app.targets().iter().any(|t| t.0.starts_with("LibrarySheet(Some")));
+    d.app.save();
+    let state = fs::read_to_string(t.0.join("private/state.tsv")).unwrap();
+    assert!(state.contains("shelving\t16 0 0 2 0 55\n"), "{state}");
 }

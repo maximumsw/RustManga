@@ -95,6 +95,8 @@ fn main() {
     let mut s = Sim { app, t: 1.0, out };
     s.app.set_view(W as f32, H as f32, 2.75, 90.0, 40.0);
     s.settle();
+    s.shot("0welcome.png");
+    s.press("GotIt");
     s.shot("1library.png");
     let (w, h) = (W as f32, H as f32);
     s.press("Open(0)");
@@ -199,6 +201,37 @@ fn main() {
         s.app.render();
     }
     println!("library frame: {:?}", frame.elapsed() / 30);
+    // The library's sheet, and other ways to show titles.
+    s.press("Sort");
+    s.press("LibraryFilter(1)");
+    s.press("LibraryFilter(4)");
+    s.press("LibraryFilter(4)");
+    s.shot("13filter.png");
+    s.press("LibraryFilter(1)");
+    s.press("LibraryFilter(1)");
+    s.press("LibraryFilter(4)");
+    s.press("LibrarySheet(Some(1))");
+    s.press("LibrarySort(1)");
+    s.shot("13sort.png");
+    s.press("LibrarySheet(Some(2))");
+    s.press("LibraryDisplay(1)");
+    s.shot("13display.png");
+    s.app.back();
+    s.settle();
+    s.shot("13comfortable.png");
+    s.press("Sort");
+    s.press("LibrarySheet(Some(2))");
+    s.press("LibraryDisplay(2)");
+    s.press("LibraryBadge(4)");
+    s.press("LibraryBadge(8)");
+    s.app.back();
+    s.settle();
+    s.shot("13list.png");
+    s.press("Sort");
+    s.press("LibrarySheet(Some(2))");
+    s.press("LibraryDisplay(0)");
+    s.app.back();
+    s.settle();
     // A desktop window: tabs at the side.
     let (w, h) = (1400usize, 900usize);
     s.app.set_view(w as f32, h as f32, 1.0, 0.0, 0.0);

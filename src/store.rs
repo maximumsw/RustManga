@@ -135,6 +135,75 @@ impl Look {
     }
 }
 
+/// What the library shows, in what order and how, as Mihon's library sheet.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Shelving {
+    /// Two bits for each of `FILTERS`: 0 any, 1 only these, 2 all but these.
+    pub filters: u16,
+    /// One of `SORTS`, and whether from the largest or latest.
+    pub sort: u8,
+    pub descending: bool,
+    /// 0 compact grid, 1 comfortable grid (titles under covers), 2 list.
+    pub display: u8,
+    /// Covers in a row; 0 picks by the width.
+    pub columns: u8,
+    /// `BADGE_…` bits.
+    pub badges: u8,
+}
+
+/// Filters of the library, by their place in `Shelving::filters`.
+pub const FILTERS: [&str; 5] = ["Downloaded", "Unread", "Started", "Bookmarked", "From sites"];
+pub const SORTS: [&str; 5] = ["Alphabetically", "Last read", "Latest chapter", "Unread chapters", "Total chapters"];
+pub const BADGE_UNREAD: u8 = 1;
+pub const BADGE_DOWNLOADED: u8 = 2;
+pub const BADGE_LANGUAGE: u8 = 4;
+pub const BADGE_LOCAL: u8 = 8;
+pub const CONTINUE_BUTTON: u8 = 16;
+pub const TAB_COUNTS: u8 = 32;
+
+impl Default for Shelving {
+    fn default() -> Shelving {
+        let badges = BADGE_UNREAD | BADGE_DOWNLOADED | CONTINUE_BUTTON | TAB_COUNTS;
+        Shelving { filters: 0, sort: 0, descending: false, display: 0, columns: 0, badges }
+    }
+}
+
+impl Shelving {
+    /// 0 any, 1 only, 2 all but, for filter `i`.
+    pub fn filter(&self, i: usize) -> u8 {
+        (self.filters >> (i * 2)) as u8 & 3
+    }
+
+    /// Any, only, all but, and any again, as Mihon's three-way boxes.
+    pub fn next_filter(&mut self, i: usize) {
+        let v = (self.filter(i) + 1) % 3;
+        self.filters = self.filters & !(3 << (i * 2)) | (v as u16) << (i * 2);
+    }
+
+    pub fn has(&self, badge: u8) -> bool {
+        self.badges & badge != 0
+    }
+
+    fn code(&self) -> String {
+        let s = self;
+        format!("{} {} {} {} {} {}", s.filters, s.sort, s.descending as u8, s.display, s.columns, s.badges)
+    }
+
+    fn parse(code: &str) -> Shelving {
+        let d = Shelving::default();
+        let f: Vec<u16> = code.split(' ').map(|v| v.parse().unwrap_or(u16::MAX)).collect();
+        let get = |i: usize, most: u16| f.get(i).copied().filter(|v| *v <= most);
+        Shelving {
+            filters: get(0, 0x3ff).unwrap_or(d.filters),
+            sort: get(1, SORTS.len() as u16 - 1).map_or(d.sort, |v| v as u8),
+            descending: get(2, 1).map_or(d.descending, |v| v == 1),
+            display: get(3, 2).map_or(d.display, |v| v as u8),
+            columns: get(4, 10).map_or(d.columns, |v| v as u8),
+            badges: get(5, 255).map_or(d.badges, |v| v as u8),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub struct Progress {
     pub page: usize,
@@ -157,7 +226,7 @@ pub struct Store {
     pub default_mode: Mode,
     spreads: HashMap<String, Spread>,
     pub default_spread: Spread,
-    pub recent_first: bool,
+    pub shelving: Shelving,
     /// Library folder picked by the user (desktop only).
     pub folder: Option<PathBuf>,
     /// Category names in display order.
@@ -227,7 +296,7 @@ impl Store {
             default_mode: Mode::RightToLeft,
             spreads: HashMap::new(),
             default_spread: Spread::Cover,
-            recent_first: false,
+            shelving: Shelving::default(),
             folder: None,
             categories: Vec::new(),
             members: HashMap::new(),
@@ -257,7 +326,9 @@ impl Store {
             let f: Vec<&str> = line.split('\t').collect();
             match f[..] {
                 ["default", m] => s.default_mode = Mode::parse(m).unwrap_or(s.default_mode),
-                ["recent", v] => s.recent_first = v == "1",
+                // Before 0.12: a choice of name or last read.
+                ["recent", "1"] => (s.shelving.sort, s.shelving.descending) = (1, true),
+                ["shelving", code] => s.shelving = Shelving::parse(code),
                 ["folder", path] => s.folder = Some(path.into()),
                 ["category", name] => {
                     s.add_category(name);
@@ -478,7 +549,8 @@ impl Store {
 
     pub fn save(&mut self) {
         let Some(file) = self.file.as_ref().filter(|_| self.dirty) else { return };
-        let mut out = format!("default\t{}\nrecent\t{}\nspreads\t{}\n", self.default_mode.code(), self.recent_first as u8, self.default_spread.code());
+        let mut out = format!("default\t{}\nspreads\t{}\n", self.default_mode.code(), self.default_spread.code());
+        out += &format!("shelving\t{}\n", self.shelving.code());
         let plain = |k: &str| !k.contains(['\t', '\n', '\r']);
         if let Some(f) = self.folder.as_ref().and_then(|f| f.to_str()).filter(|f| plain(f)) {
             out += &format!("folder\t{f}\n");
@@ -554,7 +626,9 @@ mod tests {
         let p = Progress { page: 4, total: 20, read: true, time: 99 };
         s.set_progress("/a/Розділ 1.cbz", p);
         s.set_mode("/a", Mode::Strip);
-        s.recent_first = true;
+        s.shelving.next_filter(1);
+        s.shelving.next_filter(1);
+        (s.shelving.sort, s.shelving.descending, s.shelving.display, s.shelving.columns) = (3, true, 2, 5);
         s.set_spread("/a", Spread::Single);
         s.folder = Some("/книги/манга".into());
         let d = Download {
@@ -573,7 +647,9 @@ mod tests {
         let s = Store::load(Some(file.clone()));
         assert_eq!(s.progress("/a/Розділ 1.cbz"), p);
         assert_eq!((s.mode("/a"), s.mode("/b")), (Mode::Strip, Mode::RightToLeft));
-        assert!(s.recent_first);
+        let shelving = Shelving { filters: 8, sort: 3, descending: true, display: 2, columns: 5, ..Shelving::default() };
+        assert_eq!(s.shelving, shelving);
+        assert_eq!(s.shelving.filter(1), 2);
         assert_eq!((s.spread("/a"), s.spread("/b")), (Spread::Single, Spread::Cover));
         assert_eq!(s.folder, Some("/книги/манга".into()));
         assert_eq!((&s.queue, s.paused, s.check_hours, s.fetch_new, s.seen), (&vec![d], true, 6, true, 77));
