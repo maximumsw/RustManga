@@ -8,6 +8,9 @@
 - Android: "Download" fetches the new version in the app. A notification
   shows the download, then "Tap to install the update", which opens
   Android's install dialog. The app asks once to show notifications
+- macOS: a version for Macs with Apple chips (M1 and later)
+- Linux, Windows and macOS: text can be pasted into fields, with Ctrl+V
+  (Cmd+V on a Mac) or the paste button
 
 ## 0.12.0
 

@@ -172,9 +172,9 @@ impl Desktop {
                 Action::ChooseBackup => self.choose(true),
                 Action::Restart => restart(),
                 Action::Open(url) => open(&url),
+                Action::Paste => self.paste(),
                 Action::AskPermission
                 | Action::KeepScreenOn(_)
-                | Action::Paste
                 | Action::Install(_)
                 | Action::Downloaded(..)
                 | Action::Downloading(_)
@@ -203,6 +203,18 @@ impl Desktop {
         }
         s.window.pre_present_notify();
         let _ = buffer.present();
+    }
+
+    /// Types the clipboard's text into the field, as one line: a field here
+    /// holds a name or an address.
+    fn paste(&mut self) {
+        let text = arboard::Clipboard::new().and_then(|mut c| c.get_text()).unwrap_or_default();
+        let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if line.is_empty() {
+            self.app.say("Nothing to paste");
+        } else {
+            self.app.text(&line);
+        }
     }
 
     fn key(&mut self, key: &WinitKey, physical: PhysicalKey) {
@@ -240,6 +252,7 @@ impl Desktop {
             WinitKey::Character(c) => match shortcut(c, physical).as_str() {
                 "f" if control => Key::Search,
                 "/" => Key::Search,
+                "v" if control && self.app.typing() => return self.paste(),
                 _ if control => return,
                 "m" => Key::Menu,
                 "v" => Key::Mode,
