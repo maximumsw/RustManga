@@ -99,7 +99,7 @@ impl Fonts {
         f.fonts.extend(font_files(&files).into_iter().next());
         #[cfg(not(target_os = "android"))]
         if f.fonts.is_empty() {
-            let names = ["Inter", "Roboto", "Noto Sans", "Ubuntu", "Cantarell", "DejaVu Sans", "Liberation Sans", "Arial"];
+            let names = ["Inter", "Roboto", "Noto Sans", "Ubuntu", "Cantarell", "DejaVu Sans", "Liberation Sans", "Helvetica Neue", "Arial"];
             f.fonts.extend(installed_fonts(&names, true).into_iter().next());
         }
         // Variable fonts, as on newer Androids, have every weight in one file.
@@ -111,7 +111,7 @@ impl Fonts {
         }
         #[cfg(not(target_os = "android"))]
         if f.heavy.is_none() {
-            let names = ["Inter", "Roboto", "Noto Sans", "Ubuntu", "Cantarell", "DejaVu Sans", "Liberation Sans", "Arial"];
+            let names = ["Inter", "Roboto", "Noto Sans", "Ubuntu", "Cantarell", "DejaVu Sans", "Liberation Sans", "Helvetica Neue", "Arial"];
             f.heavy = installed_bold(&names);
         }
         f
@@ -128,7 +128,7 @@ impl Fonts {
         let found = if found.is_empty() {
             let names = [
                 "Noto Sans CJK JP", "Noto Sans JP", "Source Han Sans JP", "IPAGothic", "Noto Sans CJK SC",
-                "WenQuanYi Micro Hei", "Droid Sans Fallback", "Hiragino Sans", "Noto Sans CJK KR", "DejaVu Sans",
+                "WenQuanYi Micro Hei", "Droid Sans Fallback", "Hiragino Sans", "PingFang SC", "Apple SD Gothic Neo", "Noto Sans CJK KR", "DejaVu Sans",
             ];
             installed_fonts(&names, false)
         } else {

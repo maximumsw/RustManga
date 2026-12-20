@@ -1,6 +1,11 @@
-"""Draws the launcher icon (192x192 PNG) using only the standard library."""
+"""Draws the launcher icon using only the standard library.
+
+Usage: icon.py OUT.png [SIZE [SCALE]]. SIZE defaults to 192; SCALE shrinks the
+drawing inside the square, as macOS icons leave a margin around the shape."""
 import struct, sys, zlib
-N = 192
+N = int(sys.argv[2]) if len(sys.argv) > 2 else 192
+K = N / 192 * (float(sys.argv[3]) if len(sys.argv) > 3 else 1.0)
+def at(v): return (v - 96) * K + N / 2
 def rr(x, y, x0, y0, x1, y1, r):
     dx = max(x0 + r - x, x - (x1 - r), 0); dy = max(y0 + r - y, y - (y1 - r), 0)
     return max(0.0, min(1.0, r + 0.5 - (dx * dx + dy * dy) ** 0.5))
@@ -14,7 +19,8 @@ for y in range(N):
     for x in range(N):
         col, alpha = [0.0, 0.0, 0.0], 0.0
         for i, (box, rgb) in enumerate(shapes):
-            a = rr(x + .5, y + .5, *box)
+            x0, y0, x1, y1, r = box
+            a = rr(x + .5, y + .5, at(x0), at(y0), at(x1), at(y1), r * K)
             if i == 0: col, alpha = list(rgb), a
             else: col = [o + (n - o) * a for o, n in zip(col, rgb)]
         raw += bytes(int(v) for v in col) + bytes([int(alpha * 255)])
