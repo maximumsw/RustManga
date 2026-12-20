@@ -137,6 +137,7 @@ enum Cmd {
     /// Opens Android's installer again, or restarts the program.
     InstallUpdate,
     ReleasePage,
+    CloseUpdate,
     /// Asks for the clipboard's text, or offers to (a long press on a text field).
     Paste,
     PasteMenu,
@@ -225,8 +226,6 @@ enum Panel {
     DownloadSettings,
     /// What changed, by version, newest first.
     News(News, Vec<(String, Vec<String>)>),
-    /// A new version of the app.
-    Update,
 }
 
 /// Where getting a new version of the app stands.
@@ -343,10 +342,19 @@ pub enum Action {
     Paste,
     /// Shows Android's dialog that installs this package.
     Install(PathBuf),
+    /// The package of a new version is here: Android tells so in a
+    /// notification, which installs it when tapped.
+    Downloaded(PathBuf, String),
+    /// A new version is being downloaded, for a notification.
+    Downloading(String),
+    /// Its download failed, and why.
+    UpdateFailed(String),
+    /// Asks for leave to show notifications, where Android wants that.
+    AskNotifications,
     /// Starts the program again, after it was replaced.
     Restart,
     /// Opens a web page in the browser.
-    Open(&'static str),
+    Open(String),
 }
 
 /// Keyboard commands, named after what they usually do.
@@ -469,8 +477,8 @@ pub struct App {
     /// A newer version of the app, once found.
     release: Option<update::Release>,
     updating: Updating,
-    /// Whether the new version was shown without being asked for.
-    update_offered: bool,
+    /// Whether the window about the new version is open.
+    update_dialog: bool,
     store: Store,
     loader: Loader,
     fonts: Fonts,
@@ -478,7 +486,7 @@ pub struct App {
     hits: Vec<(Rect, Cmd, Option<Cmd>)>,
     /// Library, history, more, the manga page, panels, browsing, updates
     /// and the library's sheet.
-    scroll: [Scroll; 8],
+    scroll: [Scroll; 9],
     slider: Option<Rect>,
     message: Option<(String, f64)>,
     pub actions: Vec<Action>,
@@ -548,7 +556,7 @@ impl App {
             library_sheet: None,
             release: None,
             updating: Updating::Idle,
-            update_offered: false,
+            update_dialog: false,
             store,
             loader,
             fonts: Fonts::load(),
@@ -665,6 +673,9 @@ impl App {
     pub fn next_frame(&self) -> Option<Duration> {
         let moving = self.reader.as_ref().is_some_and(Reader::moving)
             || self.scroll.iter().any(|s| s.v != 0.0);
+        if self.update_dialog && matches!(self.updating, Updating::Getting) {
+            return Some(Duration::from_millis(33));
+        }
         if moving {
             Some(Duration::from_millis(4))
         } else if self.gesture == Gesture::Tap || self.waiting_tap.is_some() || self.message.is_some() {
@@ -675,6 +686,9 @@ impl App {
     }
 
     fn view_index(&self) -> usize {
+        if self.update_dialog {
+            return 8;
+        }
         match (&self.panel, self.manga) {
             (Some(_), _) => 4,
             (_, Some(_)) => 3,
@@ -719,17 +733,39 @@ impl App {
         changed
     }
 
+    /// Looks for a new version, unless one is on its way already.
+    fn check_update(&mut self, asked: bool) {
+        if matches!(self.updating, Updating::Idle | Updating::Failed(_)) {
+            self.updating = Updating::Checking;
+            self.loader.push(Job::CheckUpdate(asked));
+        }
+    }
+
+    /// The app is on the screen again, as after switching back to it: a new
+    /// version may have come out meanwhile.
+    pub fn came_back(&mut self) {
+        let due = unix_now().saturating_sub(self.store.update_checked) >= 600;
+        if self.started && self.store.auto_update && due && !self.update_dialog {
+            self.check_update(false);
+        }
+    }
+
     fn update_found(&mut self, asked: bool, found: Result<Option<update::Release>, String>) {
         self.store.update_checked = unix_now();
         self.store.touch();
-        self.updating = Updating::Idle;
+        if self.updating == Updating::Checking {
+            self.updating = Updating::Idle;
+        }
         match found {
             Ok(Some(release)) => {
                 let version = release.version.clone();
-                self.release = Some(release);
-                if asked || (self.panel.is_none() && self.reader.is_none()) {
-                    self.update_offered = true;
-                    self.open_panel(Panel::Update);
+                let same = self.release.as_ref().is_some_and(|r| r.version == version);
+                if !same {
+                    self.release = Some(release);
+                }
+                if asked || self.reader.is_none() {
+                    self.update_dialog = true;
+                    self.scroll[8] = Scroll::default();
                 } else {
                     self.say(format!("Version {version} is out: see More"));
                 }
@@ -748,12 +784,15 @@ impl App {
     fn update_got(&mut self, result: Result<Option<PathBuf>, String>) {
         match result {
             Ok(file) => {
-                if let Some(f) = &file {
-                    self.actions.push(Action::Install(f.clone()));
+                if let (Some(f), Some(r)) = (&file, &self.release) {
+                    self.actions.push(Action::Downloaded(f.clone(), r.version.clone()));
                 }
                 self.updating = Updating::Ready(file);
             }
-            Err(e) => self.updating = Updating::Failed(e),
+            Err(e) => {
+                self.actions.push(Action::UpdateFailed(e.clone()));
+                self.updating = Updating::Failed(e);
+            }
         }
     }
 
@@ -767,10 +806,9 @@ impl App {
         if !std::mem::replace(&mut self.started, true) {
             self.resume_queue();
             self.check_due();
-            let due = unix_now().saturating_sub(self.store.update_checked) >= 20 * 3600;
-            if self.store.auto_update && due {
-                self.updating = Updating::Checking;
-                self.loader.push(Job::CheckUpdate(false));
+            // Each time the app starts, as Mihon does.
+            if self.store.auto_update {
+                self.check_update(false);
             }
         }
     }
@@ -1070,6 +1108,8 @@ impl App {
         self.doomed = None;
         if self.popup.take().is_some() {
             // Only the menu closes.
+        } else if std::mem::take(&mut self.update_dialog) {
+            // Only the window about the new version closes.
         } else if self.opening.take().is_some() && self.reader.is_none() {
             // Only the wait ends.
         } else if self.reader.is_some() && self.sheet {
@@ -1172,22 +1212,16 @@ impl App {
             Cmd::Download(m, c) => self.download(m, c),
             Cmd::ClosePopup => {}
             Cmd::Changes => self.open_panel(Panel::News(News::All, changes("0"))),
-            Cmd::GotIt => {
-                // A new version found while the news were shown comes next.
-                let news = matches!(self.panel, Some(Panel::News(..)));
-                self.panel = None;
-                if news && self.release.is_some() && !std::mem::replace(&mut self.update_offered, true) {
-                    self.open_panel(Panel::Update);
-                }
-            }
+            Cmd::GotIt => self.panel = None,
             Cmd::Updates => {
                 if self.release.is_some() {
-                    self.open_panel(Panel::Update);
-                } else if self.updating != Updating::Checking {
-                    self.updating = Updating::Checking;
-                    self.loader.push(Job::CheckUpdate(true));
+                    self.update_dialog = true;
+                    self.scroll[8] = Scroll::default();
+                } else {
+                    self.check_update(true);
                 }
             }
+            Cmd::CloseUpdate => self.update_dialog = false,
             Cmd::AutoUpdate => {
                 self.store.auto_update = !self.store.auto_update;
                 self.store.touch();
@@ -1195,12 +1229,16 @@ impl App {
             }
             Cmd::GetUpdate => {
                 match self.release.as_ref().and_then(|r| r.file.clone()) {
-                    Some(url) if !matches!(self.updating, Updating::Getting) => {
+                    Some(url) if !matches!(self.updating, Updating::Getting | Updating::Ready(_)) => {
                         self.updating = Updating::Getting;
                         self.loader.push(Job::GetUpdate(url));
+                        self.actions.push(Action::AskNotifications);
+                        if let Some(r) = &self.release {
+                            self.actions.push(Action::Downloading(r.version.clone()));
+                        }
                     }
                     Some(_) => {}
-                    None => self.actions.push(Action::Open(update::PAGE)),
+                    None => self.run(Cmd::ReleasePage),
                 }
             }
             Cmd::InstallUpdate => match &self.updating {
@@ -1211,7 +1249,10 @@ impl App {
                 }
                 _ => {}
             },
-            Cmd::ReleasePage => self.actions.push(Action::Open(update::PAGE)),
+            Cmd::ReleasePage => {
+                let page = self.release.as_ref().map_or(update::PAGE.to_string(), |r| r.page.clone());
+                self.actions.push(Action::Open(page));
+            }
             Cmd::Paste => self.actions.push(Action::Paste),
             Cmd::PasteMenu => {
                 let (x, y) = self.last_down;
@@ -2416,6 +2457,9 @@ impl App {
             self.draw_popup(&mut p, &popup);
             self.popup = Some(popup);
         }
+        if self.update_dialog {
+            self.draw_update_dialog(&mut p);
+        }
         let waiting = self.opening.as_ref().map(|_| "Loading chapter…");
         if let Some(text) = waiting.or(self.message.as_ref().map(|m| m.0.as_str())) {
             let dp = self.dp;
@@ -2643,7 +2687,6 @@ impl App {
             Panel::Downloads => return self.draw_downloads(p),
             Panel::Extensions => return self.draw_extensions(p),
             Panel::News(kind, items) => return self.draw_news(p, *kind, items),
-            Panel::Update => return self.draw_update(p),
             Panel::DownloadSettings => {
                 for (icon, name, value, _) in self.download_rows() {
                     let cmd = match icon {
@@ -2780,30 +2823,120 @@ impl App {
         self.notes_page(p, &title, intro, items, buttons);
     }
 
-    /// A new version of the app, and what can be done about it.
-    fn draw_update(&mut self, p: &mut Painter) {
+    /// The window about a new version: what changed, and buttons to get it.
+    fn draw_update_dialog(&mut self, p: &mut Painter) {
         let Some(release) = self.release.clone() else {
-            return self.notes_page(p, "App updates", &["You have the newest version."], &[], &[]);
+            self.update_dialog = false;
+            return;
+        };
+        let dp = self.dp;
+        let screen = Rect::new(0.0, 0.0, self.w, self.h);
+        p.shade(screen, BLACK, 0.6);
+        self.hits.push((screen, Cmd::Nothing, None));
+        let width = (self.w - 32.0 * dp).min(520.0 * dp);
+        let space = self.h - self.top - self.bottom - 48.0 * dp;
+        let card = Rect::new((self.w - width) / 2.0, self.top + 24.0 * dp, width, space);
+        p.round_rect(Rect { y: card.y + 3.0 * dp, ..card }, 28.0 * dp, SHADOW);
+        p.round_rect(card, 28.0 * dp, CARD);
+        self.hits.push((card, Cmd::Nothing, None));
+        let (x, inner) = (card.x + 24.0 * dp, card.w - 48.0 * dp);
+        // The top: a mark, the news and the versions.
+        let cx = card.x + card.w / 2.0;
+        let mut y = card.y + 28.0 * dp;
+        p.circle(cx, y + 36.0 * dp, 36.0 * dp, PRIMARY_BOX);
+        p.icon(Icon::NewReleases, cx, y + 36.0 * dp, 40.0 * dp, ON_PRIMARY_BOX);
+        y += 96.0 * dp;
+        p.fonts.bold = true;
+        p.centered("A new version is out", 22.0 * dp, Rect::new(card.x, y, card.w, 30.0 * dp), TEXT);
+        p.fonts.bold = false;
+        y += 34.0 * dp;
+        let versions = format!("RustManga {} · you have {}", release.version, env!("CARGO_PKG_VERSION"));
+        p.centered(&versions, 14.0 * dp, Rect::new(card.x, y, card.w, 22.0 * dp), DIM);
+        y += 36.0 * dp;
+        // The buttons and the state of the download, from the bottom.
+        let (bh, gap) = (48.0 * dp, 10.0 * dp);
+        let main = match &self.updating {
+            _ if release.file.is_none() => None,
+            Updating::Getting => Some(("Downloading…", Cmd::Nothing)),
+            Updating::Ready(Some(_)) => Some(("Install", Cmd::InstallUpdate)),
+            Updating::Ready(None) => Some(("Restart", Cmd::InstallUpdate)),
+            Updating::Failed(_) => Some(("Try again", Cmd::GetUpdate)),
+            _ => Some(("Download", Cmd::GetUpdate)),
         };
         let state = match &self.updating {
-            Updating::Getting => format!("Downloading version {}…", release.version),
-            Updating::Ready(Some(_)) => "Downloaded. Confirm the installation in the window Android shows.".into(),
-            Updating::Ready(None) => "Installed. It starts the next time; restart now to use it.".into(),
-            Updating::Failed(e) => format!("The update failed: {e}"),
-            _ if release.file.is_none() => "There is no download for this system: get it from the release page.".into(),
-            _ => format!("Version {} is out; you have {}.", release.version, env!("CARGO_PKG_VERSION")),
+            _ if release.file.is_none() => Some("There is no download for this system: get it from GitHub.".to_string()),
+            Updating::Getting => Some("Downloading the new version…".into()),
+            Updating::Ready(Some(_)) if !self.desktop => Some("Downloaded. Tap the notification, or Install.".into()),
+            Updating::Ready(Some(_)) => Some("Downloaded.".into()),
+            Updating::Ready(None) => Some("Installed. Restart to use the new version.".into()),
+            Updating::Failed(e) => Some(format!("The download failed: {e}")),
+            _ => None,
         };
-        let items = [(release.version.clone(), release.notes.clone())];
-        let main = match &self.updating {
-            Updating::Getting => ("Downloading…", Cmd::Nothing),
-            Updating::Ready(Some(_)) => ("Install", Cmd::InstallUpdate),
-            Updating::Ready(None) => ("Restart", Cmd::InstallUpdate),
-            Updating::Failed(_) => ("Release page", Cmd::ReleasePage),
-            _ if release.file.is_none() => ("Release page", Cmd::ReleasePage),
-            _ => ("Update", Cmd::GetUpdate),
-        };
-        let buttons = [("Not now", Cmd::GotIt, false), (main.0, main.1, true)];
-        self.notes_page(p, "App update", &[state.as_str()], &items, &buttons);
+        let buttons = 2 + usize::from(main.is_some());
+        let mut by = card.y + card.h - 20.0 * dp - buttons as f32 * (bh + gap) + gap;
+        let state_lines = state.as_ref().map(|t| p.fonts.wrap(t, 13.5 * dp, inner, 2)).unwrap_or_default();
+        let state_h = if state.is_some() { 26.0 * dp + state_lines.len() as f32 * 19.0 * dp } else { 0.0 };
+        let notes_end = by - state_h - 8.0 * dp;
+        // What changed, scrolling within its place.
+        p.fill(Rect::new(x, y - 12.0 * dp, inner, 1.0), LINE);
+        let (size, line) = (14.5 * dp, 21.0 * dp);
+        let mut lines: Vec<(bool, String)> = Vec::new();
+        for note in &release.notes {
+            for (i, l) in p.fonts.wrap(note, size, inner - 20.0 * dp, 20).into_iter().enumerate() {
+                lines.push((i == 0, l));
+            }
+        }
+        if lines.is_empty() {
+            lines.push((false, "See the release on GitHub for what changed.".into()));
+        }
+        let heading = 30.0 * dp;
+        let s = &mut self.scroll[8];
+        s.max = (heading + lines.len() as f32 * line - (notes_end - y)).max(0.0);
+        s.by(0.0);
+        let mut ly = y - s.y;
+        if ly + heading > y {
+            p.fonts.bold = true;
+            p.text("What's new", 15.0 * dp, x, ly + 18.0 * dp, PRIMARY);
+            p.fonts.bold = false;
+        }
+        ly += heading;
+        for (first, l) in lines {
+            if ly >= y && ly + line <= notes_end {
+                if first {
+                    p.circle(x + 5.0 * dp, ly + 10.0 * dp, 2.5 * dp, DIM);
+                }
+                p.text(&l, size, x + 20.0 * dp, ly + 15.0 * dp, TEXT);
+            }
+            ly += line;
+        }
+        if let Some(state) = state {
+            let sy = notes_end + 8.0 * dp;
+            if matches!(self.updating, Updating::Getting) {
+                // A bar that keeps moving while the size is not known.
+                let track = Rect::new(x, sy + 4.0 * dp, inner, 4.0 * dp);
+                p.round_rect(track, 2.0 * dp, HIGH);
+                let t = (self.now * 0.8).fract() as f32;
+                let start = track.x + (t * 1.4 - 0.4) * inner;
+                let (a, b) = (start.max(track.x), (start + inner * 0.4).min(track.x + inner));
+                if b > a {
+                    p.round_rect(Rect::new(a, track.y, b - a, track.h), 2.0 * dp, PRIMARY);
+                }
+            }
+            let ink = if matches!(self.updating, Updating::Failed(_)) { ERROR } else { DIM };
+            let _ = state;
+            for (i, text) in state_lines.iter().enumerate() {
+                p.text(text, 13.5 * dp, x, sy + 30.0 * dp + i as f32 * 19.0 * dp, ink);
+            }
+        }
+        if let Some((label, cmd)) = main {
+            let r = Rect::new(x, by, inner, bh);
+            let busy = cmd == Cmd::Nothing;
+            self.button(p, r, label, if busy { HIGH } else { PRIMARY }, if busy { DIM } else { ON_PRIMARY }, cmd);
+            by += bh + gap;
+        }
+        self.button(p, Rect::new(x, by, inner, bh), "Release on GitHub", PRIMARY_BOX, ON_PRIMARY_BOX, Cmd::ReleasePage);
+        by += bh + gap;
+        self.button(p, Rect::new(x, by, inner, bh), "Later", CARD, PRIMARY, Cmd::CloseUpdate);
     }
 
     /// Text that scrolls, by version, with buttons at the bottom.
@@ -4093,7 +4226,7 @@ impl App {
             (Icon::Folder, "Folders".into(), if folders.is_empty() { "None found".into() } else { folders }, folder),
             (Icon::Storage, "Unsupported files".into(), format!("{} skipped (PDF, MOBI, AVIF)", self.skipped), Cmd::Nothing),
             (Icon::NewReleases, "App updates".into(), self.update_detail(), Cmd::Updates),
-            (Icon::Update, "Look for app updates".into(), if self.store.auto_update { "Once a day, when the app starts" } else { "Off" }.into(), Cmd::AutoUpdate),
+            (Icon::Update, "Look for app updates".into(), if self.store.auto_update { "Each time the app opens" } else { "Off" }.into(), Cmd::AutoUpdate),
             (Icon::Info, format!("About · version {}", env!("CARGO_PKG_VERSION")), "Based on Mihon (Apache 2.0). Not affiliated. Tap for the changes.".into(), Cmd::Changes),
         ];
         if self.desktop {

@@ -16,6 +16,8 @@ pub struct Release {
     pub notes: Vec<String>,
     /// The file for this system, if the release has one.
     pub file: Option<String>,
+    /// The release's page on GitHub.
+    pub page: String,
 }
 
 /// End of the name of the release file this system needs.
@@ -62,7 +64,8 @@ pub fn parse(json: &str, current: &str, wanted: Option<&str>) -> Result<Option<R
         let a = assets.iter().find(|a| a["name"].as_str().is_some_and(|n| n.ends_with(end)))?;
         a["browser_download_url"].as_str().map(str::to_string)
     });
-    Ok(Some(Release { version, notes, file }))
+    let page = v["html_url"].as_str().filter(|u| u.starts_with("https://github.com/")).unwrap_or(PAGE).to_string();
+    Ok(Some(Release { version, notes, file, page }))
 }
 
 /// Name of the program inside a release archive.
@@ -148,7 +151,7 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    const ANSWER: &str = r#"{"tag_name":"v0.12.0","body":"- Updates\n- **Bold** `code`\n\n## Skip","assets":[
+    const ANSWER: &str = r#"{"tag_name":"v0.12.0","html_url":"https://github.com/o/r/releases/tag/v0.12.0","body":"- Updates\n- **Bold** `code`\n\n## Skip","assets":[
         {"name":"RustManga-0.12.0-linux-x64.tar.gz","browser_download_url":"https://d/l.tgz"},
         {"name":"RustManga-0.12.0-windows-x64.zip","browser_download_url":"https://d/w.zip"},
         {"name":"rustmanga.apk","browser_download_url":"https://d/a.apk"}]}"#;
@@ -160,6 +163,7 @@ mod tests {
         assert_eq!(r.version, "0.12.0");
         assert_eq!(r.notes, ["Updates", "Bold code"]);
         assert_eq!(r.file.as_deref(), Some("https://d/a.apk"));
+        assert_eq!(r.page, "https://github.com/o/r/releases/tag/v0.12.0");
         assert_eq!(parse(ANSWER, "0.11.0", Some("windows-x64.zip")).unwrap().unwrap().file.as_deref(), Some("https://d/w.zip"));
         assert_eq!(parse(ANSWER, "0.11.0", None).unwrap().unwrap().file, None);
         assert_eq!(parse(ANSWER, "0.12.0", Some(".apk")), Ok(None));

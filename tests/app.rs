@@ -122,7 +122,7 @@ impl Web for FakeWeb {
             rustmanga::update::RELEASES if self.release.load(Ordering::Relaxed) => {
                 let asset = |n: &str| format!(r#"{{"name":"RustManga-99.0.0-{n}","browser_download_url":"https://dl.example/{n}"}}"#);
                 format!(
-                    r#"{{"tag_name":"v99.0.0","body":"- Faster\n- Smaller","assets":[{},{},{}]}}"#,
+                    r#"{{"tag_name":"v99.0.0","html_url":"https://github.com/maximumsw/RustManga/releases/tag/v99.0.0","body":"- Faster\n- Smaller","assets":[{},{},{}]}}"#,
                     asset("linux-x64.tar.gz"),
                     asset("windows-x64.zip"),
                     asset("android.apk")
@@ -1023,43 +1023,46 @@ fn app_updates() {
     let web = FakeWeb::default();
     web.release.store(true, Ordering::Relaxed);
     let mut d = Driver::online(&t, web.clone());
-    // Looked for by itself on the first start, and offered, after the news
-    // or from More.
-    let until = Instant::now() + Duration::from_secs(20);
-    loop {
-        d.settle();
+    let offered = |d: &mut Driver| {
         d.app.render();
-        if d.app.targets().iter().any(|t| t.0 == "GetUpdate" || t.0 == "ReleasePage") {
-            break;
-        }
-        if d.app.targets().iter().any(|t| t.0 == "Tab(More)") {
-            d.press("Tab(More)");
-            d.app.key(Key::End);
-            d.press("Updates");
-        }
+        d.app.targets().iter().any(|t| t.0 == "ReleasePage")
+    };
+    // Looked for by itself at the start, and offered in a window.
+    let until = Instant::now() + Duration::from_secs(20);
+    while !offered(&mut d) {
+        d.settle();
         assert!(Instant::now() < until, "no update offered");
         std::thread::sleep(Duration::from_millis(5));
     }
-    d.press("GotIt");
-    d.app.render();
-    assert!(!d.app.targets().iter().any(|t| t.0 == "GetUpdate" || t.0 == "ReleasePage"));
-    // Offered again from More; the daily look can be turned off.
+    d.press("ReleasePage");
+    assert!(d.app.actions.contains(&Action::Open("https://github.com/maximumsw/RustManga/releases/tag/v99.0.0".into())));
+    d.app.actions.clear();
+    d.press("CloseUpdate");
+    assert!(!offered(&mut d));
+    // The news of the first start may wait under the window.
+    if d.app.targets().iter().any(|t| t.0 == "GotIt") {
+        d.press("GotIt");
+    }
+    // Offered again from More; Back closes it.
     d.press("Tab(More)");
     d.app.key(Key::End);
     d.press("Updates");
-    d.app.render();
-    assert!(d.app.targets().iter().any(|t| t.0 == "GetUpdate" || t.0 == "ReleasePage"));
-    d.press("GotIt");
+    assert!(offered(&mut d));
+    assert!(d.app.back());
+    assert!(!offered(&mut d));
+    // Coming back soon after does not ask GitHub again.
+    d.app.came_back();
+    d.settle();
+    assert!(!offered(&mut d));
+    // The look at each start can be turned off.
     d.app.key(Key::End);
     d.press("AutoUpdate");
     d.app.save();
     let state = fs::read_to_string(t.0.join("private/state.tsv")).unwrap();
     assert!(state.contains("autoupdate\t0\n") && !state.contains("updatechecked\t0\n"), "{state}");
-    // Not looked for again while it is off.
     let mut d = Driver::online(&t, web);
     d.settle();
-    d.app.render();
-    assert!(!d.app.targets().iter().any(|t| t.0 == "GetUpdate" || t.0 == "ReleasePage"));
+    assert!(!offered(&mut d));
 }
 
 #[test]

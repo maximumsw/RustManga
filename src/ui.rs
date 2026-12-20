@@ -143,8 +143,8 @@ fn clipboard(app: &AndroidApp) -> Option<String> {
 
 const APK: &str = "application/vnd.android.package-archive";
 
-/// Opens an address, or content, with whatever app handles it.
-fn view(env: &mut JNIEnv, activity: &JObject, uri: &JObject, mime: Option<&str>) -> jni::errors::Result<()> {
+/// An intent that opens an address, or content, with whatever app handles it.
+fn view_intent<'a>(env: &mut JNIEnv<'a>, uri: &JObject, mime: Option<&str>) -> jni::errors::Result<JObject<'a>> {
     let action = env.new_string("android.intent.action.VIEW")?;
     let intent = env.new_object("android/content/Intent", "(Ljava/lang/String;)V", &[JValue::Object(&action)])?;
     if let Some(mime) = mime {
@@ -158,28 +158,46 @@ fn view(env: &mut JNIEnv, activity: &JObject, uri: &JObject, mime: Option<&str>)
     } else {
         env.call_method(&intent, "setData", "(Landroid/net/Uri;)Landroid/content/Intent;", &[JValue::Object(uri)])?;
     }
-    // FLAG_GRANT_READ_URI_PERMISSION | FLAG_ACTIVITY_NEW_TASK
-    env.call_method(&intent, "addFlags", "(I)Landroid/content/Intent;", &[JValue::Int(0x1000_0001)])?;
+    // FLAG_GRANT_READ_URI_PERMISSION
+    env.call_method(&intent, "addFlags", "(I)Landroid/content/Intent;", &[JValue::Int(1)])?;
+    Ok(intent)
+}
+
+fn view(env: &mut JNIEnv, activity: &JObject, uri: &JObject, mime: Option<&str>) -> jni::errors::Result<()> {
+    let intent = view_intent(env, uri, mime)?;
+    // FLAG_ACTIVITY_NEW_TASK
+    env.call_method(&intent, "addFlags", "(I)Landroid/content/Intent;", &[JValue::Int(0x1000_0000)])?;
     env.call_method(activity, "startActivity", "(Landroid/content/Intent;)V", &[JValue::Object(&intent)])?;
     Ok(())
 }
 
+fn parse_uri<'a>(env: &mut JNIEnv<'a>, text: &str) -> jni::errors::Result<JObject<'a>> {
+    let text = env.new_string(text)?;
+    env.call_static_method("android/net/Uri", "parse", "(Ljava/lang/String;)Landroid/net/Uri;", &[JValue::Object(&text)])?.l()
+}
+
 fn open_page(app: &AndroidApp, url: &str) -> bool {
     java(app, |env, activity| {
-        let url = env.new_string(url)?;
-        let uri = env
-            .call_static_method("android/net/Uri", "parse", "(Ljava/lang/String;)Landroid/net/Uri;", &[JValue::Object(&url)])?
-            .l()?;
+        let uri = parse_uri(env, url)?;
         view(env, activity, &uri, None)
     })
     .is_some()
 }
 
-/// Copies a downloaded package to Downloads, where the installer may read
-/// it, and opens Android's dialog that installs it. Earlier copies go.
-fn install(app: &AndroidApp, file: &std::path::Path) -> bool {
-    let Ok(data) = std::fs::read(file) else { return false };
-    java(app, |env, activity| {
+/// The downloaded package and its copy in Downloads, which the installer
+/// may read.
+static PUBLISHED: std::sync::Mutex<Option<(PathBuf, String)>> = std::sync::Mutex::new(None);
+
+/// Copies a downloaded package to Downloads, in place of earlier copies,
+/// and gives the content address of the copy.
+fn publish(app: &AndroidApp, file: &std::path::Path) -> Option<String> {
+    if let Some((f, uri)) = PUBLISHED.lock().unwrap().as_ref() {
+        if f == file {
+            return Some(uri.clone());
+        }
+    }
+    let data = std::fs::read(file).ok()?;
+    let uri = java(app, |env, activity| {
         let resolver = env.call_method(activity, "getContentResolver", "()Landroid/content/ContentResolver;", &[])?.l()?;
         let downloads = env
             .get_static_field("android/provider/MediaStore$Downloads", "EXTERNAL_CONTENT_URI", "Landroid/net/Uri;")?
@@ -220,9 +238,95 @@ fn install(app: &AndroidApp, file: &std::path::Path) -> bool {
             env.delete_local_ref(bytes)?;
         }
         env.call_method(&out, "close", "()V", &[])?;
+        let text = env.call_method(&uri, "toString", "()Ljava/lang/String;", &[])?.l()?;
+        let text: String = env.get_string(&text.into())?.into();
+        Ok(text)
+    })?;
+    *PUBLISHED.lock().unwrap() = Some((file.to_path_buf(), uri.clone()));
+    Some(uri)
+}
+
+/// Opens Android's dialog that installs a downloaded package.
+fn install(app: &AndroidApp, file: &std::path::Path) -> bool {
+    let Some(uri) = publish(app, file) else { return false };
+    java(app, |env, activity| {
+        let uri = parse_uri(env, &uri)?;
         view(env, activity, &uri, Some(APK))
     })
     .is_some()
+}
+
+/// Shows or replaces the notification about an update. With a package, a
+/// tap installs it; without, it shows a download going on, or a failure.
+fn notify(app: &AndroidApp, title: &str, text: &str, package: Option<&str>, busy: bool) -> bool {
+    java(app, |env, activity| {
+        let service = env.new_string("notification")?;
+        let manager =
+            env.call_method(activity, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;", &[JValue::Object(&service)])?.l()?;
+        let id = env.new_string("updates")?;
+        let label = env.new_string("App updates")?;
+        // IMPORTANCE_DEFAULT: in the list and the status bar, with a sound.
+        let channel = env.new_object(
+            "android/app/NotificationChannel",
+            "(Ljava/lang/String;Ljava/lang/CharSequence;I)V",
+            &[JValue::Object(&id), JValue::Object(&label), JValue::Int(3)],
+        )?;
+        env.call_method(&manager, "createNotificationChannel", "(Landroid/app/NotificationChannel;)V", &[JValue::Object(&channel)])?;
+        let builder = env.new_object(
+            "android/app/Notification$Builder",
+            "(Landroid/content/Context;Ljava/lang/String;)V",
+            &[JValue::Object(activity), JValue::Object(&id)],
+        )?;
+        let b = "Landroid/app/Notification$Builder;";
+        let icon = if busy { "stat_sys_download" } else { "stat_sys_download_done" };
+        let icon = env.get_static_field("android/R$drawable", icon, "I")?.i()?;
+        env.call_method(&builder, "setSmallIcon", format!("(I){b}"), &[JValue::Int(icon)])?;
+        for (method, value) in [("setContentTitle", title), ("setContentText", text)] {
+            let value = env.new_string(value)?;
+            env.call_method(&builder, method, format!("(Ljava/lang/CharSequence;){b}"), &[JValue::Object(&value)])?;
+        }
+        if busy {
+            env.call_method(&builder, "setProgress", format!("(IIZ){b}"), &[JValue::Int(0), JValue::Int(0), JValue::Bool(1)])?;
+            env.call_method(&builder, "setOngoing", format!("(Z){b}"), &[JValue::Bool(1)])?;
+        } else {
+            env.call_method(&builder, "setAutoCancel", format!("(Z){b}"), &[JValue::Bool(1)])?;
+        }
+        if let Some(package) = package {
+            let uri = parse_uri(env, package)?;
+            let intent = view_intent(env, &uri, Some(APK))?;
+            // FLAG_IMMUTABLE | FLAG_UPDATE_CURRENT
+            let tap = env
+                .call_static_method(
+                    "android/app/PendingIntent",
+                    "getActivity",
+                    "(Landroid/content/Context;ILandroid/content/Intent;I)Landroid/app/PendingIntent;",
+                    &[JValue::Object(activity), JValue::Int(0), JValue::Object(&intent), JValue::Int(0x0C00_0000)],
+                )?
+                .l()?;
+            env.call_method(&builder, "setContentIntent", format!("(Landroid/app/PendingIntent;){b}"), &[JValue::Object(&tap)])?;
+        }
+        let note = env.call_method(&builder, "build", "()Landroid/app/Notification;", &[])?.l()?;
+        env.call_method(&manager, "notify", "(ILandroid/app/Notification;)V", &[JValue::Int(7), JValue::Object(&note)])?;
+        Ok(())
+    })
+    .is_some()
+}
+
+/// Android 13 and later show notifications only with the user's leave.
+fn ask_notifications(app: &AndroidApp) {
+    java(app, |env, activity| {
+        let sdk = env.get_static_field("android/os/Build$VERSION", "SDK_INT", "I")?.i()?;
+        if sdk < 33 {
+            return Ok(());
+        }
+        let permission = env.new_string("android.permission.POST_NOTIFICATIONS")?;
+        let granted = env.call_method(activity, "checkSelfPermission", "(Ljava/lang/String;)I", &[JValue::Object(&permission)])?.i()?;
+        if granted != 0 {
+            let list = env.new_object_array(1, "java/lang/String", &permission)?;
+            env.call_method(activity, "requestPermissions", "([Ljava/lang/String;I)V", &[JValue::Object(&list), JValue::Int(7)])?;
+        }
+        Ok(())
+    });
 }
 
 fn perform(android: &AndroidApp, app: &mut App) {
@@ -243,8 +347,23 @@ fn perform(android: &AndroidApp, app: &mut App) {
                     app.say("Cannot open the installer");
                 }
             }
+            Action::AskNotifications => ask_notifications(android),
+            Action::Downloading(version) => {
+                notify(android, &format!("Downloading RustManga {version}"), "The update is on its way", None, true);
+            }
+            Action::Downloaded(file, version) => match publish(android, &file) {
+                Some(uri) => {
+                    notify(android, &format!("RustManga {version} is downloaded"), "Tap to install the update", Some(&uri), false);
+                }
+                None => {
+                    notify(android, "The update failed", "Cannot save the downloaded package", None, false);
+                }
+            },
+            Action::UpdateFailed(why) => {
+                notify(android, "The update could not be downloaded", &why, None, false);
+            }
             Action::Open(url) => {
-                if !open_page(android, url) {
+                if !open_page(android, &url) {
                     app.say("No browser found");
                 }
             }
@@ -305,6 +424,7 @@ fn android_main(android: AndroidApp) {
         let mut quit = false;
         let mut resumed = false;
         let mut new_window = false;
+        let mut came_back = false;
         android.poll_events(app.next_frame(), |event| {
             if let PollEvent::Main(e) = event {
                 match e {
@@ -317,7 +437,11 @@ fn android_main(android: AndroidApp) {
                     | MainEvent::RedrawNeeded { .. }
                     | MainEvent::ContentRectChanged { .. }
                     | MainEvent::ConfigChanged { .. } => redraw = true,
-                    MainEvent::Resume { .. } | MainEvent::GainedFocus => resumed = true,
+                    MainEvent::Resume { .. } => {
+                        resumed = true;
+                        came_back = true;
+                    }
+                    MainEvent::GainedFocus => resumed = true,
                     MainEvent::Destroy => quit = true,
                     _ => {}
                 }
@@ -329,6 +453,9 @@ fn android_main(android: AndroidApp) {
         if quit {
             app.save();
             return;
+        }
+        if came_back {
+            app.came_back();
         }
         if resumed {
             redraw = true;

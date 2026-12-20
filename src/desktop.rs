@@ -171,8 +171,15 @@ impl Desktop {
                 Action::ChooseFolder => self.choose(false),
                 Action::ChooseBackup => self.choose(true),
                 Action::Restart => restart(),
-                Action::Open(url) => open(url),
-                Action::AskPermission | Action::KeepScreenOn(_) | Action::Paste | Action::Install(_) => {}
+                Action::Open(url) => open(&url),
+                Action::AskPermission
+                | Action::KeepScreenOn(_)
+                | Action::Paste
+                | Action::Install(_)
+                | Action::Downloaded(..)
+                | Action::Downloading(_)
+                | Action::UpdateFailed(_)
+                | Action::AskNotifications => {}
             }
         }
         let typing = self.app.typing();

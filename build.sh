@@ -11,6 +11,7 @@ export AR_aarch64_linux_android=${AR_aarch64_linux_android:-/data/data/com.termu
 export CFLAGS_aarch64_linux_android=${CFLAGS_aarch64_linux_android:---target=aarch64-linux-android26}
 cargo build -j2 --release --lib --target $T
 OUT=$(mktemp -d target/apk.XXXXXX)
+trap 'rm -rf "$OUT"' EXIT
 mkdir -p "$OUT/stage/lib/arm64-v8a"
 cp target/$T/release/librustmanga.so "$OUT/stage/lib/arm64-v8a/"
 python3 -I tools/icon.py android/res/mipmap-xxxhdpi/ic_launcher.png

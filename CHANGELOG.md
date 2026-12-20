@@ -1,5 +1,14 @@
 # Changes
 
+## 0.12.1
+
+- New versions are looked for each time the app opens, and when it comes
+  back on the screen; a new one is shown in a large window with what
+  changed, "Download", "Release on GitHub" and "Later"
+- Android: "Download" fetches the new version in the app. A notification
+  shows the download, then "Tap to install the update", which opens
+  Android's install dialog. The app asks once to show notifications
+
 ## 0.12.0
 
 - Library sheet, as in Mihon: the filter button above the library opens
