@@ -11,6 +11,8 @@
 - macOS: a version for Macs with Apple chips (M1 and later)
 - Linux, Windows and macOS: text can be pasted into fields, with Ctrl+V
   (Cmd+V on a Mac) or the paste button
+- A list of sites that is not at its address says so, with the address;
+  long messages take up to three lines
 
 ## 0.12.0
 

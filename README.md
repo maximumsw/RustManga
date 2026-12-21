@@ -1,6 +1,6 @@
 # Rust Manga
 
-A fast manga reader for Linux, Windows and Android, written entirely
+A fast manga reader for Linux, Windows, macOS and Android, written entirely
 in Rust. It is a native program: no browser, web server, Java or Kotlin. It
 reimplements the main parts of [Mihon](https://github.com/mihonapp/mihon)
 and is being extended in stages; it is not a full port.
@@ -49,7 +49,7 @@ EPUB, only the images are shown.
 
 ## Folder layout
 
-On Linux and Windows, choose any folder in the app, drop one into the window, or
+On a computer, choose any folder in the app, drop one into the window, or
 pass it on the command line. It can be a Mihon folder, a folder of titles, or a
 single title:
 
@@ -84,7 +84,8 @@ Mihon's:
     <app folder>/downloads/<site>/<title>/<translators>_<chapter>_<hash>.cbz
 
 The app folder is `RustManga` in the phone's storage, `~/.local/share/rustmanga`
-on Linux and `%LOCALAPPDATA%\rustmanga` on Windows. Downloads that are waiting
+on Linux, `%LOCALAPPDATA%\rustmanga` on Windows and
+`~/Library/Application Support/rustmanga` on macOS. Downloads that are waiting
 when the app closes go on the next time; More, "Download queue" shows them,
 with a button to pause and go on, and one to cancel all.
 
@@ -136,6 +137,8 @@ library get progress. To see what an import would do:
 
 ## Controls on a computer
 
+On a Mac, Cmd works wherever Ctrl is written.
+
 | Input | Action |
 |---|---|
 | Arrows, Space, Page Up/Down, mouse wheel | Turn pages or scroll |
@@ -148,6 +151,7 @@ library get progress. To see what an import would do:
 | F11 or F | Full screen |
 | Esc, Backspace or the mouse's back button | Back |
 | Right click on a chapter | Mark as read or unread |
+| Ctrl + V | Paste into a text field |
 
 ## Building for Linux and Windows
 
@@ -155,6 +159,19 @@ library get progress. To see what an import would do:
 
 The program is `target/release/rustmanga` (`rustmanga.exe` on Windows). It needs
 no installation. On Linux, the folder dialog uses the XDG desktop portal.
+
+## macOS
+
+The release has `RustManga.app` for Macs with Apple chips (M1 and later),
+macOS 11 or newer. It is not signed by Apple, so macOS refuses to open it at
+first, saying it cannot be opened, cannot be verified or is damaged. Move it to
+Applications and run once in Terminal:
+
+    xattr -cr /Applications/RustManga.app
+
+To build it, `tools/macapp.sh` cross-compiles with
+[cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild); set `SDKROOT` to
+a macOS SDK. On a Mac, `cargo build --release` builds the program alone.
 
 ## Building for Android
 
