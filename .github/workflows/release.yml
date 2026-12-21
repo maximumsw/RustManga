@@ -1,7 +1,7 @@
 name: Release
 # Pushing a tag such as v0.10.0 publishes a release with the Linux and
-# Windows apps. The Android app is signed with a key kept off GitHub, so its
-# APK is added to the release by hand.
+# Windows apps. The Android app is signed with a key kept off GitHub, and the
+# macOS app is built with tools/macapp.sh, so both are added by hand.
 on:
   push:
     tags: ['v*']
@@ -55,7 +55,7 @@ jobs:
           v=${GITHUB_REF_NAME#v}
           # The part of CHANGELOG.md about this version.
           awk -v h="## $v" '$0 == h { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md > notes.md
-          printf '\nThe Android app (rustmanga.apk) is added separately.\n' >> notes.md
+          printf '\nThe Android app (.apk) and the macOS app (macos-arm64.zip) are added separately.\n' >> notes.md
           # A tag moved to a fixed commit replaces what the release holds.
           if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" dist/* --clobber
