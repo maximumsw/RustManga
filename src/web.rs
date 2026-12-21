@@ -29,6 +29,9 @@ pub enum Send<'a> {
     Json(&'a str),
 }
 
+/// What a missing page (404) is reported as.
+pub const GONE: &str = "The site no longer has this";
+
 pub trait Web: std::marker::Send + Sync {
     /// Fetches an address. `referer` may be empty; gives up when `stale` says so.
     fn fetch(&self, url: &str, body: Send, referer: &str, stale: &dyn Fn() -> bool) -> Result<Vec<u8>, String>;
@@ -86,7 +89,7 @@ impl Internet {
         match reply.status().as_u16() {
             200..300 => {}
             403 => return Err(("The site refused the request".into(), false)),
-            404 | 410 => return Err(("The site no longer has this".into(), false)),
+            404 | 410 => return Err((GONE.into(), false)),
             429 => return Err(("The site asks to slow down, try later".into(), true)),
             code => return Err((format!("The site answered with error {code}"), code >= 500)),
         }

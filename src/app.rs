@@ -666,7 +666,10 @@ impl App {
     }
 
     pub fn say(&mut self, text: impl Into<String>) {
-        self.message = Some((text.into(), self.now + 2.5));
+        let text = text.into();
+        // Long messages, such as an address, stay up long enough to be read.
+        let time = (text.chars().count() as f64 / 15.0).max(2.5);
+        self.message = Some((text, self.now + time));
     }
 
     /// How soon another frame is needed; `None` means not until something happens.
@@ -2020,6 +2023,8 @@ impl App {
                     n => format!("{n} sites in the list"),
                 });
             }
+            // Most often a mistyped address.
+            Err(e) if e == crate::web::GONE => self.say(format!("There is no list at {url}")),
             Err(e) => self.say(format!("{e}: {}", crate::web::host(url))),
         }
     }
@@ -2464,12 +2469,18 @@ impl App {
         if let Some(text) = waiting.or(self.message.as_ref().map(|m| m.0.as_str())) {
             let dp = self.dp;
             let size = 14.0 * dp;
-            let text = &p.fonts.fit(text, size, self.w * 0.9 - 32.0 * dp);
-            let width = (p.fonts.width(text, size) + 40.0 * dp).min(self.w * 0.9);
-            let y = self.h - self.bottom - 150.0 * dp;
-            let r = Rect::new(self.left + (self.w - self.left - width) / 2.0, y, width, 44.0 * dp);
+            let lines = p.fonts.wrap(text, size, self.w * 0.9 - 40.0 * dp, 3);
+            let widest = lines.iter().map(|l| p.fonts.width(l, size)).fold(0.0, f32::max);
+            let width = (widest + 40.0 * dp).min(self.w * 0.9);
+            let line = 20.0 * dp;
+            let height = 44.0 * dp + (lines.len().max(1) - 1) as f32 * line;
+            let y = self.h - self.bottom - 106.0 * dp - height;
+            let r = Rect::new(self.left + (self.w - self.left - width) / 2.0, y, width, height);
             p.round_rect(r, 22.0 * dp, TEXT);
-            p.centered(text, size, r.inset(12.0 * dp), BG);
+            for (i, l) in lines.iter().enumerate() {
+                let row = Rect::new(r.x + 12.0 * dp, r.y + 12.0 * dp + i as f32 * line, r.w - 24.0 * dp, 20.0 * dp);
+                p.centered(l, size, row, BG);
+            }
         }
         self.frame = frame;
         self.fonts = fonts;
