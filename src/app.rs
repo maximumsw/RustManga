@@ -201,7 +201,7 @@ fn switch(p: &mut Painter, right: f32, cy: f32, on: f32, dp: f32) {
 }
 
 /// How long a cover takes to appear.
-const COVER_TIME: f64 = 0.22;
+const COVER_TIME: f64 = 0.18;
 
 /// Slows down towards the end.
 fn ease(t: f32) -> f32 {
@@ -240,9 +240,9 @@ struct Motion {
 impl Motion {
     fn length(&self) -> f64 {
         match self.change {
-            Change::Deeper | Change::Back => 0.24,
-            Change::Fade | Change::Open => 0.18,
-            Change::Close => 0.12,
+            Change::Deeper | Change::Back => 0.19,
+            Change::Fade | Change::Open => 0.15,
+            Change::Close => 0.10,
         }
     }
 
@@ -2689,7 +2689,7 @@ impl App {
         let dt = (now - self.now).clamp(0.0, 0.05) as f32;
         self.now = now;
         for k in &mut self.knobs {
-            k.1 += (k.2 - k.1).clamp(-dt * 6.0, dt * 6.0);
+            k.1 += (k.2 - k.1).clamp(-dt * 7.5, dt * 7.5);
         }
         self.arrived.retain(|_, t| now - *t < COVER_TIME);
         self.pressed = self.pressed.take().filter(|p| p.2.is_none_or(|up| now - up < 0.18));
