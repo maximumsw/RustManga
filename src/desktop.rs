@@ -1,6 +1,6 @@
 //! Linux, Windows and macOS front end: a native window, mouse and keyboard.
 
-use crate::app::{Action, App, Key, Touch};
+use crate::app::{Action, App, Key, Phase, Touch};
 use crate::library::Root;
 use crate::loader::{Loader, Places};
 use crate::store::Store;
@@ -332,14 +332,24 @@ impl ApplicationHandler<Wake> for Desktop {
                 }
                 _ => return,
             },
-            WindowEvent::MouseWheel { delta, .. } => {
+            WindowEvent::MouseWheel { delta, phase, .. } => {
+                use winit::event::TouchPhase::*;
                 let scale = self.screen.as_ref().map_or(1.0, |s| s.window.scale_factor() as f32);
-                let dy = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y * 100.0 * scale,
-                    MouseScrollDelta::PixelDelta(p) => p.y as f32,
-                };
-                self.app.wheel(dy, x, y, self.modifiers.control_key(), now);
+                let zoom = self.modifiers.control_key() || self.modifiers.super_key();
+                match delta {
+                    MouseScrollDelta::LineDelta(_, dy) => self.app.wheel(dy * 100.0 * scale, x, y, zoom, now),
+                    MouseScrollDelta::PixelDelta(p) if zoom => self.app.wheel(p.y as f32, x, y, true, now),
+                    MouseScrollDelta::PixelDelta(p) => {
+                        let phase = match phase {
+                            Started => Phase::Start,
+                            Moved => Phase::Move,
+                            Ended | Cancelled => Phase::End,
+                        };
+                        self.app.swipe(p.x as f32, p.y as f32, phase, x, y, now);
+                    }
+                }
             }
+            WindowEvent::PinchGesture { delta, .. } => self.app.magnify(delta as f32, x, y),
             WindowEvent::Touch(t) => {
                 use winit::event::TouchPhase::*;
                 let kind = match t.phase {

@@ -314,6 +314,12 @@ impl Reader {
         self.offset = want - self.pan.0;
     }
 
+    /// Moves a zoomed page, without ever turning it.
+    pub fn pan_by(&mut self, dx: f32, dy: f32) {
+        self.pan = (self.pan.0 + dx, self.pan.1 + dy);
+        self.clamp_pan();
+    }
+
     /// Ends a drag with the given finger speed in pixels per second.
     pub fn release(&mut self, vx: f32, vy: f32) -> Step {
         if self.strip() {

@@ -1,6 +1,6 @@
 //! Runs the real app logic, without Android, on a generated library.
 
-use rustmanga::app::{Action, App, Key, Tab, Touch};
+use rustmanga::app::{Action, App, Key, Phase, Tab, Touch};
 use rustmanga::backup::{self, Backup};
 use rustmanga::bitmap::{rgb, Bitmap};
 use rustmanga::library::{self, Root};
@@ -300,6 +300,61 @@ fn desktop_folders_can_be_picked_at_any_level() {
     assert_eq!(count("MANGA/local/Бета"), 1, "one title");
     assert_eq!(count("Pictures"), 0);
     assert_eq!(count("missing"), 0);
+}
+
+#[test]
+fn touchpad() {
+    let t = fixture("touchpad");
+    let mut d = Driver::new(&t);
+    d.press("Open(0)");
+    d.press("Resume(0)");
+    // A swipe as macOS sends it: the fingers, then momentum.
+    let swipe = |d: &mut Driver, x: f32, y: f32, steps: usize| {
+        let mut send = |phase, k: f32| {
+            d.t += 0.01;
+            d.app.swipe(x * k, y * k, phase, 100.0, 100.0, d.t);
+            d.app.tick(d.t);
+        };
+        send(Phase::Start, 0.0);
+        (0..steps).for_each(|_| send(Phase::Move, 1.0));
+        send(Phase::End, 0.0);
+        send(Phase::Start, 1.0);
+        (0..60).for_each(|i| send(Phase::Move, 1.0 - i as f32 / 60.0));
+        send(Phase::End, 0.0);
+        d.settle();
+    };
+    let at = |d: &mut Driver, page: &str| {
+        let s = d.state(&t);
+        assert!(s.contains(&format!("ch\t{page}\t12\t")), "not at {page}: {s}");
+    };
+    // Up or down, one page a swipe, whatever the momentum.
+    swipe(&mut d, 0.0, -30.0, 10);
+    at(&mut d, "1");
+    swipe(&mut d, 0.0, -30.0, 10);
+    at(&mut d, "2");
+    swipe(&mut d, 0.0, 30.0, 10);
+    at(&mut d, "1");
+    // Sideways, the page follows: right to left, so to the right is on.
+    swipe(&mut d, 40.0, 2.0, 8);
+    at(&mut d, "2");
+    swipe(&mut d, -40.0, 2.0, 8);
+    at(&mut d, "1");
+    // Too short a swipe lets the page back.
+    swipe(&mut d, 1.0, 0.0, 12);
+    at(&mut d, "1");
+    // Pinching zooms; a swipe then moves the page and does not turn it.
+    d.app.magnify(1.0, 100.0, 100.0);
+    swipe(&mut d, 0.0, -30.0, 10);
+    at(&mut d, "1");
+    d.app.magnify(-0.9, 100.0, 100.0);
+    d.app.magnify(-0.9, 100.0, 100.0);
+    // The strip scrolls exactly as far as told, at once.
+    d.app.key(Key::Mode);
+    d.app.key(Key::Mode);
+    d.settle();
+    d.app.swipe(0.0, 0.0, Phase::Start, 100.0, 100.0, d.t);
+    d.app.swipe(0.0, -300.0, Phase::Move, 100.0, 100.0, d.t + 0.01);
+    assert!(d.app.next_frame().is_none(), "nothing left to catch up with");
 }
 
 #[test]

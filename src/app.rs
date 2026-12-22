@@ -393,6 +393,37 @@ enum Gesture {
     Slider,
 }
 
+/// Part of a touchpad gesture.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Phase {
+    Start,
+    Move,
+    End,
+}
+
+#[derive(Clone, Copy, PartialEq, Default)]
+enum PadState {
+    #[default]
+    None,
+    Fingers,
+    /// The fingers have just left.
+    Lifted,
+    Momentum,
+}
+
+/// Two fingers on a touchpad.
+#[derive(Default)]
+struct Pad {
+    state: PadState,
+    sum: (f32, f32),
+    /// Whether they move sideways, once that is clear.
+    across: Option<bool>,
+    /// Whether this swipe has turned its page.
+    spent: bool,
+    speed: f32,
+    last: f64,
+}
+
 #[derive(Default)]
 struct Scroll {
     y: f32,
@@ -498,6 +529,7 @@ pub struct App {
     speed: (f32, f32),
     /// Wheel distance towards the next page, and when one last turned.
     wheel: (f32, f64),
+    pad: Pad,
     waiting_tap: Option<(f32, f32, f64)>,
     now: f64,
     // View
@@ -572,6 +604,7 @@ impl App {
             last: (0.0, 0.0, 0.0),
             speed: (0.0, 0.0),
             wheel: (0.0, 0.0),
+            pad: Pad::default(),
             waiting_tap: None,
             now: 0.0,
             w: 1.0,
@@ -2316,6 +2349,89 @@ impl App {
         }
     }
 
+    /// Two fingers moving on a touchpad that tells when they come and go. The
+    /// system sends such steps ready smoothed, and goes on with steps of its own
+    /// (momentum) after the fingers left. Those only scroll: they never turn a
+    /// page, or one swipe would turn several.
+    pub fn swipe(&mut self, dx: f32, dy: f32, phase: Phase, x: f32, y: f32, now: f64) {
+        let gap = now - self.pad.last;
+        match phase {
+            Phase::Start => {
+                // Momentum starts right as the fingers leave.
+                let momentum = self.pad.state == PadState::Lifted && gap < 0.06;
+                self.end_swipe(false);
+                self.pad = Pad { state: if momentum { PadState::Momentum } else { PadState::Fingers }, last: now, ..Pad::default() };
+            }
+            // A precise mouse wheel tells no start.
+            Phase::Move if matches!(self.pad.state, PadState::None | PadState::Lifted) => return self.wheel(dy, x, y, false, now),
+            Phase::Move => {}
+            Phase::End => {
+                let fingers = self.pad.state == PadState::Fingers;
+                self.end_swipe(gap < 0.1);
+                self.pad.state = if fingers { PadState::Lifted } else { PadState::None };
+                self.pad.last = now;
+                return;
+            }
+        }
+        self.pad.last = now;
+        let i = self.view_index();
+        let (dp, momentum) = (self.dp, self.pad.state == PadState::Momentum);
+        let Some(r) = &mut self.reader else {
+            self.scroll[i].v = 0.0;
+            return self.scroll[i].by(-dy);
+        };
+        if r.strip() {
+            r.grab();
+            r.drag(0.0, dy);
+            return self.note_progress();
+        }
+        if r.zoom > 1.0 {
+            return r.pan_by(dx, dy);
+        }
+        if momentum {
+            return;
+        }
+        let pad = &mut self.pad;
+        pad.sum = (pad.sum.0 + dx, pad.sum.1 + dy);
+        if pad.across.is_none() && pad.sum.0.abs().max(pad.sum.1.abs()) > 6.0 * dp {
+            pad.across = Some(pad.sum.0.abs() > pad.sum.1.abs());
+        }
+        match pad.across {
+            // Sideways, the page follows the fingers.
+            Some(true) => {
+                pad.speed = pad.speed * 0.6 + dx / (gap as f32).clamp(0.004, 0.1) * 0.4;
+                r.drag(dx, 0.0);
+            }
+            // Up or down, a swipe is one page.
+            Some(false) if !pad.spent && pad.sum.1.abs() >= 40.0 * dp => {
+                pad.spent = true;
+                let step = r.turn(pad.sum.1 < 0.0);
+                self.after_step(step);
+            }
+            _ => {}
+        }
+    }
+
+    /// Lets go of a page that followed the fingers.
+    fn end_swipe(&mut self, moving: bool) {
+        if self.pad.state != PadState::Fingers || self.pad.across != Some(true) {
+            return;
+        }
+        let speed = if moving { self.pad.speed } else { 0.0 };
+        self.pad.state = PadState::None;
+        if let Some(r) = self.reader.as_mut().filter(|r| !r.strip() && r.zoom == 1.0) {
+            let step = r.release(speed, 0.0);
+            self.after_step(step);
+        }
+    }
+
+    /// Two fingers moving apart or together on a touchpad.
+    pub fn magnify(&mut self, by: f32, x: f32, y: f32) {
+        if let Some(r) = self.reader.as_mut().filter(|_| by.is_finite()) {
+            r.zoom_at((1.0 + by).clamp(0.5, 2.0), x, y);
+        }
+    }
+
     pub fn key(&mut self, key: Key) {
         match key {
             Key::Enter if self.reader.is_none() => return self.enter(),
@@ -2400,7 +2516,12 @@ impl App {
                 self.run(long);
             }
         }
-        let held = matches!(self.gesture, Gesture::Drag | Gesture::Pinch | Gesture::Slider);
+        if self.pad.state == PadState::Fingers && now - self.pad.last > 1.0 {
+            // The end of a swipe can get lost, as when the window changes.
+            self.end_swipe(false);
+        }
+        let swiping = self.pad.state == PadState::Fingers && self.pad.across == Some(true);
+        let held = swiping || matches!(self.gesture, Gesture::Drag | Gesture::Pinch | Gesture::Slider);
         for s in &mut self.scroll {
             if s.v != 0.0 {
                 s.by(s.v * dt);
