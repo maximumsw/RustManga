@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{LazyLock, RwLock};
 
+mod more;
+
 /// A site, by its place among those the app knows of.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Site(u16);
@@ -36,6 +38,14 @@ pub enum Engine {
     Iken,
     /// The second version of Keyoapp's sites.
     Keyoapp,
+    /// Has titles in all languages; each is a site of its own in lists.
+    MangaDex,
+    /// ReadManga and its sister sites.
+    GroupLe,
+    MangaWorld,
+    Komiku,
+    TruyenQQ,
+    DgManga,
 }
 
 impl Engine {
@@ -52,10 +62,16 @@ impl Engine {
             Engine::MangaKatana => "mangakatana",
             Engine::Mangatown => "mangatown",
             Engine::WeebCentral => "weebcentral",
+            Engine::MangaDex => "mangadex",
+            Engine::GroupLe => "grouple",
+            Engine::MangaWorld => "mangaworld",
+            Engine::Komiku => "komiku",
+            Engine::TruyenQQ => "truyenqq",
+            Engine::DgManga => "dgmanga",
         }
     }
 
-    const ALL: [Engine; 10] = [
+    const ALL: [Engine; 16] = [
         Engine::MangaInUa,
         Engine::HoneyManga,
         Engine::Zenko,
@@ -66,15 +82,22 @@ impl Engine {
         Engine::Themesia,
         Engine::Iken,
         Engine::Keyoapp,
+        Engine::MangaDex,
+        Engine::GroupLe,
+        Engine::MangaWorld,
+        Engine::Komiku,
+        Engine::TruyenQQ,
+        Engine::DgManga,
     ];
 
     fn parse(code: &str) -> Option<Engine> {
         Engine::ALL.into_iter().find(|e| e.code() == code)
     }
 
-    /// Whether the engine reads one site only, rather than a kind of site.
+    /// Whether this is one of the sites that once came with the app.
     pub fn single(self) -> bool {
-        !matches!(self, Engine::Madara | Engine::Themesia | Engine::Iken | Engine::Keyoapp)
+        use Engine::*;
+        matches!(self, MangaInUa | HoneyManga | Zenko | MangaKatana | Mangatown | WeebCentral)
     }
 
     /// The folder titles are in, where the site does not say otherwise.
@@ -89,6 +112,9 @@ pub struct Info {
     pub name: String,
     /// Language code, as Mihon gives it.
     pub lang: String,
+    /// Tells sites apart: the domain, with the language where a domain has
+    /// a site for each.
+    pub id: String,
     /// Address of the home page, without a slash at the end.
     pub home: String,
     pub engine: Engine,
@@ -100,6 +126,8 @@ pub struct Info {
     pub urls: BTreeMap<String, String>,
     /// Seconds to wait between requests, if the site asks for more than usual.
     pub pause: u64,
+    /// Number of the site's Mihon extension, where the name does not give it.
+    pub mihon: Option<u64>,
 }
 
 /// Every site known, in the order they became known. Entries are never
@@ -108,7 +136,7 @@ pub struct Info {
 static SITES: LazyLock<RwLock<Vec<&'static Info>>> = LazyLock::new(RwLock::default);
 
 /// Reads a list of sites:
-/// `{"sites": [{"name", "lang", "url", "engine", "path"?, "urls"?, "pause"?}]}`.
+/// `{"sites": [{"name", "lang", "url", "engine", "path"?, "urls"?, "pause"?, "id"?}]}`.
 /// Sites this app cannot read are left out.
 pub fn parse_list(text: &str, repo: &str) -> Result<Vec<Info>, String> {
     let wrong = || "This is not a list of sites for this app".to_string();
@@ -137,7 +165,8 @@ pub fn parse_list(text: &str, repo: &str) -> Result<Vec<Info>, String> {
             }
         }
         let pause = s["pause"].as_u64().unwrap_or(0).min(10);
-        out.push(Info { name, lang, home, engine, path: path.to_string(), repo, urls, pause });
+        let id = if engine == Engine::MangaDex { format!("{}-{lang}", host(&home)) } else { host(&home).to_string() };
+        out.push(Info { id, name, lang, home, engine, path: path.to_string(), repo, urls, pause, mihon: s["id"].as_u64() });
     }
     Ok(out)
 }
@@ -221,7 +250,7 @@ impl Site {
             crate::web::set_pause(host(&info.home), std::time::Duration::from_secs(info.pause));
         }
         let mut all = SITES.write().unwrap();
-        match all.iter().position(|a| host(&a.home) == host(&info.home)) {
+        match all.iter().position(|a| a.id == info.id) {
             Some(i) if *all[i] == info => Site(i as u16),
             Some(i) => {
                 all[i] = Box::leak(Box::new(info));
@@ -264,8 +293,14 @@ impl Site {
         name.chars().map(|c| if "\"*/:<>?\\|".contains(c) || c.is_control() { '_' } else { c }).collect()
     }
 
+    /// See `Info::id`.
     pub fn domain(self) -> &'static str {
-        host(&self.info().home)
+        &self.info().id
+    }
+
+    /// The site whose Mihon extension has this number.
+    pub fn by_mihon_id(id: u64) -> Option<Site> {
+        Site::all().into_iter().find(|s| s.mihon_id() == id)
     }
 
     pub fn by_name(name: &str) -> Option<Site> {
@@ -288,6 +323,10 @@ impl Site {
             Some((_, rest)) => rest.find('/').map_or("/", |i| &rest[i..]),
             None => url,
         };
+        if self.engine() == Engine::GroupLe {
+            // Mihon adds the number of the reader.
+            return path.split(['?', '#']).next().unwrap_or(path).to_string();
+        }
         if self.engine() == Engine::HoneyManga {
             let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
             return match parts[..] {
@@ -303,9 +342,33 @@ impl Site {
     pub fn hashes(self, title: &str, chapter: &str) -> Vec<String> {
         let mut forms = vec![chapter.to_string()];
         if self.engine() == Engine::HoneyManga {
-            forms.push(format!("https://{}/read/{chapter}/{title}", self.domain()));
+            forms.push(format!("{}/read/{chapter}/{title}", self.info().home));
         }
         forms.iter().map(|f| format!("{:x}", md5::compute(f))[..6].to_string()).collect()
+    }
+
+    /// The number Mihon knows the site's extension by.
+    pub fn mihon_id(self) -> u64 {
+        if let Some(id) = self.info().mihon {
+            return id;
+        }
+        // Lists are read in small letters, Mihon has "pt-BR" and "zh-Hans".
+        let lang = match self.info().lang.split_once('-') {
+            Some((l, r)) if r.len() == 2 => format!("{l}-{}", r.to_uppercase()),
+            Some((l, r)) if r.is_char_boundary(1) => format!("{l}-{}{}", r[..1].to_uppercase(), &r[1..]),
+            _ => self.info().lang.clone(),
+        };
+        let hash = md5::compute(format!("{}/{lang}/1", self.name().to_lowercase()));
+        u64::from_be_bytes(hash.0[..8].try_into().unwrap()) & (u64::MAX >> 1)
+    }
+
+    /// Addresses of a title and of a chapter as Mihon's extension has them.
+    pub fn mihon_urls(self, title: &str, chapter: &str) -> (String, String) {
+        if self.engine() == Engine::HoneyManga {
+            let home = &self.info().home;
+            return (format!("{home}/book/{title}"), format!("{home}/read/{chapter}/{title}"));
+        }
+        (title.to_string(), chapter.to_string())
     }
 
     /// Sent along with requests for images, which some sites insist on.
@@ -333,6 +396,12 @@ impl Site {
             Engine::Themesia => self.themesia_search(web, query, page),
             Engine::Iken => self.iken_search(web, query, page),
             Engine::Keyoapp => self.keyoapp_search(web, query, page),
+            Engine::MangaDex => self.dex_search(web, query, page),
+            Engine::GroupLe => self.grouple_search(web, query, page),
+            Engine::MangaWorld => self.world_search(web, query, page),
+            Engine::Komiku => self.komiku_search(web, query, page),
+            Engine::TruyenQQ => self.qq_search(web, query, page),
+            Engine::DgManga => self.dg_search(web, query, page),
             Engine::MangaInUa => {
                 let url = format!("{home}/engine/ajax/mgsearch.php?mode=catalog&sort=pop&page={page}&per=36&q={q}");
                 let d = json(web, &url, Send::Nothing)?;
@@ -441,6 +510,12 @@ impl Site {
             Engine::Themesia => self.themesia_title(web, url)?,
             Engine::Iken => self.iken_title(web, url)?,
             Engine::Keyoapp => self.keyoapp_title(web, url)?,
+            Engine::MangaDex => self.dex_title(web, url)?,
+            Engine::GroupLe => self.grouple_title(web, url)?,
+            Engine::MangaWorld => self.world_title(web, url)?,
+            Engine::Komiku => self.komiku_title(web, url)?,
+            Engine::TruyenQQ => self.qq_title(web, url)?,
+            Engine::DgManga => self.dg_title(web, url)?,
             Engine::MangaInUa => {
                 let d = html(web, &self.absolute(url))?;
                 let root = d.root_element();
@@ -572,6 +647,12 @@ impl Site {
             Engine::Madara => self.madara_pages(web, chapter)?,
             Engine::Themesia => self.themesia_pages(web, chapter)?,
             Engine::Iken => self.iken_pages(web, chapter)?,
+            Engine::MangaDex => self.dex_pages(web, chapter)?,
+            Engine::GroupLe => self.grouple_pages(web, chapter)?,
+            Engine::MangaWorld => self.world_pages(web, chapter)?,
+            Engine::Komiku => self.komiku_pages(web, chapter)?,
+            Engine::TruyenQQ => self.qq_pages(web, chapter)?,
+            Engine::DgManga => self.dg_pages(web, chapter)?,
             Engine::Keyoapp => {
                 let d = html(web, &self.absolute(chapter))?;
                 select(d.root_element(), "#strip-reader img.reader-page").into_iter().map(image).collect()
@@ -1145,6 +1226,7 @@ fn language(code: &str) -> &'static str {
     match code {
         "uk" => "Ukrainian",
         "en" => "English",
+        "ru" => "Russian",
         "es" | "es-419" => "Spanish",
         "pt" | "pt-br" => "Portuguese",
         "fr" => "French",
@@ -1156,7 +1238,7 @@ fn language(code: &str) -> &'static str {
         "de" => "German",
         "ja" => "Japanese",
         "ko" => "Korean",
-        "zh" => "Chinese",
+        "zh" | "zh-hans" | "zh-hant" => "Chinese",
         "vi" => "Vietnamese",
         "th" => "Thai",
         _ => "Other",

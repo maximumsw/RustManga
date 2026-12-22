@@ -91,7 +91,7 @@ fn main() {
     let out = PathBuf::from(std::env::args().nth(1).expect("output directory"));
     let root = out.join("library");
     build(&root);
-    let app = App::new(Some(Root::Storage(root.clone())), Store::load(None), Loader::new(Places::new(Some(&out), None), Internet::new(), || ()), true);
+    let app = App::new(Some(Root::Storage(root.clone())), Store::load(None), Loader::new(Places::new(Some(&out), Some(out.join("own"))), Internet::new(), || ()), true);
     let mut s = Sim { app, t: 1.0, out };
     s.app.set_view(W as f32, H as f32, 2.75, 90.0, 40.0);
     s.settle();
@@ -274,6 +274,22 @@ fn main() {
     s.shot("16more.png");
     s.press("Settings");
     s.shot("16settings.png");
+    s.press("Section(Backup)");
+    s.shot("17data.png");
+    s.press("CreateBackup");
+    s.shot("17kinds.png");
+    s.press("Export(Own)");
+    s.shot("17made.png");
+    s.app.back();
+    s.settle();
+    s.press("Backups");
+    s.shot("17found.png");
+    s.press("Import(0)");
+    s.shot("17restored.png");
+    s.app.back();
+    s.settle();
+    s.app.back();
+    s.settle();
     for name in ["General", "Reader", "Library", "Downloads"] {
         s.press(&format!("Section({name})"));
         s.shot(&format!("16{name}.png"));

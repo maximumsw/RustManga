@@ -1,5 +1,14 @@
 # Changes
 
+## 0.13.1
+
+- Backups: Settings, Data and storage, "Create backup" makes the app's own
+  `.rsmanga` with everything (online titles, progress, bookmarks, categories,
+  sites, settings), or a `.tachibk` for Mihon
+- "Restore backup" takes both kinds. It only adds: nothing read here is lost
+- Lists can have MangaDex in every language, ReadManga and its sister sites,
+  MangaWorld, Komiku, TruyenQQ and DGManga
+
 ## 0.13.0
 
 - Settings are a page of their own in More, in sections as in Mihon:

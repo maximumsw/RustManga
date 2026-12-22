@@ -48,12 +48,35 @@ impl Shelf {
         self.titles.iter_mut().find(|t| t.site == site && t.url == url)
     }
 
+    /// All titles as they are kept in the file.
+    pub fn data(&self) -> Value {
+        self.titles.iter().map(write).chain(self.unknown.iter().cloned()).collect::<Vec<_>>().into()
+    }
+
+    /// Adds the titles of another shelf's `data` that are not here; returns
+    /// how many there were.
+    pub fn merge(&mut self, data: &Value) -> usize {
+        let mut added = 0;
+        for v in data.as_array().into_iter().flatten() {
+            let same = |a: &Value| a["site"] == v["site"] && a["url"] == v["url"];
+            if self.unknown.iter().any(same) {
+                continue;
+            }
+            match read(v) {
+                Some(t) if self.find(t.site, &t.url).is_none() => self.titles.push(t),
+                None if v["site"].as_str().is_some_and(|d| Site::by_domain(d).is_none()) => self.unknown.push(v.clone()),
+                _ => continue,
+            }
+            added += 1;
+        }
+        added
+    }
+
     pub fn save(&self) {
         let Some(file) = &self.file else { return };
-        let data: Vec<Value> = self.titles.iter().map(write).chain(self.unknown.iter().cloned()).collect();
         // Written aside first, so a crash cannot leave a half-written file.
         let tmp = file.with_extension("tmp2");
-        let _ = std::fs::write(&tmp, Value::from(data).to_string()).and_then(|_| std::fs::rename(&tmp, file));
+        let _ = std::fs::write(&tmp, self.data().to_string()).and_then(|_| std::fs::rename(&tmp, file));
     }
 }
 

@@ -28,6 +28,8 @@ pub enum Tab {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Cmd {
+    CreateBackup,
+    Export(backup::Kind),
     Tab(Tab),
     Open(usize),
     Read(usize, usize),
@@ -187,6 +189,7 @@ fn engine_name(site: Site) -> &'static str {
         crate::source::Engine::Themesia => "MangaThemesia",
         crate::source::Engine::Iken => "Iken",
         crate::source::Engine::Keyoapp => "Keyoapp",
+        crate::source::Engine::GroupLe => "GroupLe",
         _ => "",
     }
 }
@@ -267,7 +270,7 @@ const TONES: [u32; 4] = [hex(0x00429b), hex(0x005312), hex(0x4f378b), hex(0x6d3a
 enum Panel {
     Backups(Vec<backup::Found>),
     /// Result of an import, as titles and details.
-    Report(Vec<(String, String)>),
+    Report(&'static str, Vec<(String, String)>),
     /// Categories of the open manga, or all of them for editing. Holds the
     /// one whose deletion waits for a second tap.
     Categories(Option<usize>),
@@ -304,7 +307,7 @@ const SECTIONS: [(Section, Icon, &str, &str); 8] = [
     (Section::Reader, Icon::ReaderMode, "Reader", "Reading mode, background, taps, brightness"),
     (Section::Downloads, Icon::Download, "Downloads", "Automatic download, deleting after reading"),
     (Section::Sites, Icon::Browse, "Browse", "Sites and lists of sites"),
-    (Section::Backup, Icon::Restore, "Data and storage", "Import from Mihon"),
+    (Section::Backup, Icon::Restore, "Data and storage", "Create and restore backups"),
     (Section::About, Icon::Info, "About", "Version, changes, licence"),
 ];
 
@@ -425,6 +428,8 @@ pub enum Action {
     AskPermission,
     ChooseFolder,
     ChooseBackup,
+    /// Asks where to save a backup, for `App::export_backup`.
+    SaveBackup(backup::Kind),
     KeepScreenOn(bool),
     /// Types what the clipboard holds, through `App::text`.
     Paste,
@@ -1776,7 +1781,22 @@ impl App {
                     self.sort();
                 }
             }
-            Cmd::Backups => self.open_panel(Panel::Backups(backup::find(&self.bases, self.root.as_ref()))),
+            Cmd::Backups => {
+                let own = self.loader.library().map(|d| d.join("backups"));
+                self.open_panel(Panel::Backups(backup::find(&self.bases, self.root.as_ref(), own.as_deref())));
+            }
+            Cmd::CreateBackup => self.choice(vec![
+                (tr("RustManga (.rsmanga): everything").into(), None, Cmd::Export(backup::Kind::Own)),
+                (tr("For Mihon (.tachibk)").into(), None, Cmd::Export(backup::Kind::Mihon)),
+            ]),
+            Cmd::Export(kind) if self.desktop => self.actions.push(Action::SaveBackup(kind)),
+            Cmd::Export(kind) => {
+                let Some(dir) = self.loader.library().map(|d| d.join("backups")) else { return };
+                if let Err(e) = std::fs::create_dir_all(&dir) {
+                    return self.say(message(&format!("Cannot save: {e}")));
+                }
+                self.export_backup(&backup::free_path(&dir, &backup::file_name(kind, unix_now())), kind);
+            }
             Cmd::PickBackup => self.actions.push(Action::ChooseBackup),
             Cmd::Import(i) => {
                 let Some(Panel::Backups(found)) = &self.panel else { return };
@@ -2064,7 +2084,35 @@ impl App {
         self.popup = Some(Popup { items, at });
     }
 
-    /// Copies reading progress and categories from a Mihon backup.
+    /// Saves a backup and tells what went into it.
+    pub fn export_backup(&mut self, path: &Path, kind: backup::Kind) {
+        if !self.scanned {
+            return self.say(tr("Wait until the library is ready"));
+        }
+        self.store.save();
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let lines = match backup::write(path, kind, &self.library, &self.store, unix_now()) {
+            Err(e) => vec![(tr("No backup was made").to_string(), message(&e)), (tr("File").into(), name)],
+            Ok(w) => {
+                let folder = path.parent().unwrap_or(path).display().to_string();
+                let titles = if kind == backup::Kind::Own { tr("Online titles") } else { tr("Titles") };
+                let mut lines = vec![
+                    (tr("Backup created").to_string(), name),
+                    (tr("Folder").into(), folder),
+                    (titles.into(), w.titles.to_string()),
+                    (tr("With reading progress").into(), chapters(w.chapters)),
+                ];
+                if w.left_out > 0 {
+                    let what = tr("Downloads of sites that are not known here, or of titles not in the library");
+                    lines.push((fill("Left out: {}", &[&count(w.left_out, TITLES)]), what.into()));
+                }
+                lines
+            }
+        };
+        self.open_panel(Panel::Report(tr("Backup"), lines));
+    }
+
+    /// Adds what a backup of this app or of Mihon holds.
     pub fn import_backup(&mut self, path: &Path) {
         if self.reader.is_some() {
             self.close_reader();
@@ -2073,43 +2121,87 @@ impl App {
             return self.say(tr("Wait until the library is ready"));
         }
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let lines = match Backup::open(path) {
+        let lines = match backup::open(path) {
             Err(e) => vec![(tr("Nothing was imported").into(), message(&e)), (tr("File").into(), name)],
-            Ok(b) => {
-                let (titles, others) = b.online();
-                let others = others.into_iter().collect::<Vec<_>>().join(", ");
-                let before = self.store.shelf.titles.len();
-                for t in titles {
-                    // Sites with titles in Mihon's library are wanted here too.
-                    self.store.install(t.site, true);
-                    if self.store.shelf.find(t.site, &t.url).is_none() {
-                        self.look.take_if(|l| l.id() == t.id());
-                        self.store.shelf.titles.push(t);
-                    }
-                }
-                let added = self.store.shelf.titles.len() - before;
-                self.store.shelf.save();
-                self.rebuild();
-                let r = backup::import(&b, &self.library, &mut self.store);
-                self.store.save();
-                self.sort();
-                let mut lines = vec![
-                    (tr("Import finished").to_string(), name),
-                    (tr("Titles found in both").into(), fill("{} of {} here", &[&r.titles, &self.kept])),
-                    (tr("Newly marked as read").into(), chapters(r.read)),
-                    (tr("Continue from the saved page").into(), chapters(r.started)),
-                    (tr("New categories").into(), r.categories.to_string()),
-                    (tr("Read in Mihon, but not found here").into(), chapters(r.missing)),
-                ];
-                lines.insert(1, (tr("Online titles added").into(), added.to_string()));
-                if !others.is_empty() {
-                    lines.push((tr("Sources this app does not know").into(), others));
-                }
-                lines
-            }
+            Ok(backup::Either::Own(b)) => self.import_own(&b, name),
+            Ok(backup::Either::Mihon(b)) => self.import_mihon(&b, name),
         };
         self.manga = None;
-        self.open_panel(Panel::Report(lines));
+        self.open_panel(Panel::Report(tr("Restore backup"), lines));
+    }
+
+    fn import_own(&mut self, b: &backup::Own, name: String) -> Vec<(String, String)> {
+        // Sites first: titles need them.
+        for url in b.lists() {
+            if !self.store.repos.contains(&url) {
+                self.store.repos.push(url.clone());
+            } else if !self.store.unread_lists.contains(&url) {
+                // What is known here is at least as new.
+                continue;
+            }
+            match b.sites.get(&url).and_then(|t| Some((t, crate::source::parse_list(t, &url).ok()?))) {
+                Some((text, list)) => {
+                    for info in list {
+                        Site::add(info);
+                    }
+                    self.store.keep_list(&url, Some(text));
+                    self.store.unread_lists.retain(|r| *r != url);
+                }
+                None => self.loader.push(Job::Repo(url)),
+            }
+        }
+        self.store.shelf.revive();
+        let added = self.store.shelf.merge(&b.online);
+        let shelf = &self.store.shelf;
+        self.look.take_if(|l| shelf.titles.iter().any(|t| t.id() == l.id()));
+        self.store.shelf.save();
+        self.rebuild();
+        let r = backup::restore(b, &self.library, &mut self.store);
+        self.store.save();
+        self.dress();
+        self.sort();
+        vec![
+            (tr("Backup restored").into(), name),
+            (tr("Online titles added").into(), added.to_string()),
+            (tr("Newly marked as read").into(), chapters(r.read)),
+            (tr("Continue from the saved page").into(), chapters(r.started)),
+            (tr("New bookmarks").into(), r.bookmarks.to_string()),
+            (tr("New categories").into(), r.categories.to_string()),
+            (tr("Settings").into(), tr("As in the backup").into()),
+        ]
+    }
+
+    fn import_mihon(&mut self, b: &Backup, name: String) -> Vec<(String, String)> {
+        let (titles, others) = b.online();
+        let others = others.into_iter().collect::<Vec<_>>().join(", ");
+        let before = self.store.shelf.titles.len();
+        for t in titles {
+            // Sites with titles in Mihon's library are wanted here too.
+            self.store.install(t.site, true);
+            if self.store.shelf.find(t.site, &t.url).is_none() {
+                self.look.take_if(|l| l.id() == t.id());
+                self.store.shelf.titles.push(t);
+            }
+        }
+        let added = self.store.shelf.titles.len() - before;
+        self.store.shelf.save();
+        self.rebuild();
+        let r = backup::import(b, &self.library, &mut self.store);
+        self.store.save();
+        self.sort();
+        let mut lines = vec![
+            (tr("Import finished").to_string(), name),
+            (tr("Online titles added").into(), added.to_string()),
+            (tr("Titles found in both").into(), fill("{} of {} here", &[&r.titles, &self.kept])),
+            (tr("Newly marked as read").into(), chapters(r.read)),
+            (tr("Continue from the saved page").into(), chapters(r.started)),
+            (tr("New categories").into(), r.categories.to_string()),
+            (tr("Read in Mihon, but not found here").into(), chapters(r.missing)),
+        ];
+        if !others.is_empty() {
+            lines.push((tr("Sources this app does not know").into(), others));
+        }
+        lines
     }
 
     // ---- Text input ----------------------------------------------------
@@ -2740,7 +2832,7 @@ impl App {
             (_, Some(panel), _) => {
                 let (typing, id) = match panel {
                     Panel::Backups(_) => (0, 1),
-                    Panel::Report(_) => (1, 2),
+                    Panel::Report(..) => (1, 2),
                     Panel::Categories(_) => (0, 3),
                     Panel::Name(..) => (1, 4),
                     Panel::Downloads => (0, 5),
@@ -3179,7 +3271,7 @@ impl App {
             }
             Panel::Backups(found) => {
                 if self.desktop {
-                    let detail = tr("A .tachibk file from Mihon, Suwayomi or Aniyomi").into();
+                    let detail = tr("A .rsmanga file, or a .tachibk from Mihon, Suwayomi or Aniyomi").into();
                     rows.push((Lead::Icon(Icon::Folder), tr("Choose a file…").into(), detail, Cmd::PickBackup, vec![]));
                 }
                 let now = unix_now();
@@ -3193,15 +3285,15 @@ impl App {
                     self.empty(p, &[
                         tr("No backups found in your manga"),
                         tr("folder or in Downloads."),
-                        tr("Make one in Mihon: More, Data and storage,"),
-                        tr("Create backup."),
+                        tr("Make one here with Create backup, or in Mihon:"),
+                        tr("More, Data and storage, Create backup."),
                     ]);
                 }
-                tr("Import from Mihon")
+                tr("Restore backup")
             }
-            Panel::Report(lines) => {
+            Panel::Report(title, lines) => {
                 rows.extend(lines.iter().map(|(t, d)| (Lead::None, t.clone(), d.clone(), Cmd::Nothing, vec![])));
-                tr("Import from Mihon")
+                title
             }
             Panel::Categories(doomed) => {
                 rows.push((Lead::Icon(Icon::Add), tr("New category").into(), String::new(), Cmd::NewCategory, vec![]));
@@ -3696,7 +3788,8 @@ impl App {
                 vec![(Icon::Public, tr("Sites and lists of sites").into(), count, None, Cmd::Extensions)]
             }
             Section::Backup => vec![
-                (Icon::Restore, tr("Import from Mihon").into(), tr("Online titles, reading progress and categories").into(), None, Cmd::Backups),
+                (Icon::Storage, tr("Create backup").into(), tr("With everything (.rsmanga), or for Mihon (.tachibk)").into(), None, Cmd::CreateBackup),
+                (Icon::Restore, tr("Restore backup").into(), tr("From RustManga or Mihon. Nothing here is lost.").into(), None, Cmd::Backups),
             ],
             Section::About => vec![
                 (Icon::Info, tr("Version").into(), env!("CARGO_PKG_VERSION").into(), None, Cmd::Nothing),
@@ -4529,7 +4622,7 @@ impl App {
                     "" => fill("from {}", &[&from]),
                     engine => fill("{} site, from {}", &[&engine, &from]),
                 };
-                let detail = p.fonts.fit(&format!("{}  ·  {kind}", site.domain()), 13.0 * dp, room);
+                let detail = p.fonts.fit(&format!("{}  ·  {kind}", crate::web::host(&site.info().home)), 13.0 * dp, room);
                 p.text(&detail, 13.0 * dp, x, y + 48.0 * dp, ink::dim());
                 self.hits.push((Rect::new(l, y, self.w - l, row), Cmd::Install(site), None));
                 let r = Rect::new(self.w - 16.0 * dp - bw, y + 14.0 * dp, bw, 36.0 * dp);
@@ -4671,7 +4764,7 @@ impl App {
                         avatar(p, site, Rect::new(l + 16.0 * dp, y + 12.0 * dp, 40.0 * dp, 40.0 * dp), dp);
                         let x = l + 72.0 * dp;
                         p.text(site.name(), 16.0 * dp, x, y + 29.0 * dp, ink::text());
-                        p.text(site.domain(), 13.0 * dp, x, y + 48.0 * dp, ink::dim());
+                        p.text(crate::web::host(&site.info().home), 13.0 * dp, x, y + 48.0 * dp, ink::dim());
                         p.icon(Icon::Search, self.w - 32.0 * dp, y + row / 2.0, 22.0 * dp, ink::dim());
                         self.hits.push((Rect::new(l, y, self.w - l, row), Cmd::Site(site), None));
                         y += row;

@@ -294,7 +294,15 @@ impl Store {
             }
         }
         let shelf = Shelf::load(file.as_ref().map(|f| f.with_file_name("online.json")));
-        let mut s = Store {
+        let mut s = Store::empty(file, shelf);
+        let text = s.file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
+        s.read(&text);
+        s.unread_lists = s.repos.iter().filter(|r| !lists.contains_key(*r)).cloned().collect();
+        s
+    }
+
+    fn empty(file: Option<PathBuf>, shelf: Shelf) -> Store {
+        Store {
             file,
             shelf,
             chapters: HashMap::new(),
@@ -329,8 +337,12 @@ impl Store {
             language: 0,
             motion: true,
             dirty: false,
-        };
-        let text = s.file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
+        }
+    }
+
+    /// Takes in what `text` wrote.
+    fn read(&mut self, text: &str) {
+        let s = self;
         for line in text.lines() {
             let f: Vec<&str> = line.split('\t').collect();
             match f[..] {
@@ -400,7 +412,7 @@ impl Store {
                 _ => {}
             }
         }
-        s.shown = s.shown.filter(|n| s.categories.contains(n));
+        s.shown = s.shown.take().filter(|n| s.categories.contains(n));
         s.dirty = false;
         // A new start shows no sites until some are added.
         s.fresh = text.trim().is_empty();
@@ -411,8 +423,6 @@ impl Store {
         if s.installed.is_none() && s.fresh {
             s.installed = Some(BTreeSet::new());
         }
-        s.unread_lists = s.repos.iter().filter(|r| !lists.contains_key(*r)).cloned().collect();
-        s
     }
 
     /// Adds a category, unless the name is empty or taken.
@@ -535,7 +545,7 @@ impl Store {
         if self.installed(site) == yes {
             return;
         }
-        let set = self.installed.get_or_insert_with(|| Site::all().into_iter().filter(|s| s.engine().single()).map(|s| s.domain().to_string()).collect());
+        let set = self.installed.get_or_insert_with(old_choice);
         if yes {
             set.insert(site.domain().to_string());
         } else {
@@ -565,6 +575,15 @@ impl Store {
 
     pub fn save(&mut self) {
         let Some(file) = self.file.as_ref().filter(|_| self.dirty) else { return };
+        // Written aside first, so a crash cannot leave a half-written file.
+        let tmp = file.with_extension("tmp");
+        if std::fs::write(&tmp, self.text()).and_then(|_| std::fs::rename(&tmp, file)).is_ok() {
+            self.dirty = false;
+        }
+    }
+
+    /// Everything but the online titles, one thing a line.
+    pub fn text(&self) -> String {
         let mut out = format!("default\t{}\nspreads\t{}\n", self.default_mode.code(), self.default_spread.code());
         out += &format!("shelving\t{}\n", self.shelving.code());
         let plain = |k: &str| !k.contains(['\t', '\n', '\r']);
@@ -617,12 +636,79 @@ impl Store {
         for (k, p) in self.chapters.iter().filter(|(k, _)| plain(k)) {
             out += &format!("ch\t{}\t{}\t{}\t{}\t{k}\n", p.page, p.total, p.read as u8, p.time);
         }
-        // Written aside first, so a crash cannot leave a half-written file.
-        let tmp = file.with_extension("tmp");
-        if std::fs::write(&tmp, out).and_then(|_| std::fs::rename(&tmp, file)).is_ok() {
-            self.dirty = false;
-        }
+        out
     }
+
+    /// What the lists of sites say, by address, as `keep_list` keeps it.
+    pub fn lists(&self) -> HashMap<String, String> {
+        let file = self.file.as_ref().map(|f| f.with_file_name("sites.json"));
+        let text = file.and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
+        serde_json::from_str(&text).unwrap_or_default()
+    }
+
+    /// Adds what a backup's `text` holds, and takes over its settings. Nothing
+    /// is taken away: what is read here stays read. `chapter` and `manga` say
+    /// how things are called here. Lists of sites are left to the caller.
+    pub fn merge(&mut self, text: &str, chapter: &dyn Fn(&str) -> String, manga: &dyn Fn(&str) -> String) -> Merged {
+        let mut other = Store::empty(None, Shelf::default());
+        other.read(text);
+        let mut m = Merged::default();
+        for name in &other.categories {
+            m.categories += usize::from(self.add_category(name));
+        }
+        for (key, new) in &other.chapters {
+            let key = chapter(key);
+            let old = self.progress(&key);
+            let both = Progress {
+                page: old.page.max(new.page),
+                total: if old.total > 0 { old.total } else { new.total },
+                read: old.read || new.read,
+                time: old.time.max(new.time),
+            };
+            m.read += usize::from(both.read && !old.read);
+            m.started += usize::from(!both.read && both.page > old.page);
+            self.set_progress(&key, both);
+        }
+        for key in &other.bookmarks {
+            let key = chapter(key);
+            m.bookmarks += usize::from(!self.bookmarked(&key));
+            self.set_bookmark(&key, true);
+        }
+        for (key, names) in other.members {
+            self.members.entry(manga(&key)).or_default().extend(names);
+        }
+        for (key, mode) in other.modes {
+            self.modes.entry(manga(&key)).or_insert(mode);
+        }
+        for (key, spread) in other.spreads {
+            self.spreads.entry(manga(&key)).or_insert(spread);
+        }
+        if let Some(sites) = other.installed {
+            self.installed.get_or_insert_with(old_choice).extend(sites);
+        }
+        // Not the folder, the queue and the version: those belong to a device.
+        (self.default_mode, self.default_spread) = (other.default_mode, other.default_spread);
+        (self.shelving, self.look, self.chapter_view) = (other.shelving, other.look, other.chapter_view);
+        (self.check_hours, self.fetch_new, self.auto_update) = (other.check_hours, other.fetch_new, other.auto_update);
+        (self.delete_after, self.ahead) = (other.delete_after, other.ahead);
+        (self.theme, self.language, self.motion) = (other.theme, other.language, other.motion);
+        self.dirty = true;
+        m
+    }
+}
+
+/// The sites shown until the user picks, see `Store::installed`.
+fn old_choice() -> BTreeSet<String> {
+    Site::all().into_iter().filter(|s| s.engine().single()).map(|s| s.domain().to_string()).collect()
+}
+
+/// What `Store::merge` has added.
+#[derive(Default, Debug, PartialEq)]
+pub struct Merged {
+    pub read: usize,
+    pub started: usize,
+    pub bookmarks: usize,
+    pub categories: usize,
 }
 
 /// One line without surrounding or repeated spaces, as the file needs it.

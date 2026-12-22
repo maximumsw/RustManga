@@ -766,6 +766,116 @@ fn backups_bring_online_titles() {
     assert!(!state.contains("titles/7/20"), "{state}");
 }
 
+/// The library, progress and settings that the backup tests save.
+fn lived_in(t: &Temp) -> Driver {
+    let zenko = zenko();
+    let mut d = Driver::online(t, FakeWeb::default());
+    d.app.import_backup(&write_backup(t));
+    d.settle();
+    d.app.back();
+    let web = t.0.join("web.tachibk");
+    let one = |url: &str, name: &str, read: u64, order: u64| bytes(16, &[text(1, url), text(2, name), num(4, read), num(10, order)].concat());
+    let title = [
+        num(1, zenko.mihon_id()),
+        text(2, "/titles/7"),
+        text(3, "Гамма"),
+        num(17, 1),
+        one("/titles/7/20", "Том 1 Розділ 2", 0, 0),
+        one("/titles/7/10", "Том 1 Розділ 1", 1, 1),
+    ];
+    let data = [bytes(1, &title.concat()), bytes(2, &[text(1, "Улюблене"), num(2, 1)].concat()), bytes(101, &[text(1, "Zenko"), num(2, zenko.mihon_id())].concat())];
+    fs::write(&web, data.concat()).unwrap();
+    d.app.import_backup(&web);
+    d.settle();
+    fs::remove_file(web).unwrap();
+    d.app.back();
+    d
+}
+
+fn progress_lines(state: &str) -> Vec<String> {
+    let kept = |l: &&str| ["ch\t", "in\t", "bm\t", "category\t", "mode\t"].iter().any(|k| l.starts_with(k));
+    let mut lines: Vec<String> = state.lines().filter(kept).map(str::to_string).collect();
+    lines.sort();
+    lines
+}
+
+#[test]
+fn own_backup_restores_everything() {
+    let t = fixture("own-backup");
+    let mut d = lived_in(&t);
+    let before = listing(&t.0.join("MANGA"));
+    d.press("Tab(More)");
+    d.press("Settings");
+    d.press("Section(Backup)");
+    d.press("CreateBackup");
+    d.press("Export(Own)");
+    let made: Vec<PathBuf> = fs::read_dir(t.0.join("own/backups")).unwrap().map(|f| f.unwrap().path()).collect();
+    assert_eq!(made.len(), 1, "{made:?}");
+    assert_eq!(made[0].extension().unwrap(), "rsmanga");
+    assert_eq!(listing(&t.0.join("MANGA")), before, "the manga folder is left alone");
+    let old = d.state(&t);
+    assert!(progress_lines(&old).len() > 4, "{old}");
+    drop(d);
+
+    // A new start with nothing stored.
+    fs::remove_dir_all(t.0.join("private")).unwrap();
+    let mut d = Driver::new(&t);
+    assert!(!d.state(&t).contains("titles/7"));
+    d.press("Tab(More)");
+    d.press("Settings");
+    d.press("Section(Backup)");
+    d.press("Backups");
+    d.press("Import(0)");
+    let new = d.state(&t);
+    assert_eq!(progress_lines(&new), progress_lines(&old));
+    assert!(fs::read_to_string(t.0.join("private/online.json")).unwrap().contains("Гамма"));
+    // Once more changes nothing.
+    d.app.import_backup(&made[0]);
+    d.settle();
+    assert_eq!(progress_lines(&d.state(&t)), progress_lines(&old));
+
+    // Cut short, or from a later version: refused, and nothing changes.
+    let whole = fs::read(&made[0]).unwrap();
+    let bad = t.0.join("bad.rsmanga");
+    for data in [&whole[..whole.len() / 2], &b"{\"rustmanga\":999,\"state\":\"\"}"[..], b"{\"rustmanga\":1}", b"", b"{}"] {
+        fs::write(&bad, data).unwrap();
+        assert!(backup::open(&bad).is_err());
+        d.app.import_backup(&bad);
+        d.settle();
+        assert_eq!(progress_lines(&d.state(&t)), progress_lines(&old));
+    }
+}
+
+#[test]
+fn backup_for_mihon_reads_back() {
+    let t = fixture("mihon-backup");
+    let mut d = lived_in(&t);
+    d.press("Tab(More)");
+    d.press("Settings");
+    d.press("Section(Backup)");
+    d.press("CreateBackup");
+    d.press("Export(Mihon)");
+    let old = d.state(&t);
+    let made = fs::read_dir(t.0.join("own/backups")).unwrap().next().unwrap().unwrap().path();
+    assert_eq!(made.extension().unwrap(), "tachibk");
+    let b = Backup::open(&made).unwrap();
+    let (titles, others) = b.online();
+    assert_eq!((titles.len(), others.len()), (1, 0));
+    assert_eq!(titles[0].name, "Гамма");
+    assert_eq!(titles[0].chapters[0].name, "Том 1 Розділ 1", "oldest first");
+    drop(d);
+
+    fs::remove_dir_all(t.0.join("private")).unwrap();
+    let mut d = Driver::new(&t);
+    d.app.import_backup(&made);
+    d.settle();
+    let new = d.state(&t);
+    let online = |s: &str| progress_lines(s).into_iter().filter(|l| l.contains("online:")).collect::<Vec<_>>();
+    assert!(!online(&old).is_empty());
+    assert_eq!(online(&new), online(&old));
+    assert!(new.contains("category\tУлюблене"));
+}
+
 #[test]
 fn updates_and_the_download_queue() {
     let t = fixture("updates");

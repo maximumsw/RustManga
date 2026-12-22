@@ -21,7 +21,8 @@ and is being extended in stages; it is not a full port.
   keeping the screen on, and on Android the volume keys
 - Two pages side by side in wide windows, with wide pages and covers alone
 - Search by title and source, and categories with a fixed order
-- Imports reading progress, categories and reading modes from Mihon backups
+- Backups: its own (`.rsmanga`), with everything, and ones for Mihon
+  (`.tachibk`); both kinds can be restored
 - Progress, history and read marks, stored only in the app's private folder
 - Reads, searches and downloads from online sites. No site comes with the
   app: sites come from lists of sites, which are not part of this project and
@@ -111,25 +112,44 @@ long press on the field, or its paste button. A list is a JSON file like this:
        "engine": "mangathemesia", "path": "comics"}
     ]}
 
-`engine` is `madara`, `mangathemesia`, `iken` or `keyoapp` (its second
-version, with addresses like `/title-name` instead of `/series/…`); `path` is
+`engine` is `madara`, `mangathemesia`, `iken`, `keyoapp` (its second
+version, with addresses like `/title-name` instead of `/series/…`) or `grouple`
+(ReadManga and its sister sites); `path` is
 the folder that Madara and MangaThemesia sites keep their titles in, `manga`
 when left out. A few engines read one site each; for those, `urls` gives the
 site's other addresses (such as `{"api": "https://api.site.example"}`), and
 `pause` the seconds to wait between requests if the site asks for more than
 usual. `lang` is a language code, as Mihon gives
-it, and `name` should be the one Mihon uses, so that backups find the site.
+it, and `name` should be the one Mihon uses, so that backups find the site;
+`id` is the number of its Mihon extension, needed only where it does not follow
+from the name.
 Only descriptions of sites are downloaded, never code. Sites behind Cloudflare's
 check, or with images in AVIF, cannot be read yet.
 
-## Importing from Mihon
+## Backups
 
-Open More, Settings, Data and storage, Import from Mihon, and pick a `.tachibk` file. Backups in the manga
+More, Settings, Data and storage, "Create backup" makes one of two kinds:
+
+- `.rsmanga`, the app's own: online titles, progress, bookmarks, categories,
+  reading modes, lists of sites and all settings. It is gzipped JSON
+- `.tachibk`, for Mihon: titles, chapters, progress, bookmarks, history,
+  categories and reading modes. Online titles need the site's extension in
+  Mihon, local ones the same folders in Mihon's `local`. Downloads of sites the
+  app does not know are left out, and it says how many
+
+On Android they go to `RustManga/backups` in the phone's storage; on a computer
+the app asks where. The files of the manga themselves are not in a backup.
+Neither are the manga folder and the download queue, which belong to a device.
+
+"Restore backup" takes both kinds. Backups in `RustManga/backups`, the manga
 folder and in Downloads are listed; on a computer, any file can be chosen or
 dropped into the window. Backups made by Suwayomi and Aniyomi also work.
 
-Importing only adds: chapters already read stay read, and the later page wins.
-It can be repeated at any time. Chapters are matched by the address hash in the
+Restoring only adds: chapters already read stay read, and the later page wins.
+It can be repeated at any time. Only the settings of an `.rsmanga` replace those
+here. Local titles are found again even if the manga folder is elsewhere now.
+
+For backups of Mihon, chapters are matched by the address hash in the
 names of Mihon's downloads, then by name, then by number. Titles from the sites
 the app knows are added with their chapter lists and progress, and their sites
 are added to Browse; of other sources, only chapters whose files are in the

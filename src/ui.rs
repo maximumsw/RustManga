@@ -371,7 +371,7 @@ fn perform(android: &AndroidApp, app: &mut App) {
             }
             // Android finds the library and the backups by itself; an
             // update installs as a new start.
-            Action::ChooseFolder | Action::ChooseBackup | Action::Restart => {}
+            Action::ChooseFolder | Action::ChooseBackup | Action::SaveBackup(_) | Action::Restart => {}
             Action::KeepScreenOn(on) => {
                 let flag = WindowManagerFlags::KEEP_SCREEN_ON;
                 let none = WindowManagerFlags::empty();

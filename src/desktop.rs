@@ -2,6 +2,7 @@
 
 use crate::app::{Action, App, Key, Phase, Touch};
 use crate::lang::tr;
+use crate::backup::{self, Kind};
 use crate::library::Root;
 use crate::loader::{Loader, Places};
 use crate::store::Store;
@@ -9,7 +10,7 @@ use crate::web::Internet;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
@@ -23,6 +24,7 @@ enum Wake {
     Cancelled,
     Folder(PathBuf),
     Backup(PathBuf),
+    Save(Kind, PathBuf),
 }
 
 struct Screen {
@@ -179,21 +181,46 @@ impl Desktop {
     }
 
     fn choose(&mut self, backup: bool) {
-        if std::mem::replace(&mut self.choosing, true) {
-            return;
-        }
         let proxy = self.proxy.clone();
-        let (title, kinds) = if backup { (tr("Choose a Mihon backup"), tr("Backups")) } else { (tr("Choose your manga folder"), "") };
+        let (title, kinds) = if backup { (tr("Choose a backup"), tr("Backups")) } else { (tr("Choose your manga folder"), "") };
         let pick = move || {
             let dialog = rfd::FileDialog::new();
             let choice = if backup {
-                let dialog = dialog.set_title(title).add_filter(kinds, &["tachibk", "gz"]);
+                let dialog = dialog.set_title(title).add_filter(kinds, &["rsmanga", "tachibk", "gz"]);
                 dialog.pick_file().map(Wake::Backup)
             } else {
                 dialog.set_title(title).pick_folder().map(Wake::Folder)
             };
             let _ = proxy.send_event(choice.unwrap_or(Wake::Cancelled));
         };
+        self.ask(pick);
+    }
+
+    /// Asks where to save a backup.
+    fn save(&mut self, kind: Kind) {
+        let proxy = self.proxy.clone();
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let name = backup::file_name(kind, now);
+        let (title, kinds) = (tr("Save the backup"), tr("Backups"));
+        self.ask(move || {
+            let dialog = rfd::FileDialog::new().set_title(title).set_file_name(name);
+            let choice = dialog.add_filter(kinds, &[kind.extension()]).save_file().map(|f| {
+                if f.extension().is_some_and(|e| e.eq_ignore_ascii_case(kind.extension())) {
+                    return Wake::Save(kind, f);
+                }
+                // The dialog has not asked about a file with this name.
+                let name = format!("{}.{}", f.file_name().unwrap_or_default().to_string_lossy(), kind.extension());
+                Wake::Save(kind, backup::free_path(f.parent().unwrap_or(&f), &name))
+            });
+            let _ = proxy.send_event(choice.unwrap_or(Wake::Cancelled));
+        });
+    }
+
+    /// Shows a dialog, one at a time.
+    fn ask(&mut self, pick: impl FnOnce() + Send + 'static) {
+        if std::mem::replace(&mut self.choosing, true) {
+            return;
+        }
         // macOS only allows dialogs on the main thread; elsewhere a thread
         // keeps the window responsive.
         if cfg!(target_os = "macos") {
@@ -211,6 +238,7 @@ impl Desktop {
             match action {
                 Action::ChooseFolder => self.choose(false),
                 Action::ChooseBackup => self.choose(true),
+                Action::SaveBackup(kind) => self.save(kind),
                 Action::Restart => restart(),
                 Action::Open(url) => open(&url),
                 Action::Paste => self.paste(),
@@ -349,6 +377,10 @@ impl ApplicationHandler<Wake> for Desktop {
             Wake::Folder(f) => {
                 self.choosing = false;
                 self.app.set_folder(f);
+            }
+            Wake::Save(kind, f) => {
+                self.choosing = false;
+                self.app.export_backup(&f, kind);
             }
             Wake::Backup(f) => {
                 self.choosing = false;
