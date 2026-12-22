@@ -2,7 +2,7 @@
 
 use crate::library::Page;
 use crate::loader::{Job, Loader, PageImage, PageJob};
-use crate::paint::{Painter, Rect, DIM};
+use crate::paint::{Painter, Rect};
 use crate::store::{Mode, Spread};
 use std::collections::{HashMap, HashSet};
 
@@ -424,7 +424,7 @@ impl Reader {
         }
     }
 
-    fn draw_page(&self, p: &mut Painter, i: usize, r: Rect, size: f32) {
+    fn draw_page(&self, p: &mut Painter, i: usize, r: Rect, size: f32, ink: u32) {
         let centre = Rect::new(r.x, r.y + r.h / 2.0 - size, r.w, size * 2.0);
         match self.slots.get(&i) {
             Some(Slot::Ready(img)) => {
@@ -436,13 +436,14 @@ impl Reader {
                 };
                 p.image(best, r);
             }
-            Some(Slot::Failed(e)) => p.centered(&format!("Page {}: {e}", i + 1), size, centre, DIM),
-            _ => p.centered("Loading…", size, centre, DIM),
+            Some(Slot::Failed(e)) => p.centered(&format!("Page {}: {e}", i + 1), size, centre, ink),
+            _ => p.centered("Loading…", size, centre, ink),
         }
     }
 
-    /// Draws the pages. Returns where the end-of-chapter screen is, if visible.
-    pub fn draw(&self, p: &mut Painter, text: f32) -> Option<Rect> {
+    /// Draws the pages, with messages of size `text` in the colour `ink`.
+    /// Returns where the end-of-chapter screen is, if visible.
+    pub fn draw(&self, p: &mut Painter, text: f32, ink: u32) -> Option<Rect> {
         let (w, h) = self.view;
         let n = self.pages.len();
         if self.strip() {
@@ -452,7 +453,7 @@ impl Reader {
                     return Some(Rect::new(0.0, y, w, h));
                 }
                 let ph = self.height(i);
-                self.draw_page(p, i, Rect::new((w - self.column) / 2.0, y, self.column, ph - self.gap), text);
+                self.draw_page(p, i, Rect::new((w - self.column) / 2.0, y, self.column, ph - self.gap), text, ink);
                 y += ph;
                 i += 1;
             }
@@ -480,7 +481,7 @@ impl Reader {
             for &i in &order[..if a == b { 1 } else { 2 }] {
                 let (iw, ih) = self.page_size(i);
                 let r = Rect::new(left, (h - ih * z) / 2.0 + pan.1, iw * z, ih * z);
-                self.draw_page(p, i, r, text);
+                self.draw_page(p, i, r, text, ink);
                 left += r.w;
             }
         }

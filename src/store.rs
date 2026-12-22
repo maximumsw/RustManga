@@ -273,6 +273,12 @@ pub struct Store {
     bookmarks: BTreeSet<String>,
     /// Chapters shown on a manga's page: `UNREAD`, `SAVED`, `MARKED` and `OLDEST_FIRST`.
     pub chapter_view: u8,
+    /// 0 as the system, 1 light, 2 dark, 3 black.
+    pub theme: u8,
+    /// 0 as the system, 1 English, 2 Ukrainian.
+    pub language: u8,
+    /// Whether screens and switches move.
+    pub motion: bool,
     dirty: bool,
 }
 
@@ -319,6 +325,9 @@ impl Store {
             ahead: 0,
             bookmarks: BTreeSet::new(),
             chapter_view: 0,
+            theme: 0,
+            language: 0,
+            motion: true,
             dirty: false,
         };
         let text = s.file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
@@ -339,6 +348,9 @@ impl Store {
                 ["paused", v] => s.paused = v == "1",
                 ["seen", v] => s.seen = v.parse().unwrap_or(0),
                 ["version", v] => s.version = v.into(),
+                ["theme", v] => s.theme = v.parse().unwrap_or(0),
+                ["language", v] => s.language = v.parse().unwrap_or(0),
+                ["motion", v] => s.motion = v == "1",
                 ["autoupdate", v] => s.auto_update = v == "1",
                 ["updatechecked", v] => s.update_checked = v.parse().unwrap_or(0),
                 ["sites", picked] => {
@@ -392,6 +404,10 @@ impl Store {
         s.dirty = false;
         // A new start shows no sites until some are added.
         s.fresh = text.trim().is_empty();
+        if !s.fresh && !text.lines().any(|l| l.starts_with("theme\t")) {
+            // Before 0.13 the app was always dark, and stays so until told.
+            s.theme = 2;
+        }
         if s.installed.is_none() && s.fresh {
             s.installed = Some(BTreeSet::new());
         }
@@ -567,6 +583,7 @@ impl Store {
             out += &format!("version\t{}\n", self.version);
         }
         out += &format!("autoupdate\t{}\nupdatechecked\t{}\n", self.auto_update as u8, self.update_checked);
+        out += &format!("theme\t{}\nlanguage\t{}\nmotion\t{}\n", self.theme, self.language, self.motion as u8);
         out += &format!("look\t{}\n", self.look.code());
         out += &format!("delafter\t{}\nahead\t{}\nchview\t{}\n", self.delete_after, self.ahead, self.chapter_view);
         for k in self.bookmarks.iter().filter(|k| plain(k)) {

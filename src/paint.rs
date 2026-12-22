@@ -493,32 +493,203 @@ pub const fn hex(v: u32) -> u32 {
     0xff00_0000 | (v >> 16 & 255) | (v & 0xff00) | (v & 255) << 16
 }
 
-// Mihon's default dark theme (Material 3).
-pub const BG: u32 = hex(0x1b1b1f);
-/// Surface containers: navigation, cards, then fields and keys.
-pub const BAR: u32 = hex(0x211f26);
-pub const CARD: u32 = hex(0x292730);
-pub const HIGH: u32 = hex(0x302e38);
-pub const TEXT: u32 = hex(0xe3e2e6);
-pub const DIM: u32 = hex(0xc5c6d0);
-pub const FAINT: u32 = hex(0x8f9099);
-/// Read chapters: the text colour at 38 %.
-pub const READ: u32 = hex(0x66666b);
-pub const LINE: u32 = hex(0x44464f);
-pub const PRIMARY: u32 = hex(0xb0c6ff);
-pub const ON_PRIMARY: u32 = hex(0x002d6e);
-pub const PRIMARY_BOX: u32 = hex(0x00429b);
-pub const ON_PRIMARY_BOX: u32 = hex(0xd9e2ff);
-pub const TERTIARY: u32 = hex(0x7adc77);
-pub const ON_TERTIARY: u32 = hex(0x003909);
-pub const ERROR: u32 = hex(0xffb4ab);
 pub const BLACK: u32 = 0xff00_0000;
 pub const WHITE: u32 = 0xffff_ffff;
-pub const SHADOW: u32 = hex(0x121215);
+
+/// The colours in use, after Mihon's default theme (Material 3).
+pub mod ink {
+    use super::hex;
+    use std::cell::Cell;
+
+    pub struct Colours {
+        pub bg: u32,
+        /// Surface containers: navigation, cards, then fields and keys.
+        pub bar: u32,
+        pub card: u32,
+        pub high: u32,
+        pub text: u32,
+        pub dim: u32,
+        pub faint: u32,
+        /// Read chapters: the text colour at 38 %.
+        pub read: u32,
+        pub line: u32,
+        pub primary: u32,
+        pub on_primary: u32,
+        pub primary_box: u32,
+        pub on_primary_box: u32,
+        pub tertiary: u32,
+        pub on_tertiary: u32,
+        pub error: u32,
+        pub on_error: u32,
+        pub shadow: u32,
+    }
+
+    pub static DARK: Colours = Colours {
+        bg: hex(0x1b1b1f),
+        bar: hex(0x211f26),
+        card: hex(0x292730),
+        high: hex(0x302e38),
+        text: hex(0xe3e2e6),
+        dim: hex(0xc5c6d0),
+        faint: hex(0x8f9099),
+        read: hex(0x66666b),
+        line: hex(0x44464f),
+        primary: hex(0xb0c6ff),
+        on_primary: hex(0x002d6e),
+        primary_box: hex(0x00429b),
+        on_primary_box: hex(0xd9e2ff),
+        tertiary: hex(0x7adc77),
+        on_tertiary: hex(0x003909),
+        error: hex(0xffb4ab),
+        on_error: hex(0x690005),
+        shadow: hex(0x121215),
+    };
+
+    pub static LIGHT: Colours = Colours {
+        bg: hex(0xfefbff),
+        bar: hex(0xf3eff7),
+        card: hex(0xece8f1),
+        high: hex(0xe2dfe9),
+        text: hex(0x1b1b1f),
+        dim: hex(0x44464f),
+        faint: hex(0x757780),
+        read: hex(0xa4a3a8),
+        line: hex(0xc5c6d0),
+        primary: hex(0x0058ca),
+        on_primary: hex(0xffffff),
+        primary_box: hex(0xd9e2ff),
+        on_primary_box: hex(0x001945),
+        tertiary: hex(0x006e1b),
+        on_tertiary: hex(0xffffff),
+        error: hex(0xba1a1a),
+        on_error: hex(0xffffff),
+        shadow: hex(0xcfccd6),
+    };
+
+    /// Dark with a black background, for OLED screens.
+    pub static PURE: Colours = Colours {
+        bg: hex(0x000000),
+        bar: hex(0x0c0c0f),
+        card: hex(0x16161a),
+        high: hex(0x222227),
+        text: hex(0xe3e2e6),
+        dim: hex(0xc5c6d0),
+        faint: hex(0x8f9099),
+        read: hex(0x66666b),
+        line: hex(0x34353c),
+        primary: hex(0xb0c6ff),
+        on_primary: hex(0x002d6e),
+        primary_box: hex(0x00429b),
+        on_primary_box: hex(0xd9e2ff),
+        tertiary: hex(0x7adc77),
+        on_tertiary: hex(0x003909),
+        error: hex(0xffb4ab),
+        on_error: hex(0x690005),
+        shadow: hex(0x000000),
+    };
+
+    // Only the thread that draws needs it.
+    thread_local! {
+        static THEME: Cell<u8> = const { Cell::new(0) };
+    }
+
+    /// 0 dark, 1 light, 2 black.
+    pub fn choose(theme: u8) {
+        THEME.set(theme);
+    }
+
+    pub fn now() -> &'static Colours {
+        match THEME.get() {
+            1 => &LIGHT,
+            2 => &PURE,
+            _ => &DARK,
+        }
+    }
+
+    /// Colours for text on a reader's background, whatever the theme.
+    pub fn on_paper(white: bool) -> &'static Colours {
+        if white { &LIGHT } else { &DARK }
+    }
+
+    pub fn bg() -> u32 {
+        now().bg
+    }
+
+    pub fn bar() -> u32 {
+        now().bar
+    }
+
+    pub fn card() -> u32 {
+        now().card
+    }
+
+    pub fn high() -> u32 {
+        now().high
+    }
+
+    pub fn text() -> u32 {
+        now().text
+    }
+
+    pub fn dim() -> u32 {
+        now().dim
+    }
+
+    pub fn faint() -> u32 {
+        now().faint
+    }
+
+    pub fn read() -> u32 {
+        now().read
+    }
+
+    pub fn line() -> u32 {
+        now().line
+    }
+
+    pub fn primary() -> u32 {
+        now().primary
+    }
+
+    pub fn on_primary() -> u32 {
+        now().on_primary
+    }
+
+    pub fn primary_box() -> u32 {
+        now().primary_box
+    }
+
+    pub fn on_primary_box() -> u32 {
+        now().on_primary_box
+    }
+
+    pub fn tertiary() -> u32 {
+        now().tertiary
+    }
+
+    pub fn on_tertiary() -> u32 {
+        now().on_tertiary
+    }
+
+    pub fn error() -> u32 {
+        now().error
+    }
+
+    pub fn on_error() -> u32 {
+        now().on_error
+    }
+
+    pub fn shadow() -> u32 {
+        now().shadow
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TEXT: u32 = hex(0xe3e2e6);
+    const BG: u32 = hex(0x1b1b1f);
 
     #[test]
     fn images_clip_at_every_edge() {

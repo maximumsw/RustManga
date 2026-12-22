@@ -586,12 +586,15 @@ fn import_search_and_categories() {
 
     // More, Import from Mihon, the only backup found.
     d.press("Tab(More)");
+    d.press("Settings");
+    d.press("Section(Backup)");
     d.press("Backups");
     d.press("Import(0)");
     let state = d.state(&t);
     assert!(state.contains("category\tУлюблене\n") && state.contains("in\tУлюблене\t"), "{state}");
     assert!(state.contains("ch\t2\t0\t0\t1700000000\t"), "{state}");
-    assert!(d.app.back());
+    // Back goes through the settings one by one.
+    assert!(d.app.back() && d.app.back() && d.app.back());
     d.settle();
 
     // A new category, typed on the phone's keyboard: first key of row two.
@@ -783,10 +786,10 @@ fn updates_and_the_download_queue() {
 
     // New chapters are downloaded as they are found, if the user wants.
     d.press("Tab(More)");
-    d.app.key(Key::End);
-    d.press("DownloadSettings");
+    d.press("Settings");
+    d.press("Section(Downloads)");
     d.press("FetchNew");
-    assert!(d.app.back());
+    assert!(d.app.back() && d.app.back());
     web.more.store(true, Ordering::Relaxed);
     d.press("Tab(Updates)");
     d.press("Rescan");
@@ -854,13 +857,13 @@ fn chapter_menus_and_downloads() {
     // Delete the last read chapter, and download two ahead.
     assert!(d.app.back() && d.app.back() && d.app.back());
     d.press("Tab(More)");
-    d.app.key(Key::End);
-    d.press("DownloadSettings");
+    d.press("Settings");
+    d.press("Section(Downloads)");
     d.press("DeleteAfter");
     d.press("Ahead");
     let state = d.state(&t);
     assert!(state.contains("delafter\t1\n") && state.contains("ahead\t2\n"), "{state}");
-    assert!(d.app.back());
+    assert!(d.app.back() && d.app.back());
     d.press("Tab(Library)");
     d.press_like(|c| c.starts_with("Open("));
     d.read_row(2);
@@ -1019,7 +1022,7 @@ fn news_once_after_an_update() {
     assert!(!news(&mut d));
     // All the changes, from More.
     d.press("Tab(More)");
-    d.app.key(Key::End);
+    d.press("Section(About)");
     d.press("Changes");
     d.app.render();
     assert!(d.app.targets().iter().any(|t| t.0 == "Back"));
@@ -1066,8 +1069,8 @@ fn reader_settings() {
     // The same settings in More, kept after a restart.
     let mut d = Driver::new(&t);
     d.press("Tab(More)");
-    d.app.key(Key::End);
-    d.press("ReaderSettings");
+    d.press("Settings");
+    d.press("Section(Reader)");
     d.press("Background");
     assert!(d.state(&t).contains("look\t1 1 0 10 1 1 2 2 0\n"), "{}", d.state(&t));
 }
@@ -1100,7 +1103,6 @@ fn app_updates() {
     }
     // Offered again from More; Back closes it.
     d.press("Tab(More)");
-    d.app.key(Key::End);
     d.press("Updates");
     assert!(offered(&mut d));
     assert!(d.app.back());
@@ -1110,7 +1112,8 @@ fn app_updates() {
     d.settle();
     assert!(!offered(&mut d));
     // The look at each start can be turned off.
-    d.app.key(Key::End);
+    d.press("Settings");
+    d.press("Section(General)");
     d.press("AutoUpdate");
     d.app.save();
     let state = fs::read_to_string(t.0.join("private/state.tsv")).unwrap();
@@ -1163,4 +1166,35 @@ fn library_sheet() {
     d.app.save();
     let state = fs::read_to_string(t.0.join("private/state.tsv")).unwrap();
     assert!(state.contains("shelving\t16 0 0 2 0 55\n"), "{state}");
+}
+
+#[test]
+fn settings_and_themes() {
+    let t = fixture("themes");
+    let mut d = Driver::new(&t);
+    let corner = |d: &mut Driver| d.app.render()[0];
+    let dark = corner(&mut d);
+    // A new start follows the system.
+    d.app.set_system(true, "en-GB");
+    let light = corner(&mut d);
+    assert_ne!(dark, light);
+    d.press("Tab(More)");
+    d.press("Settings");
+    for section in ["General", "Appearance", "Library", "Reader", "Downloads", "Sites", "Backup", "About"] {
+        d.press(&format!("Section({section})"));
+        d.app.render();
+        assert!(d.app.back(), "{section}");
+        d.settle();
+    }
+    d.press("Section(Appearance)");
+    d.press("Themes");
+    d.press("Theme(3)");
+    assert_eq!(corner(&mut d), 0xff00_0000);
+    d.press("Themes");
+    d.press("Theme(2)");
+    assert_eq!(corner(&mut d), dark);
+    assert!(d.state(&t).contains("theme\t2\n"), "{}", d.state(&t));
+    let mut d = Driver::new(&t);
+    d.app.set_system(true, "en-GB");
+    assert_eq!(corner(&mut d), dark, "kept after a restart");
 }

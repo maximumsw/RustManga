@@ -121,7 +121,14 @@ enum Cmd {
     ChapterView,
     /// Turns one of the `crate::store::UNREAD`… bits on or off.
     ChapterFilter(u8),
-    DownloadSettings,
+    Settings,
+    Section(Section),
+    /// Shows the themes to choose from, and takes one.
+    Themes,
+    Theme(u8),
+    Languages,
+    Language(u8),
+    Motion,
     DeleteAfter,
     Ahead,
     /// Closes the menu that is open.
@@ -187,12 +194,12 @@ fn engine_name(site: Site) -> &'static str {
 fn switch(p: &mut Painter, right: f32, cy: f32, on: bool, dp: f32) {
     let track = Rect::new(right - 52.0 * dp, cy - 16.0 * dp, 52.0 * dp, 32.0 * dp);
     if on {
-        p.round_rect(track, 16.0 * dp, PRIMARY);
-        p.circle(track.x + track.w - 16.0 * dp, cy, 12.0 * dp, ON_PRIMARY);
+        p.round_rect(track, 16.0 * dp, ink::primary());
+        p.circle(track.x + track.w - 16.0 * dp, cy, 12.0 * dp, ink::on_primary());
     } else {
-        p.round_rect(track, 16.0 * dp, FAINT);
-        p.round_rect(track.inset(2.0 * dp), 14.0 * dp, HIGH);
-        p.circle(track.x + 16.0 * dp, cy, 8.0 * dp, FAINT);
+        p.round_rect(track, 16.0 * dp, ink::faint());
+        p.round_rect(track.inset(2.0 * dp), 14.0 * dp, ink::high());
+        p.circle(track.x + 16.0 * dp, cy, 8.0 * dp, ink::faint());
     }
 }
 
@@ -201,12 +208,12 @@ fn avatar(p: &mut Painter, site: Site, a: Rect, dp: f32) {
     p.round_rect(a, 10.0 * dp, TONES[site.index() % TONES.len()]);
     let letter: String = site.name().chars().take(1).collect();
     p.fonts.bold = true;
-    p.centered(&letter, 18.0 * dp, a, ON_PRIMARY_BOX);
+    p.centered(&letter, 18.0 * dp, a, hex(0xd9e2ff));
     p.fonts.bold = false;
 }
 
 /// Colours of the letters that stand for sites.
-const TONES: [u32; 4] = [PRIMARY_BOX, hex(0x005312), hex(0x4f378b), hex(0x6d3a00)];
+const TONES: [u32; 4] = [hex(0x00429b), hex(0x005312), hex(0x4f378b), hex(0x6d3a00)];
 
 /// Pages opened on top of a tab or a manga.
 enum Panel {
@@ -222,11 +229,44 @@ enum Panel {
     Extensions,
     /// Address of a list of sites being typed.
     Repo(String),
-    Look,
-    DownloadSettings,
+    /// The list of settings, and the settings of one kind.
+    Settings,
+    Section(Section),
     /// What changed, by version, newest first.
     News(News, Vec<(String, Vec<String>)>),
 }
+
+/// Kinds of settings, as Mihon groups them.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Section {
+    General,
+    Appearance,
+    Library,
+    Reader,
+    Downloads,
+    Sites,
+    Backup,
+    About,
+}
+
+const SECTIONS: [(Section, Icon, &str, &str); 8] = [
+    (Section::General, Icon::Settings, "General", "Language, app updates"),
+    (Section::Appearance, Icon::Palette, "Appearance", "Theme, animations"),
+    (Section::Library, Icon::Library, "Library", "Folder, categories, new chapters"),
+    (Section::Reader, Icon::ReaderMode, "Reader", "Reading mode, background, taps, brightness"),
+    (Section::Downloads, Icon::Download, "Downloads", "Automatic download, deleting after reading"),
+    (Section::Sites, Icon::Browse, "Browse", "Sites and lists of sites"),
+    (Section::Backup, Icon::Restore, "Data and storage", "Import from Mihon"),
+    (Section::About, Icon::Info, "About", "Version, changes, licence"),
+];
+
+const KEYS: [(&str, &str); 3] = [
+    ("Arrows or Space", "Turn pages"),
+    ("M, V, D", "Menu, reading mode, two pages"),
+    ("Ctrl+F, F11, Esc", "Search, full screen, back"),
+];
+
+const THEMES: [&str; 4] = ["As the system", "Light", "Dark", "Black (AMOLED)"];
 
 /// Where getting a new version of the app stands.
 #[derive(Clone, PartialEq, Debug)]
@@ -442,6 +482,10 @@ pub struct App {
     manga: Option<usize>,
     reader: Option<Reader>,
     panel: Option<Panel>,
+    /// Settings to go back to from the panel, and where they were scrolled.
+    under: Vec<(Panel, f32)>,
+    /// The system's theme, and its language as a number of `Store::language`.
+    system: (bool, u8),
     search: Option<String>,
     /// Whether the on-screen keyboard is up, and in which alphabet.
     keyboard: bool,
@@ -547,6 +591,8 @@ impl App {
             manga: None,
             reader: None,
             panel: None,
+            under: Vec::new(),
+            system: (false, 1),
             search: None,
             keyboard: false,
             cyrillic: false,
@@ -613,6 +659,7 @@ impl App {
             top: 0.0,
             bottom: 0.0,
         };
+        app.dress();
         app.set_permitted(permitted);
         // Once after an update or the first start, as Mihon does.
         let now = env!("CARGO_PKG_VERSION");
@@ -631,6 +678,22 @@ impl App {
             app.loader.push(Job::Repo(url));
         }
         app
+    }
+
+    /// Tells whether the system is light, and its language, such as "uk-UA".
+    pub fn set_system(&mut self, light: bool, language: &str) {
+        self.system = (light, if language.to_lowercase().starts_with("uk") { 2 } else { 1 });
+        self.dress();
+    }
+
+    /// Takes up the chosen theme and language.
+    fn dress(&mut self) {
+        ink::choose(match self.store.theme {
+            0 => self.system.0 as u8,
+            1 => 1,
+            3 => 2,
+            _ => 0,
+        });
     }
 
     /// Sizes in pixels; `dp` is the density factor.
@@ -901,6 +964,7 @@ impl App {
         self.manga = open.and_then(find);
         if was_open && self.manga.is_none() {
             self.panel = None;
+            self.under.clear();
         }
         if let Some(r) = &mut self.reader {
             let place = reading.and_then(|(m, c)| {
@@ -1164,6 +1228,10 @@ impl App {
                 self.panel = Some(Panel::Extensions);
             }
             self.scroll[4] = Scroll::default();
+            if let (None, Some((panel, y))) = (&self.panel, self.under.pop()) {
+                self.panel = Some(panel);
+                self.scroll[4] = Scroll { y, v: 0.0, max: y };
+            }
         } else if self.manga.is_some() {
             self.manga = None;
         } else if self.tab == Tab::Browse && self.browse.take().is_some() {
@@ -1380,7 +1448,37 @@ impl App {
                 // The menu stays, as its marks change.
                 self.run(Cmd::ChapterView);
             }
-            Cmd::DownloadSettings => self.open_panel(Panel::DownloadSettings),
+            Cmd::Settings => self.open_panel(Panel::Settings),
+            Cmd::Section(which) => self.open_panel(Panel::Section(which)),
+            Cmd::Themes => {
+                let items = THEMES.iter().enumerate().map(|(i, name)| {
+                    (name.to_string(), Some(self.store.theme == i as u8), Cmd::Theme(i as u8))
+                });
+                self.choice(items.collect());
+            }
+            Cmd::Theme(theme) => {
+                self.store.theme = theme;
+                self.dress();
+                self.store.touch();
+                self.store.save();
+            }
+            Cmd::Languages => {
+                let items = ["As the system", "English", "Українська"].iter().enumerate().map(|(i, name)| {
+                    (name.to_string(), Some(self.store.language == i as u8), Cmd::Language(i as u8))
+                });
+                self.choice(items.collect());
+            }
+            Cmd::Language(language) => {
+                self.store.language = language;
+                self.dress();
+                self.store.touch();
+                self.store.save();
+            }
+            Cmd::Motion => {
+                self.store.motion = !self.store.motion;
+                self.store.touch();
+                self.store.save();
+            }
             Cmd::DeleteAfter => {
                 self.store.delete_after = (self.store.delete_after + 1) % 6;
                 self.store.touch();
@@ -1515,7 +1613,7 @@ impl App {
                     self.sheet = !self.sheet;
                     r.menu = true;
                 } else {
-                    self.open_panel(Panel::Look);
+                    self.open_panel(Panel::Section(Section::Reader));
                 }
             }
             Cmd::Crop
@@ -1879,8 +1977,17 @@ impl App {
     }
 
     fn open_panel(&mut self, panel: Panel) {
+        if matches!(self.panel, Some(Panel::Settings | Panel::Section(_))) {
+            self.under.extend(self.panel.take().map(|p| (p, self.scroll[4].y)));
+        }
         self.panel = Some(panel);
         self.scroll[4] = Scroll::default();
+    }
+
+    /// A menu of values, at the row that was tapped.
+    fn choice(&mut self, items: Vec<(String, Option<bool>, Cmd)>) {
+        let at = (self.w - 16.0 * self.dp, self.last_down.1);
+        self.popup = Some(Popup { items, at });
     }
 
     /// Copies reading progress and categories from a Mihon backup.
@@ -2543,9 +2650,9 @@ impl App {
         let (w, h) = (self.w as usize, self.h as usize);
         let mut frame = std::mem::take(&mut self.frame);
         let mut fonts = std::mem::take(&mut self.fonts);
-        frame.resize(w * h, BG);
+        frame.resize(w * h, ink::bg());
         let paper = [BLACK, hex(0x404040), WHITE][self.store.look.background as usize % 3];
-        frame.fill(if self.reader.is_some() { paper } else { BG });
+        frame.fill(if self.reader.is_some() { paper } else { ink::bg() });
         self.hits.clear();
         self.slider = None;
         self.left = 0.0;
@@ -2597,10 +2704,10 @@ impl App {
             let height = 44.0 * dp + (lines.len().max(1) - 1) as f32 * line;
             let y = self.h - self.bottom - 106.0 * dp - height;
             let r = Rect::new(self.left + (self.w - self.left - width) / 2.0, y, width, height);
-            p.round_rect(r, 22.0 * dp, TEXT);
+            p.round_rect(r, 22.0 * dp, ink::text());
             for (i, l) in lines.iter().enumerate() {
                 let row = Rect::new(r.x + 12.0 * dp, r.y + 12.0 * dp + i as f32 * line, r.w - 24.0 * dp, 20.0 * dp);
-                p.centered(l, size, row, BG);
+                p.centered(l, size, row, ink::bg());
             }
         }
         self.frame = frame;
@@ -2623,8 +2730,8 @@ impl App {
         let x = (popup.at.0 - width).max(8.0 * dp);
         let y = popup.at.1.min(self.h - self.bottom - height - 8.0 * dp).max(self.top + 8.0 * dp);
         let r = Rect::new(x, y, width, height);
-        p.round_rect(Rect { y: r.y + 3.0 * dp, ..r }, 8.0 * dp, SHADOW);
-        p.round_rect(r, 8.0 * dp, HIGH);
+        p.round_rect(Rect { y: r.y + 3.0 * dp, ..r }, 8.0 * dp, ink::shadow());
+        p.round_rect(r, 8.0 * dp, ink::high());
         self.hits.push((r, Cmd::Nothing, None));
         for (i, (name, check, cmd)) in popup.items.iter().enumerate() {
             let line = Rect::new(x, y + 8.0 * dp + i as f32 * row, width, row);
@@ -2632,15 +2739,15 @@ impl App {
             if let Some(on) = check {
                 let (cx, cy) = (tx + 9.0 * dp, line.y + row / 2.0);
                 let b = Rect::new(cx - 9.0 * dp, cy - 9.0 * dp, 18.0 * dp, 18.0 * dp);
-                p.round_rect(b, 2.0 * dp, if *on { PRIMARY } else { DIM });
+                p.round_rect(b, 2.0 * dp, if *on { ink::primary() } else { ink::dim() });
                 if *on {
-                    p.icon(Icon::Check, cx, cy, 16.0 * dp, ON_PRIMARY);
+                    p.icon(Icon::Check, cx, cy, 16.0 * dp, ink::on_primary());
                 } else {
-                    p.round_rect(b.inset(2.0 * dp), 1.0 * dp, HIGH);
+                    p.round_rect(b.inset(2.0 * dp), 1.0 * dp, ink::high());
                 }
                 tx += 36.0 * dp;
             }
-            p.text(name, size, tx, line.y + row / 2.0 + 5.0 * dp, TEXT);
+            p.text(name, size, tx, line.y + row / 2.0 + 5.0 * dp, ink::text());
             self.hits.push((line, *cmd, None));
         }
     }
@@ -2676,7 +2783,7 @@ impl App {
         let dp = self.dp;
         for (i, (icon, cmd)) in icons.iter().enumerate() {
             let cx = self.w - 28.0 * dp - i as f32 * 48.0 * dp;
-            self.icon_button(p, cx, self.top + 32.0 * dp, *icon, DIM, *cmd);
+            self.icon_button(p, cx, self.top + 32.0 * dp, *icon, ink::dim(), *cmd);
         }
     }
 
@@ -2685,15 +2792,15 @@ impl App {
         let dp = self.dp;
         let end = self.top + 64.0 * dp;
         let r = Rect::new(self.left, 0.0, self.w - self.left, end);
-        p.fill(r, BG);
+        p.fill(r, ink::bg());
         self.hits.push((r, Cmd::Nothing, None));
         let mut x = self.left + 16.0 * dp;
         if back {
-            self.icon_button(p, self.left + 28.0 * dp, self.top + 32.0 * dp, Icon::Back, TEXT, Cmd::Back);
+            self.icon_button(p, self.left + 28.0 * dp, self.top + 32.0 * dp, Icon::Back, ink::text(), Cmd::Back);
             x = self.left + 64.0 * dp;
         }
         let title = p.fonts.fit(title, 22.0 * dp, self.w - x - 150.0 * dp);
-        p.text(&title, 22.0 * dp, x, self.top + 40.0 * dp, TEXT);
+        p.text(&title, 22.0 * dp, x, self.top + 40.0 * dp, ink::text());
         end
     }
 
@@ -2702,9 +2809,9 @@ impl App {
         let dp = self.dp;
         self.bar(p, "", true);
         let r = Rect::new(self.left + 60.0 * dp, self.top + 10.0 * dp, self.w - self.left - 72.0 * dp, 44.0 * dp);
-        p.round_rect(r, r.h / 2.0, HIGH);
+        p.round_rect(r, r.h / 2.0, ink::high());
         self.hits.push((r, Cmd::Focus, Some(Cmd::PasteMenu)));
-        p.icon(icon, r.x + 24.0 * dp, r.y + r.h / 2.0, 22.0 * dp, DIM);
+        p.icon(icon, r.x + 24.0 * dp, r.y + r.h / 2.0, 22.0 * dp, ink::dim());
         let (size, x, y) = (16.0 * dp, r.x + 46.0 * dp, r.y + 28.0 * dp);
         let room = r.w - 96.0 * dp;
         // Long text scrolls so that its end stays visible.
@@ -2715,15 +2822,15 @@ impl App {
         let end = x + p.fonts.width(shown, size);
         if text.is_empty() {
             let hint = p.fonts.fit(hint, size, room);
-            p.text(&hint, size, x + 4.0 * dp, y, FAINT);
+            p.text(&hint, size, x + 4.0 * dp, y, ink::faint());
             if !self.desktop {
-                self.icon_button(p, r.x + r.w - 24.0 * dp, r.y + r.h / 2.0, Icon::Paste, DIM, Cmd::Paste);
+                self.icon_button(p, r.x + r.w - 24.0 * dp, r.y + r.h / 2.0, Icon::Paste, ink::dim(), Cmd::Paste);
             }
         } else {
-            p.text(shown, size, x, y, TEXT);
-            self.icon_button(p, r.x + r.w - 24.0 * dp, r.y + r.h / 2.0, Icon::Close, DIM, Cmd::Clear);
+            p.text(shown, size, x, y, ink::text());
+            self.icon_button(p, r.x + r.w - 24.0 * dp, r.y + r.h / 2.0, Icon::Close, ink::dim(), Cmd::Clear);
         }
-        p.fill(Rect::new(end + 1.0 * dp, r.y + 11.0 * dp, (2.0 * dp).max(1.0), 22.0 * dp), PRIMARY);
+        p.fill(Rect::new(end + 1.0 * dp, r.y + 11.0 * dp, (2.0 * dp).max(1.0), 22.0 * dp), ink::primary());
     }
 
     /// Android gives native apps no way to receive text from its keyboards
@@ -2733,7 +2840,7 @@ impl App {
         let row = 46.0 * dp;
         let top = self.h - self.bottom - 5.0 * row - 8.0 * dp;
         let back = Rect::new(0.0, top, self.w, self.h - top);
-        p.fill(back, BAR);
+        p.fill(back, ink::bar());
         self.hits.push((back, Cmd::Nothing, None));
         let letters = if matches!(self.panel, Some(Panel::Repo(_))) {
             ["1234567890", "qwertyuiop", "asdfghjkl:", "zxcvbnm-./"]
@@ -2752,8 +2859,8 @@ impl App {
             for (n, c) in line.chars().enumerate() {
                 let c = if capital { c.to_uppercase().next().unwrap_or(c) } else { c };
                 let r = Rect::new(x0 + n as f32 * kw, y, kw, row);
-                p.round_rect(r.inset(gap), 8.0 * dp, HIGH);
-                p.centered(c.encode_utf8(&mut [0; 4]), 19.0 * dp, r, TEXT);
+                p.round_rect(r.inset(gap), 8.0 * dp, ink::high());
+                p.centered(c.encode_utf8(&mut [0; 4]), 19.0 * dp, r, ink::text());
                 self.hits.push((r, Cmd::Type(c), None));
             }
         }
@@ -2763,13 +2870,13 @@ impl App {
         let mut x = 4.0 * dp;
         for (label, units, cmd) in keys {
             let r = Rect::new(x, y, units * unit, row);
-            let (color, ink) = if cmd == Cmd::Enter { (PRIMARY, ON_PRIMARY) } else { (CARD, TEXT) };
+            let (color, ink) = if cmd == Cmd::Enter { (ink::primary(), ink::on_primary()) } else { (ink::card(), ink::text()) };
             p.round_rect(r.inset(gap), 8.0 * dp, color);
             let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
             match cmd {
                 Cmd::Erase => p.icon(Icon::Backspace, cx, cy, 22.0 * dp, ink),
                 Cmd::Enter => p.icon(Icon::Return, cx, cy, 22.0 * dp, ink),
-                Cmd::Type(_) => p.fill(Rect::new(cx - r.w * 0.25, cy + 6.0 * dp, r.w * 0.5, 2.0 * dp), FAINT),
+                Cmd::Type(_) => p.fill(Rect::new(cx - r.w * 0.25, cy + 6.0 * dp, r.w * 0.5, 2.0 * dp), ink::faint()),
                 _ => p.centered(label, 15.0 * dp, r, ink),
             }
             self.hits.push((r, cmd, None));
@@ -2785,14 +2892,14 @@ impl App {
         let (cx, cy) = (self.left + 28.0 * dp, y + h / 2.0);
         match lead {
             Lead::None => {}
-            Lead::Icon(icon) => p.icon(icon, cx, cy, 24.0 * dp, if ink == TEXT { DIM } else { ink }),
+            Lead::Icon(icon) => p.icon(icon, cx, cy, 24.0 * dp, if ink == ink::text() { ink::dim() } else { ink }),
             Lead::Check(on) => {
                 let b = Rect::new(cx - 9.0 * dp, cy - 9.0 * dp, 18.0 * dp, 18.0 * dp);
-                p.round_rect(b, 2.0 * dp, if on { PRIMARY } else { DIM });
+                p.round_rect(b, 2.0 * dp, if on { ink::primary() } else { ink::dim() });
                 if on {
-                    p.icon(Icon::Check, cx, cy, 16.0 * dp, ON_PRIMARY);
+                    p.icon(Icon::Check, cx, cy, 16.0 * dp, ink::on_primary());
                 } else {
-                    p.round_rect(b.inset(2.0 * dp), 1.0 * dp, BG);
+                    p.round_rect(b.inset(2.0 * dp), 1.0 * dp, ink::bg());
                 }
             }
         }
@@ -2804,7 +2911,7 @@ impl App {
         }
         p.text(&title, 16.0 * dp, x, y + h / 2.0 - 3.0 * dp, ink);
         let detail = p.fonts.fit(detail, 14.0 * dp, room);
-        p.text(&detail, 14.0 * dp, x, y + h / 2.0 + 17.0 * dp, DIM);
+        p.text(&detail, 14.0 * dp, x, y + h / 2.0 + 17.0 * dp, ink::dim());
     }
 
     fn draw_panel(&mut self, p: &mut Painter, panel: &Panel) {
@@ -2815,37 +2922,34 @@ impl App {
         type Line = (Lead, String, String, Cmd, Vec<(Icon, Cmd)>);
         let mut rows: Vec<Line> = Vec::new();
         let mut doomed_row = None;
+        // Rows that are on or off.
+        let mut switches: Vec<Option<bool>> = Vec::new();
         let title = match panel {
             Panel::Downloads => return self.draw_downloads(p),
             Panel::Extensions => return self.draw_extensions(p),
             Panel::News(kind, items) => return self.draw_news(p, *kind, items),
-            Panel::DownloadSettings => {
-                for (icon, name, value, _) in self.download_rows() {
-                    let cmd = match icon {
-                        Icon::Update => Cmd::FetchNew,
-                        Icon::Delete => Cmd::DeleteAfter,
-                        _ => Cmd::Ahead,
-                    };
-                    rows.push((Lead::Icon(icon), name.to_string(), value, cmd, vec![]));
+            Panel::Settings => {
+                for (section, icon, name, detail) in SECTIONS {
+                    rows.push((Lead::Icon(icon), name.into(), detail.into(), Cmd::Section(section), vec![]));
                 }
-                "Downloads"
+                "Settings"
             }
-            Panel::Look => {
-                for (icon, name, value, on, cmd) in self.look_rows() {
-                    let detail = on.map_or(value, |on| if on { "On" } else { "Off" }.to_string());
-                    rows.push((Lead::Icon(icon), name.to_string(), detail, cmd, vec![]));
+            Panel::Section(section) => {
+                for (icon, name, detail, on, cmd) in self.section_rows(*section) {
+                    rows.push((Lead::Icon(icon), name, detail, cmd, vec![]));
+                    switches.push(on);
                 }
-                "Reader settings"
+                SECTIONS.iter().find(|s| s.0 == *section).map_or("", |s| s.2)
             }
             Panel::Repo(text) => {
                 self.text_bar(p, text, "Address of a list of sites", Icon::Public);
                 let lines = ["A list of sites is a JSON file, for example", "on GitHub. The sites in it are read by this", "app itself: no code is downloaded."];
                 for (i, line) in lines.iter().enumerate() {
-                    p.text(line, 14.0 * dp, self.left + 24.0 * dp, top + 36.0 * dp + i as f32 * 22.0 * dp, DIM);
+                    p.text(line, 14.0 * dp, self.left + 24.0 * dp, top + 36.0 * dp + i as f32 * 22.0 * dp, ink::dim());
                 }
                 if !self.keyboard {
                     let r = Rect::new(self.w / 2.0 - 70.0 * dp, top + 108.0 * dp, 140.0 * dp, 44.0 * dp);
-                    self.button(p, r, "Add", PRIMARY, ON_PRIMARY, Cmd::Enter);
+                    self.button(p, r, "Add", ink::primary(), ink::on_primary(), Cmd::Enter);
                 }
                 return;
             }
@@ -2903,7 +3007,7 @@ impl App {
                 self.text_bar(p, text, "Category name", Icon::Label);
                 if !self.keyboard {
                     let r = Rect::new(self.w / 2.0 - 70.0 * dp, top + 24.0 * dp, 140.0 * dp, 44.0 * dp);
-                    self.button(p, r, "Save", PRIMARY, ON_PRIMARY, Cmd::Enter);
+                    self.button(p, r, "Save", ink::primary(), ink::on_primary(), Cmd::Enter);
                 }
                 return;
             }
@@ -2923,14 +3027,18 @@ impl App {
                 if doomed_row == Some(i) && matches!(cmd, Cmd::DeleteCategory(_)) {
                     let w = p.fonts.width("Delete?", 14.0 * dp) + 32.0 * dp;
                     let r = Rect::new(right - w - 8.0 * dp, y + 16.0 * dp, w, 40.0 * dp);
-                    self.button(p, r, "Delete?", ERROR, BLACK, cmd);
+                    self.button(p, r, "Delete?", ink::error(), ink::on_error(), cmd);
                     right -= w + 16.0 * dp;
                     continue;
                 }
-                self.icon_button(p, right - 24.0 * dp, y + row / 2.0, icon, DIM, cmd);
+                self.icon_button(p, right - 24.0 * dp, y + row / 2.0, icon, ink::dim(), cmd);
                 right -= 48.0 * dp;
             }
-            let ink = if matches!(cmd, Cmd::NewCategory | Cmd::PickBackup) { PRIMARY } else { TEXT };
+            if let Some(Some(on)) = switches.get(i) {
+                switch(p, right - 12.0 * dp, y + row / 2.0, *on, dp);
+                right -= 76.0 * dp;
+            }
+            let ink = if matches!(cmd, Cmd::NewCategory | Cmd::PickBackup) { ink::primary() } else { ink::text() };
             self.row(p, y, row, lead, &name, &detail, ink, right);
         }
         self.bar(p, title, true);
@@ -2968,22 +3076,22 @@ impl App {
         let width = (self.w - 32.0 * dp).min(520.0 * dp);
         let space = self.h - self.top - self.bottom - 48.0 * dp;
         let card = Rect::new((self.w - width) / 2.0, self.top + 24.0 * dp, width, space);
-        p.round_rect(Rect { y: card.y + 3.0 * dp, ..card }, 28.0 * dp, SHADOW);
-        p.round_rect(card, 28.0 * dp, CARD);
+        p.round_rect(Rect { y: card.y + 3.0 * dp, ..card }, 28.0 * dp, ink::shadow());
+        p.round_rect(card, 28.0 * dp, ink::card());
         self.hits.push((card, Cmd::Nothing, None));
         let (x, inner) = (card.x + 24.0 * dp, card.w - 48.0 * dp);
         // The top: a mark, the news and the versions.
         let cx = card.x + card.w / 2.0;
         let mut y = card.y + 28.0 * dp;
-        p.circle(cx, y + 36.0 * dp, 36.0 * dp, PRIMARY_BOX);
-        p.icon(Icon::NewReleases, cx, y + 36.0 * dp, 40.0 * dp, ON_PRIMARY_BOX);
+        p.circle(cx, y + 36.0 * dp, 36.0 * dp, ink::primary_box());
+        p.icon(Icon::NewReleases, cx, y + 36.0 * dp, 40.0 * dp, ink::on_primary_box());
         y += 96.0 * dp;
         p.fonts.bold = true;
-        p.centered("A new version is out", 22.0 * dp, Rect::new(card.x, y, card.w, 30.0 * dp), TEXT);
+        p.centered("A new version is out", 22.0 * dp, Rect::new(card.x, y, card.w, 30.0 * dp), ink::text());
         p.fonts.bold = false;
         y += 34.0 * dp;
         let versions = format!("RustManga {} · you have {}", release.version, env!("CARGO_PKG_VERSION"));
-        p.centered(&versions, 14.0 * dp, Rect::new(card.x, y, card.w, 22.0 * dp), DIM);
+        p.centered(&versions, 14.0 * dp, Rect::new(card.x, y, card.w, 22.0 * dp), ink::dim());
         y += 36.0 * dp;
         // The buttons and the state of the download, from the bottom.
         let (bh, gap) = (48.0 * dp, 10.0 * dp);
@@ -3010,7 +3118,7 @@ impl App {
         let state_h = if state.is_some() { 26.0 * dp + state_lines.len() as f32 * 19.0 * dp } else { 0.0 };
         let notes_end = by - state_h - 8.0 * dp;
         // What changed, scrolling within its place.
-        p.fill(Rect::new(x, y - 12.0 * dp, inner, 1.0), LINE);
+        p.fill(Rect::new(x, y - 12.0 * dp, inner, 1.0), ink::line());
         let (size, line) = (14.5 * dp, 21.0 * dp);
         let mut lines: Vec<(bool, String)> = Vec::new();
         for note in &release.notes {
@@ -3028,16 +3136,16 @@ impl App {
         let mut ly = y - s.y;
         if ly + heading > y {
             p.fonts.bold = true;
-            p.text("What's new", 15.0 * dp, x, ly + 18.0 * dp, PRIMARY);
+            p.text("What's new", 15.0 * dp, x, ly + 18.0 * dp, ink::primary());
             p.fonts.bold = false;
         }
         ly += heading;
         for (first, l) in lines {
             if ly >= y && ly + line <= notes_end {
                 if first {
-                    p.circle(x + 5.0 * dp, ly + 10.0 * dp, 2.5 * dp, DIM);
+                    p.circle(x + 5.0 * dp, ly + 10.0 * dp, 2.5 * dp, ink::dim());
                 }
-                p.text(&l, size, x + 20.0 * dp, ly + 15.0 * dp, TEXT);
+                p.text(&l, size, x + 20.0 * dp, ly + 15.0 * dp, ink::text());
             }
             ly += line;
         }
@@ -3046,15 +3154,15 @@ impl App {
             if matches!(self.updating, Updating::Getting) {
                 // A bar that keeps moving while the size is not known.
                 let track = Rect::new(x, sy + 4.0 * dp, inner, 4.0 * dp);
-                p.round_rect(track, 2.0 * dp, HIGH);
+                p.round_rect(track, 2.0 * dp, ink::high());
                 let t = (self.now * 0.8).fract() as f32;
                 let start = track.x + (t * 1.4 - 0.4) * inner;
                 let (a, b) = (start.max(track.x), (start + inner * 0.4).min(track.x + inner));
                 if b > a {
-                    p.round_rect(Rect::new(a, track.y, b - a, track.h), 2.0 * dp, PRIMARY);
+                    p.round_rect(Rect::new(a, track.y, b - a, track.h), 2.0 * dp, ink::primary());
                 }
             }
-            let ink = if matches!(self.updating, Updating::Failed(_)) { ERROR } else { DIM };
+            let ink = if matches!(self.updating, Updating::Failed(_)) { ink::error() } else { ink::dim() };
             let _ = state;
             for (i, text) in state_lines.iter().enumerate() {
                 p.text(text, 13.5 * dp, x, sy + 30.0 * dp + i as f32 * 19.0 * dp, ink);
@@ -3063,12 +3171,12 @@ impl App {
         if let Some((label, cmd)) = main {
             let r = Rect::new(x, by, inner, bh);
             let busy = cmd == Cmd::Nothing;
-            self.button(p, r, label, if busy { HIGH } else { PRIMARY }, if busy { DIM } else { ON_PRIMARY }, cmd);
+            self.button(p, r, label, if busy { ink::high() } else { ink::primary() }, if busy { ink::dim() } else { ink::on_primary() }, cmd);
             by += bh + gap;
         }
-        self.button(p, Rect::new(x, by, inner, bh), "Release on GitHub", PRIMARY_BOX, ON_PRIMARY_BOX, Cmd::ReleasePage);
+        self.button(p, Rect::new(x, by, inner, bh), "Release on GitHub", ink::primary_box(), ink::on_primary_box(), Cmd::ReleasePage);
         by += bh + gap;
-        self.button(p, Rect::new(x, by, inner, bh), "Later", CARD, PRIMARY, Cmd::CloseUpdate);
+        self.button(p, Rect::new(x, by, inner, bh), "Later", ink::card(), ink::primary(), Cmd::CloseUpdate);
     }
 
     /// Text that scrolls, by version, with buttons at the bottom.
@@ -3105,28 +3213,28 @@ impl App {
                 match k {
                     1 => {
                         p.fonts.bold = true;
-                        p.text(&line, 17.0 * dp, x, y + 30.0 * dp, PRIMARY);
+                        p.text(&line, 17.0 * dp, x, y + 30.0 * dp, ink::primary());
                         p.fonts.bold = false;
                     }
                     2 | 3 => {
                         if k == 2 {
-                            p.circle(x + 5.0 * dp, y + 11.0 * dp, 2.5 * dp, DIM);
+                            p.circle(x + 5.0 * dp, y + 11.0 * dp, 2.5 * dp, ink::dim());
                         }
-                        p.text(&line, size, x + 20.0 * dp, y + 16.0 * dp, TEXT);
+                        p.text(&line, size, x + 20.0 * dp, y + 16.0 * dp, ink::text());
                     }
-                    _ => p.text(&line, size, x, y + 16.0 * dp, TEXT),
+                    _ => p.text(&line, size, x, y + 16.0 * dp, ink::text()),
                 }
             }
             y += h;
         }
         if button {
-            p.fill(Rect::new(0.0, bottom, self.w, self.h - bottom), BG);
+            p.fill(Rect::new(0.0, bottom, self.w, self.h - bottom), ink::bg());
             let (bw, space) = (160.0 * dp, 12.0 * dp);
             let total = buttons.len() as f32 * (bw + space) - space;
             let mut bx = l + (self.w - l - total) / 2.0;
             for (text, cmd, primary) in buttons {
                 let r = Rect::new(bx, bottom + 20.0 * dp, bw, 48.0 * dp);
-                let (color, ink) = if *primary { (PRIMARY, ON_PRIMARY) } else { (CARD, PRIMARY) };
+                let (color, ink) = if *primary { (ink::primary(), ink::on_primary()) } else { (ink::card(), ink::primary()) };
                 self.button(p, r, text, color, ink, *cmd);
                 bx += bw + space;
             }
@@ -3163,25 +3271,25 @@ impl App {
             x += w;
         }
         let end = y + height;
-        p.fill(Rect::new(self.left, top, self.w - self.left, end - top), BG);
+        p.fill(Rect::new(self.left, top, self.w - self.left, end - top), ink::bg());
         for (r, label, tw, count, cw, which) in places {
             let on = which == shown;
-            let ink = if on { PRIMARY } else { DIM };
+            let ink = if on { ink::primary() } else { ink::dim() };
             let x = r.x + 16.0 * dp;
             p.fonts.bold = true;
             p.text(&label, size, x, r.y + 29.0 * dp, ink);
             p.fonts.bold = false;
             if !count.is_empty() {
                 let b = Rect::new(x + tw + 6.0 * dp, r.y + 15.0 * dp, cw, 18.0 * dp);
-                p.round_rect(b, 9.0 * dp, if on { PRIMARY_BOX } else { CARD });
-                p.centered(&count, small, b, if on { ON_PRIMARY_BOX } else { DIM });
+                p.round_rect(b, 9.0 * dp, if on { ink::primary_box() } else { ink::card() });
+                p.centered(&count, small, b, if on { ink::on_primary_box() } else { ink::dim() });
             }
             if on {
-                p.round_rect(Rect::new(r.x + 12.0 * dp, r.y + r.h - 4.0 * dp, r.w - 24.0 * dp, 3.0 * dp), 1.5 * dp, PRIMARY);
+                p.round_rect(Rect::new(r.x + 12.0 * dp, r.y + r.h - 4.0 * dp, r.w - 24.0 * dp, 3.0 * dp), 1.5 * dp, ink::primary());
             }
             self.hits.push((r, Cmd::Show(which), None));
         }
-        p.fill(Rect::new(self.left, end - 1.0, self.w - self.left, 1.0), LINE);
+        p.fill(Rect::new(self.left, end - 1.0, self.w - self.left, 1.0), ink::line());
         end - top
     }
 
@@ -3200,10 +3308,10 @@ impl App {
         ];
         let rail = self.rail();
         if rail {
-            p.fill(Rect::new(0.0, 0.0, self.left, self.h), BAR);
+            p.fill(Rect::new(0.0, 0.0, self.left, self.h), ink::bar());
         } else {
             let y = self.tabs_top();
-            p.fill(Rect::new(0.0, y, self.w, self.h - y), BAR);
+            p.fill(Rect::new(0.0, y, self.w, self.h - y), ink::bar());
         }
         let tw = self.w / tabs.len() as f32;
         // Chapters found since the updates were last looked at.
@@ -3217,18 +3325,18 @@ impl App {
             let (cx, cy) = (r.x + r.w / 2.0, r.y + if rail { 24.0 } else { 28.0 } * dp);
             let on = t == self.tab;
             if on {
-                p.round_rect(Rect::new(cx - 32.0 * dp, cy - 16.0 * dp, 64.0 * dp, 32.0 * dp), 16.0 * dp, PRIMARY_BOX);
+                p.round_rect(Rect::new(cx - 32.0 * dp, cy - 16.0 * dp, 64.0 * dp, 32.0 * dp), 16.0 * dp, ink::primary_box());
             }
-            p.icon(icon, cx, cy, 24.0 * dp, if on { ON_PRIMARY_BOX } else { DIM });
+            p.icon(icon, cx, cy, 24.0 * dp, if on { ink::on_primary_box() } else { ink::dim() });
             if t == Tab::Updates && fresh > 0 && !on {
                 let text = if fresh > 99 { "99+".to_string() } else { fresh.to_string() };
                 let bw = (p.fonts.width(&text, 11.0 * dp) + 8.0 * dp).max(16.0 * dp);
                 let b = Rect::new(cx + 6.0 * dp, cy - 18.0 * dp, bw, 16.0 * dp);
-                p.round_rect(b, 8.0 * dp, ERROR);
-                p.centered(&text, 11.0 * dp, b, hex(0x690005));
+                p.round_rect(b, 8.0 * dp, ink::error());
+                p.centered(&text, 11.0 * dp, b, ink::on_error());
             }
             p.fonts.bold = on;
-            p.centered(name, 12.0 * dp, Rect::new(r.x, cy + 20.0 * dp, r.w, 16.0 * dp), if on { TEXT } else { DIM });
+            p.centered(name, 12.0 * dp, Rect::new(r.x, cy + 20.0 * dp, r.w, 16.0 * dp), if on { ink::text() } else { ink::dim() });
             p.fonts.bold = false;
             self.hits.push((r, Cmd::Tab(t), None));
         }
@@ -3237,22 +3345,22 @@ impl App {
     fn draw_permission(&mut self, p: &mut Painter) {
         let dp = self.dp;
         let mid = self.h * 0.4;
-        p.icon(Icon::Folder, self.w / 2.0, mid - 120.0 * dp, 64.0 * dp, PRIMARY);
+        p.icon(Icon::Folder, self.w / 2.0, mid - 120.0 * dp, 64.0 * dp, ink::primary());
         let line = |i: f32| Rect::new(24.0 * dp, mid + i * 24.0 * dp, self.w - 48.0 * dp, 24.0 * dp);
         p.fonts.bold = true;
-        p.centered("Access to your manga", 22.0 * dp, line(-2.5), TEXT);
+        p.centered("Access to your manga", 22.0 * dp, line(-2.5), ink::text());
         p.fonts.bold = false;
-        p.centered("To read CBZ files, Android requires", 15.0 * dp, line(-0.8), DIM);
-        p.centered("the \"All files access\" permission.", 15.0 * dp, line(0.2), DIM);
-        p.centered("Your files are only read, never changed.", 15.0 * dp, line(1.2), DIM);
+        p.centered("To read CBZ files, Android requires", 15.0 * dp, line(-0.8), ink::dim());
+        p.centered("the \"All files access\" permission.", 15.0 * dp, line(0.2), ink::dim());
+        p.centered("Your files are only read, never changed.", 15.0 * dp, line(1.2), ink::dim());
         let r = Rect::new(self.w / 2.0 - 100.0 * dp, mid + 80.0 * dp, 200.0 * dp, 48.0 * dp);
-        self.button(p, r, "Open settings", PRIMARY, ON_PRIMARY, Cmd::Grant);
+        self.button(p, r, "Open settings", ink::primary(), ink::on_primary(), Cmd::Grant);
     }
 
     /// A message for an empty screen, under one of Mihon's faces.
     fn empty(&self, p: &mut Painter, lines: &[&str]) {
         let (l, w) = (self.left, self.w - self.left);
-        p.centered("(·o·;)", 44.0 * self.dp, Rect::new(l, self.h * 0.42 - 76.0 * self.dp, w, 50.0 * self.dp), FAINT);
+        p.centered("(·o·;)", 44.0 * self.dp, Rect::new(l, self.h * 0.42 - 76.0 * self.dp, w, 50.0 * self.dp), ink::faint());
         self.note(p, lines);
     }
 
@@ -3260,7 +3368,7 @@ impl App {
         let (l, w) = (self.left, self.w - self.left);
         for (i, line) in lines.iter().enumerate() {
             let y = self.h * 0.42 + i as f32 * 24.0 * self.dp;
-            p.centered(line, 15.0 * self.dp, Rect::new(l + 16.0, y, w - 32.0, 24.0 * self.dp), DIM);
+            p.centered(line, 15.0 * self.dp, Rect::new(l + 16.0, y, w - 32.0, 24.0 * self.dp), ink::dim());
         }
     }
 
@@ -3268,33 +3376,101 @@ impl App {
         match self.covers.get(id) {
             Some(Some(b)) => p.rounded_image(b, r, radius),
             other => {
-                p.round_rect(r, radius, CARD);
+                p.round_rect(r, radius, ink::card());
                 if other.is_some() {
-                    p.icon(Icon::Book, r.x + r.w / 2.0, r.y + r.h / 2.0, r.w.min(r.h) * 0.4, FAINT);
+                    p.icon(Icon::Book, r.x + r.w / 2.0, r.y + r.h / 2.0, r.w.min(r.h) * 0.4, ink::faint());
                 }
             }
         }
     }
 
-    /// The download settings: icon, name, value and a short name for More.
-    fn download_rows(&self) -> [(Icon, &'static str, String, &'static str); 3] {
-        let fetch = if self.store.fetch_new { "On" } else { "Off" };
-        let delete = match self.store.delete_after {
-            0 => "Off".to_string(),
-            1 => "Last read chapter".into(),
-            2 => "2nd to last read chapter".into(),
-            3 => "3rd to last read chapter".into(),
-            n => format!("{n}th to last read chapter"),
-        };
-        let ahead = match self.store.ahead {
-            0 => "Off".to_string(),
-            n => format!("{n} chapters"),
-        };
-        [
-            (Icon::Update, "Download new chapters", fetch.to_string(), "New"),
-            (Icon::Delete, "Delete after reading", delete, "Delete after"),
-            (Icon::Download, "Download ahead while reading", ahead, "Ahead"),
-        ]
+    /// The settings of one kind: icon, name, value, on or off, and command.
+    fn section_rows(&self, section: Section) -> Vec<(Icon, String, String, Option<bool>, Cmd)> {
+        let s = &self.store;
+        match section {
+            Section::General => {
+                let language = match (s.language, self.system.1) {
+                    (0, _) => "As the system",
+                    (1, _) => "English",
+                    _ => "Українська",
+                };
+                let mut rows = vec![
+                    (Icon::Translate, "Language".to_string(), language.to_string(), None, Cmd::Languages),
+                    (Icon::Update, "Look for app updates".into(), "Each time the app opens".into(), Some(s.auto_update), Cmd::AutoUpdate),
+                    (Icon::NewReleases, "App updates".into(), self.update_detail(), None, Cmd::Updates),
+                ];
+                if self.desktop {
+                    for (name, keys) in KEYS {
+                        rows.push((Icon::Keyboard, name.into(), keys.into(), None, Cmd::Nothing));
+                    }
+                }
+                rows
+            }
+            Section::Appearance => vec![
+                (Icon::Palette, "Theme".into(), THEMES[s.theme as usize % 4].into(), None, Cmd::Themes),
+                (Icon::Play, "Animations".into(), "Screens and switches move smoothly".into(), Some(s.motion), Cmd::Motion),
+            ],
+            Section::Library => {
+                let categories = match s.categories.len() {
+                    0 => "None yet, tap to add".into(),
+                    _ => s.categories.join(", "),
+                };
+                let every = match s.check_hours {
+                    0 => "Off".to_string(),
+                    168 => "Once a week".into(),
+                    h => format!("Every {h} hours"),
+                };
+                let folders = self.bases.iter().map(|b| b.display().to_string()).collect::<Vec<_>>().join(", ");
+                let folders = if folders.is_empty() { "None found".into() } else { folders };
+                let folder = if self.desktop { Cmd::Folder } else { Cmd::Nothing };
+                vec![
+                    (Icon::Folder, "Folders".into(), folders, None, folder),
+                    (Icon::Label, "Categories".into(), categories, None, Cmd::Categories),
+                    (Icon::Update, "Look for new chapters".into(), every, None, Cmd::CheckEvery),
+                    (Icon::Storage, "Unsupported files".into(), format!("{} skipped (PDF, MOBI, AVIF)", self.skipped), None, Cmd::Nothing),
+                ]
+            }
+            Section::Reader => {
+                let mut rows = vec![
+                    (Icon::ReaderMode, "Default reading mode".to_string(), s.default_mode.label().to_string(), None, Cmd::DefaultMode),
+                    (Icon::TwoPages, "On wide screens".into(), s.default_spread.label().into(), None, Cmd::DefaultSpread),
+                ];
+                rows.extend(self.look_rows().into_iter().map(|(icon, name, value, on, cmd)| (icon, name.to_string(), value, on, cmd)));
+                rows
+            }
+            Section::Downloads => {
+                let delete = match s.delete_after {
+                    0 => "Off".to_string(),
+                    1 => "Last read chapter".into(),
+                    2 => "2nd to last read chapter".into(),
+                    3 => "3rd to last read chapter".into(),
+                    n => format!("{n}th to last read chapter"),
+                };
+                let ahead = if s.ahead == 0 { "Off".to_string() } else { chapters(s.ahead as usize) };
+                let place = self.loader.library().map_or("Not possible here".into(), |l| l.join("downloads").display().to_string());
+                vec![
+                    (Icon::Folder, "Download location".into(), place, None, Cmd::Nothing),
+                    (Icon::Update, "Download new chapters".into(), "Of titles in the library, as they are found".into(), Some(s.fetch_new), Cmd::FetchNew),
+                    (Icon::Delete, "Delete after reading".into(), delete, None, Cmd::DeleteAfter),
+                    (Icon::Download, "Download ahead while reading".into(), ahead, None, Cmd::Ahead),
+                ]
+            }
+            Section::Sites => {
+                let known = Site::all();
+                let added = known.iter().filter(|site| s.installed(**site)).count();
+                let count = format!("{} of {} added to Browse", added, known.len());
+                vec![(Icon::Public, "Sites and lists of sites".into(), count, None, Cmd::Extensions)]
+            }
+            Section::Backup => vec![
+                (Icon::Restore, "Import from Mihon".into(), "Online titles, reading progress and categories".into(), None, Cmd::Backups),
+            ],
+            Section::About => vec![
+                (Icon::Info, "Version".into(), env!("CARGO_PKG_VERSION").into(), None, Cmd::Nothing),
+                (Icon::NewReleases, "What's new".into(), "Changes in every version".into(), None, Cmd::Changes),
+                (Icon::Public, "RustManga on GitHub".into(), "Releases and source code".into(), None, Cmd::ReleasePage),
+                (Icon::Favorite, "Based on Mihon".into(), "Apache 2.0 licence. Not affiliated.".into(), None, Cmd::Nothing),
+            ],
+        }
     }
 
     fn unread(&self, m: usize) -> usize {
@@ -3319,9 +3495,9 @@ impl App {
         match self.covers.get(id) {
             Some(Some(b)) => p.image(b, r),
             other => {
-                p.fill(r, CARD);
+                p.fill(r, ink::card());
                 if other.is_some() {
-                    p.icon(Icon::Book, r.x + r.w / 2.0, r.y + r.h * 0.4, r.w * 0.3, FAINT);
+                    p.icon(Icon::Book, r.x + r.w / 2.0, r.y + r.h * 0.4, r.w * 0.3, ink::faint());
                 }
             }
         }
@@ -3330,7 +3506,7 @@ impl App {
         if !title.is_empty() {
             p.gradient(Rect { y: r.y + r.h * 0.55, h: r.h * 0.45, ..r }, BLACK, 0.0, 0.75);
         }
-        p.round_corners(r, 6.0 * dp, BG);
+        p.round_corners(r, 6.0 * dp, ink::bg());
         p.fonts.bold = true;
         let n = lines.len() as f32;
         for (i, l) in lines.iter().enumerate() {
@@ -3375,7 +3551,7 @@ impl App {
             let text = if self.root.is_some() { "No manga found in this folder." } else { "Where is your manga?" };
             self.empty(p, &[text, "Pick a folder with titles, or a Mihon folder,", "or find something online in Browse."]);
             let r = Rect::new(l + (self.w - l) / 2.0 - 95.0 * dp, self.h * 0.42 + 92.0 * dp, 190.0 * dp, 46.0 * dp);
-            self.button(p, r, "Choose folder", PRIMARY, ON_PRIMARY, Cmd::Folder);
+            self.button(p, r, "Choose folder", ink::primary(), ink::on_primary(), Cmd::Folder);
         } else if self.kept == 0 {
             self.empty(p, &[
                 "Your library is empty. Add some in Browse,",
@@ -3423,17 +3599,17 @@ impl App {
             if let Some(o) = &manga.online {
                 let saved = manga.chapters.iter().filter(|c| c.file.is_some()).count();
                 if saved > 0 && shelving.has(BADGE_DOWNLOADED) {
-                    badges.push((saved.to_string(), TERTIARY, ON_TERTIARY));
+                    badges.push((saved.to_string(), ink::tertiary(), ink::on_tertiary()));
                 }
                 if shelving.has(BADGE_LANGUAGE) {
-                    badges.push((o.site.info().lang.to_uppercase(), HIGH, TEXT));
+                    badges.push((o.site.info().lang.to_uppercase(), ink::high(), ink::text()));
                 }
             } else if shelving.has(BADGE_LOCAL) {
-                badges.push(("Local".into(), HIGH, TEXT));
+                badges.push(("Local".into(), ink::high(), ink::text()));
             }
             let left = self.unread(m);
             if left > 0 && shelving.has(BADGE_UNREAD) {
-                badges.push((left.to_string(), PRIMARY, ON_PRIMARY));
+                badges.push((left.to_string(), ink::primary(), ink::on_primary()));
             }
             let path = manga.path.clone();
             let title = manga.title.clone();
@@ -3451,7 +3627,7 @@ impl App {
                     self.grid_item(p, &path, "", cover, 0.0);
                     let lines = p.fonts.wrap(&title, 12.5 * dp, cw - 4.0 * dp, 2);
                     for (n, line) in lines.iter().enumerate() {
-                        p.text(line, 12.5 * dp, x + 2.0 * dp, y + cover_h + 17.0 * dp + n as f32 * 16.0 * dp, TEXT);
+                        p.text(line, 12.5 * dp, x + 2.0 * dp, y + cover_h + 17.0 * dp + n as f32 * 16.0 * dp, ink::text());
                     }
                 } else {
                     self.grid_item(p, &path, &title, cover, if play { 30.0 * dp } else { 0.0 });
@@ -3460,8 +3636,8 @@ impl App {
                 if play {
                     // Mihon's "continue reading" button.
                     let (cx, cy) = (x + cw - 20.0 * dp, y + cover_h - 20.0 * dp);
-                    p.circle(cx, cy, 14.0 * dp, PRIMARY_BOX);
-                    p.icon(Icon::Play, cx, cy, 18.0 * dp, ON_PRIMARY_BOX);
+                    p.circle(cx, cy, 14.0 * dp, ink::primary_box());
+                    p.icon(Icon::Play, cx, cy, 18.0 * dp, ink::on_primary_box());
                     let b = Rect::new(cx - 20.0 * dp, cy - 20.0 * dp, 40.0 * dp, 40.0 * dp);
                     self.hits.push((r, Cmd::Open(m), None));
                     self.hits.push((b, Cmd::Resume(m), None));
@@ -3481,9 +3657,9 @@ impl App {
         if self.kept > 0 {
             self.actions(p, &[(Icon::Refresh, Cmd::Rescan)]);
             // Lit while some filter hides titles, as in Mihon.
-            let ink = if self.store.shelving.filters != 0 { PRIMARY } else { DIM };
+            let ink = if self.store.shelving.filters != 0 { ink::primary() } else { ink::dim() };
             self.icon_button(p, self.w - 76.0 * dp, self.top + 32.0 * dp, Icon::Filter, ink, Cmd::Sort);
-            self.icon_button(p, self.w - 124.0 * dp, self.top + 32.0 * dp, Icon::Search, DIM, Cmd::Search);
+            self.icon_button(p, self.w - 124.0 * dp, self.top + 32.0 * dp, Icon::Search, ink::dim(), Cmd::Search);
         }
     }
 
@@ -3496,9 +3672,9 @@ impl App {
         let x = cover.x + cover.w + 16.0 * dp;
         let width = r.x + r.w - x - room - 24.0 * dp;
         let title = p.fonts.fit(title, 15.0 * dp, width);
-        p.text(&title, 15.0 * dp, x, r.y + r.h / 2.0 - 3.0 * dp, TEXT);
+        p.text(&title, 15.0 * dp, x, r.y + r.h / 2.0 - 3.0 * dp, ink::text());
         let detail = p.fonts.fit(detail, 13.0 * dp, width);
-        p.text(&detail, 13.0 * dp, x, r.y + r.h / 2.0 + 16.0 * dp, DIM);
+        p.text(&detail, 13.0 * dp, x, r.y + r.h / 2.0 + 16.0 * dp, ink::dim());
         self.badges(p, r.x + r.w - room - 16.0 * dp, r.y + r.h / 2.0 - 10.0 * dp, badges);
     }
 
@@ -3563,8 +3739,8 @@ impl App {
         let room = bottom - self.top - 72.0 * dp;
         let height = (tabs + content + 16.0 * dp + self.bottom).min(room);
         let card = Rect::new(l + (self.w - l - width) / 2.0, bottom - height, width, height);
-        p.round_rect(card, 24.0 * dp, CARD);
-        p.fill(Rect { y: card.y + 24.0 * dp, h: card.h - 24.0 * dp, ..card }, CARD);
+        p.round_rect(card, 24.0 * dp, ink::card());
+        p.fill(Rect { y: card.y + 24.0 * dp, h: card.h - 24.0 * dp, ..card }, ink::card());
         self.hits.push((card, Cmd::Nothing, None));
         // Scrolls when the window is too low for all of it.
         let view = card.h - tabs - self.bottom;
@@ -3585,62 +3761,62 @@ impl App {
             match &lead {
                 Lead::Heading => {
                     p.fonts.bold = true;
-                    p.text(&name, 13.0 * dp, r.x + 20.0 * dp, y + 28.0 * dp, PRIMARY);
+                    p.text(&name, 13.0 * dp, r.x + 20.0 * dp, y + 28.0 * dp, ink::primary());
                     p.fonts.bold = false;
                 }
                 Lead::Filter(v) => {
                     let b = Rect::new(lx - 10.0 * dp, cy - 10.0 * dp, 20.0 * dp, 20.0 * dp);
                     if *v == 0 {
-                        p.round_rect(b, 3.0 * dp, DIM);
-                        p.round_rect(b.inset(2.0 * dp), 2.0 * dp, CARD);
+                        p.round_rect(b, 3.0 * dp, ink::dim());
+                        p.round_rect(b.inset(2.0 * dp), 2.0 * dp, ink::card());
                     } else {
-                        p.round_rect(b, 3.0 * dp, PRIMARY);
+                        p.round_rect(b, 3.0 * dp, ink::primary());
                         let icon = if *v == 1 { Icon::Check } else { Icon::Close };
-                        p.icon(icon, lx, cy, 18.0 * dp, ON_PRIMARY);
+                        p.icon(icon, lx, cy, 18.0 * dp, ink::on_primary());
                     }
                 }
-                Lead::Arrow(Some(down)) => p.icon(if *down { Icon::ArrowDown } else { Icon::Up }, lx, cy, 22.0 * dp, PRIMARY),
+                Lead::Arrow(Some(down)) => p.icon(if *down { Icon::ArrowDown } else { Icon::Up }, lx, cy, 22.0 * dp, ink::primary()),
                 Lead::Arrow(None) => {}
                 Lead::Radio(on) => {
-                    p.ring(lx, cy, 10.0 * dp, 2.0 * dp, if *on { PRIMARY } else { DIM }, 1.0);
+                    p.ring(lx, cy, 10.0 * dp, 2.0 * dp, if *on { ink::primary() } else { ink::dim() }, 1.0);
                     if *on {
-                        p.circle(lx, cy, 5.0 * dp, PRIMARY);
+                        p.circle(lx, cy, 5.0 * dp, ink::primary());
                     }
                 }
                 Lead::Value(v) => {
                     let vw = p.fonts.width(v, 14.0 * dp);
-                    p.text(v, 14.0 * dp, r.x + r.w - 20.0 * dp - vw, cy + 5.0 * dp, PRIMARY);
+                    p.text(v, 14.0 * dp, r.x + r.w - 20.0 * dp - vw, cy + 5.0 * dp, ink::primary());
                 }
                 Lead::Switch(on) => switch(p, r.x + r.w - 20.0 * dp, cy, *on, dp),
             }
             if !matches!(lead, Lead::Heading) {
                 let x = if matches!(lead, Lead::Value(_) | Lead::Switch(_)) { r.x + 20.0 * dp } else { r.x + 64.0 * dp };
                 let name = p.fonts.fit(&name, size, r.w - (x - r.x) - 90.0 * dp);
-                p.text(&name, size, x, cy + 5.0 * dp, TEXT);
+                p.text(&name, size, x, cy + 5.0 * dp, ink::text());
                 let hit = Rect { y: r.y.max(top_edge), h: (r.y + r.h).min(end_edge) - r.y.max(top_edge), ..r };
                 self.hits.push((hit, cmd, None));
             }
             y += h;
         }
         // Page tabs over the rows scrolled under them.
-        p.round_rect(Rect { h: tabs, ..card }, 24.0 * dp, CARD);
-        p.fill(Rect { y: card.y + tabs / 2.0, h: tabs / 2.0, ..card }, CARD);
+        p.round_rect(Rect { h: tabs, ..card }, 24.0 * dp, ink::card());
+        p.fill(Rect { y: card.y + tabs / 2.0, h: tabs / 2.0, ..card }, ink::card());
         let tw = card.w / 3.0;
         for (i, name) in ["Filter", "Sort", "Display"].iter().enumerate() {
             let r = Rect::new(card.x + i as f32 * tw, card.y, tw, tabs);
             let on = i as u8 == page;
             p.fonts.bold = true;
-            p.centered(name, 14.0 * dp, r, if on { PRIMARY } else { DIM });
+            p.centered(name, 14.0 * dp, r, if on { ink::primary() } else { ink::dim() });
             p.fonts.bold = false;
             if on {
-                p.round_rect(Rect::new(r.x + tw / 2.0 - 28.0 * dp, r.y + r.h - 3.0 * dp, 56.0 * dp, 3.0 * dp), 1.5 * dp, PRIMARY);
+                p.round_rect(Rect::new(r.x + tw / 2.0 - 28.0 * dp, r.y + r.h - 3.0 * dp, 56.0 * dp, 3.0 * dp), 1.5 * dp, ink::primary());
             }
             self.hits.push((r, Cmd::LibrarySheet(Some(i as u8)), None));
         }
         if self.bottom > 0.0 {
-            p.fill(Rect::new(card.x, end_edge, card.w, self.bottom), CARD);
+            p.fill(Rect::new(card.x, end_edge, card.w, self.bottom), ink::card());
         }
-        p.fill(Rect::new(card.x, card.y + tabs - 1.0, card.w, 1.0), LINE);
+        p.fill(Rect::new(card.x, card.y + tabs - 1.0, card.w, 1.0), ink::line());
     }
 
     /// The cover, blurred, for the top of a manga's page.
@@ -3681,8 +3857,8 @@ impl App {
 
         if let Some(b) = self.backdrop(&manga.path, w, header) {
             p.image(b, Rect::new(0.0, y0, w, header));
-            p.shade(Rect::new(0.0, y0, w, header), BG, 0.72);
-            p.gradient(Rect::new(0.0, y0 + header * 0.4, w, header * 0.6 + 1.0), BG, 0.0, 1.0);
+            p.shade(Rect::new(0.0, y0, w, header), ink::bg(), 0.72);
+            p.gradient(Rect::new(0.0, y0 + header * 0.4, w, header * 0.6 + 1.0), ink::bg(), 0.0, 1.0);
         }
         let cover = Rect::new(16.0 * dp, y0 + top + 8.0 * dp, 100.0 * dp, 150.0 * dp);
         self.cover(p, &manga.path, cover, 6.0 * dp);
@@ -3691,7 +3867,7 @@ impl App {
         let lines = p.fonts.wrap(&manga.title, 20.0 * dp, width, 3);
         let mut y = cover.y + 22.0 * dp;
         for l in &lines {
-            p.text(l, 20.0 * dp, x, y, TEXT);
+            p.text(l, 20.0 * dp, x, y, ink::text());
             y += 26.0 * dp;
         }
         p.fonts.bold = false;
@@ -3699,9 +3875,9 @@ impl App {
         let info = format!("{}  ·  {unread} unread", chapters(manga.chapters.len()));
         let source = if manga.online.is_some() { Icon::Public } else { Icon::Folder };
         for (icon, l) in [(source, manga.source.as_str()), (Icon::Book, &info)] {
-            p.icon(icon, x + 8.0 * dp, y - 5.0 * dp, 16.0 * dp, DIM);
+            p.icon(icon, x + 8.0 * dp, y - 5.0 * dp, 16.0 * dp, ink::dim());
             let l = p.fonts.fit(l, 14.0 * dp, width - 24.0 * dp);
-            p.text(&l, 14.0 * dp, x + 24.0 * dp, y, DIM);
+            p.text(&l, 14.0 * dp, x + 24.0 * dp, y, ink::dim());
             y += 22.0 * dp;
         }
 
@@ -3721,7 +3897,7 @@ impl App {
         let bw = ((w - 16.0 * dp) / buttons.len() as f32).min(120.0 * dp);
         for (i, (icon, text, on, cmd)) in buttons.into_iter().enumerate() {
             let r = Rect::new(8.0 * dp + i as f32 * bw, y0 + actions, bw, 64.0 * dp);
-            let ink = if on { PRIMARY } else { DIM };
+            let ink = if on { ink::primary() } else { ink::dim() };
             p.icon(icon, r.x + bw / 2.0, r.y + 20.0 * dp, 24.0 * dp, ink);
             let text = p.fonts.fit(&text, 12.0 * dp, bw - 8.0 * dp);
             p.centered(&text, 12.0 * dp, Rect::new(r.x + 4.0 * dp, r.y + 38.0 * dp, bw - 8.0 * dp, 16.0 * dp), ink);
@@ -3731,15 +3907,15 @@ impl App {
         if !about.is_empty() {
             let mut y = y0 + text_top + 14.0 * dp;
             for l in &about {
-                p.text(l, 14.0 * dp, 16.0 * dp, y, DIM);
+                p.text(l, 14.0 * dp, 16.0 * dp, y, ink::dim());
                 y += 20.0 * dp;
             }
             if longer {
                 if !self.expanded {
-                    p.gradient(Rect::new(0.0, y - 36.0 * dp, w, 24.0 * dp), BG, 0.0, 0.9);
+                    p.gradient(Rect::new(0.0, y - 36.0 * dp, w, 24.0 * dp), ink::bg(), 0.0, 0.9);
                 }
                 let icon = if self.expanded { Icon::ExpandLess } else { Icon::ExpandMore };
-                p.icon(icon, w / 2.0, y + 2.0 * dp, 24.0 * dp, DIM);
+                p.icon(icon, w / 2.0, y + 2.0 * dp, 24.0 * dp, ink::dim());
                 self.hits.push((Rect::new(0.0, y0 + text_top, w, text_h), Cmd::Expand, None));
             }
         }
@@ -3751,15 +3927,15 @@ impl App {
             (_, true) => chapters(manga.chapters.len()),
             _ => format!("{} of {}", shown.len(), chapters(manga.chapters.len())),
         };
-        p.text(&head, 16.0 * dp, 16.0 * dp, y + 30.0 * dp, TEXT);
+        p.text(&head, 16.0 * dp, 16.0 * dp, y + 30.0 * dp, ink::text());
         p.fonts.bold = false;
         if looking && !manga.chapters.is_empty() {
             let t = "Checking for new chapters…";
             let tw = p.fonts.width(t, 12.0 * dp);
-            p.text(t, 12.0 * dp, w - 16.0 * dp - tw, y + 29.0 * dp, FAINT);
+            p.text(t, 12.0 * dp, w - 16.0 * dp - tw, y + 29.0 * dp, ink::faint());
         }
         if manga.chapters.is_empty() && !looking {
-            p.centered("No chapters", 15.0 * dp, Rect::new(0.0, y0 + list, w, 60.0 * dp), DIM);
+            p.centered("No chapters", 15.0 * dp, Rect::new(0.0, y0 + list, w, 60.0 * dp), ink::dim());
         }
 
         for (i, c) in shown.into_iter().enumerate() {
@@ -3770,11 +3946,11 @@ impl App {
             }
             let g = self.store.progress(&key(&chapter.path));
             let room = if chapter.url.is_some() { 64.0 } else { 16.0 } * dp;
-            let (ink, detail_ink) = if g.read { (READ, READ) } else { (TEXT, DIM) };
+            let (ink, detail_ink) = if g.read { (ink::read(), ink::read()) } else { (ink::text(), ink::dim()) };
             let mut x = 16.0 * dp;
             if !g.read {
                 let lift = if g.page == 0 && chapter.group.is_empty() { 10.0 * dp } else { 0.0 };
-                p.circle(x + 4.0 * dp, y + 21.0 * dp + lift, 4.0 * dp, PRIMARY);
+                p.circle(x + 4.0 * dp, y + 21.0 * dp + lift, 4.0 * dp, ink::primary());
                 x += 14.0 * dp;
             }
 
@@ -3789,7 +3965,7 @@ impl App {
             // A single line sits in the middle of the row.
             let lift = if parts.is_empty() { 10.0 * dp } else { 0.0 };
             if self.store.bookmarked(&key(&chapter.path)) {
-                p.icon(Icon::Bookmark, x + 8.0 * dp, y + 22.0 * dp + lift, 18.0 * dp, PRIMARY);
+                p.icon(Icon::Bookmark, x + 8.0 * dp, y + 22.0 * dp + lift, 18.0 * dp, ink::primary());
                 x += 22.0 * dp;
             }
             let name = p.fonts.fit(&chapter.name, 15.0 * dp, w - x - room);
@@ -3814,10 +3990,10 @@ impl App {
             p.fonts.bold = true;
             let fw = p.fonts.width(label, 15.0 * dp) + 68.0 * dp;
             let r = Rect::new(w - 16.0 * dp - fw, self.h - self.bottom - 72.0 * dp, fw, 56.0 * dp);
-            p.round_rect(Rect { y: r.y + 2.0 * dp, ..r }, 16.0 * dp, SHADOW);
-            p.round_rect(r, 16.0 * dp, PRIMARY_BOX);
-            p.icon(Icon::Play, r.x + 30.0 * dp, r.y + r.h / 2.0, 24.0 * dp, ON_PRIMARY_BOX);
-            p.text(label, 15.0 * dp, r.x + 50.0 * dp, r.y + 33.0 * dp, ON_PRIMARY_BOX);
+            p.round_rect(Rect { y: r.y + 2.0 * dp, ..r }, 16.0 * dp, ink::shadow());
+            p.round_rect(r, 16.0 * dp, ink::primary_box());
+            p.icon(Icon::Play, r.x + 30.0 * dp, r.y + r.h / 2.0, 24.0 * dp, ink::on_primary_box());
+            p.text(label, 15.0 * dp, r.x + 50.0 * dp, r.y + 33.0 * dp, ink::on_primary_box());
             p.fonts.bold = false;
             self.hits.push((r, Cmd::Resume(m), None));
         }
@@ -3825,14 +4001,14 @@ impl App {
         // The bar fills in once the header has scrolled away.
         let fill = ((scroll - 100.0 * dp) / (60.0 * dp)).clamp(0.0, 1.0);
         let bar = Rect::new(0.0, 0.0, w, top);
-        p.shade(bar, BG, fill);
+        p.shade(bar, ink::bg(), fill);
         self.hits.push((bar, Cmd::Nothing, None));
-        self.icon_button(p, 28.0 * dp, self.top + 32.0 * dp, Icon::Back, TEXT, Cmd::Back);
+        self.icon_button(p, 28.0 * dp, self.top + 32.0 * dp, Icon::Back, ink::text(), Cmd::Back);
         if fill >= 1.0 {
             let title = p.fonts.fit(&manga.title, 20.0 * dp, w - 130.0 * dp);
-            p.text(&title, 20.0 * dp, 64.0 * dp, self.top + 39.0 * dp, TEXT);
+            p.text(&title, 20.0 * dp, 64.0 * dp, self.top + 39.0 * dp, ink::text());
         }
-        let filter = if self.store.chapter_view & !crate::store::OLDEST_FIRST != 0 { PRIMARY } else { DIM };
+        let filter = if self.store.chapter_view & !crate::store::OLDEST_FIRST != 0 { ink::primary() } else { ink::dim() };
         let cx = w - 28.0 * dp - if manga.online.is_some() { 96.0 } else { 0.0 } * dp;
         self.icon_button(p, cx, self.top + 32.0 * dp, Icon::Filter, filter, Cmd::ChapterView);
         if manga.online.is_some() {
@@ -3870,15 +4046,15 @@ impl App {
         let mine = |f: &PathBuf| own.as_ref().is_some_and(|o| f.starts_with(o));
         let cmd = match (self.downloads.get(&chapter.path), &chapter.file) {
             (Some((_, 0)), _) => {
-                p.ring(cx, cy, 11.0 * dp, 2.0 * dp, LINE, 1.0);
+                p.ring(cx, cy, 11.0 * dp, 2.0 * dp, ink::line(), 1.0);
                 let icon = if self.store.paused { Icon::Pause } else { Icon::Waiting };
-                p.icon(icon, cx, cy, 16.0 * dp, DIM);
+                p.icon(icon, cx, cy, 16.0 * dp, ink::dim());
                 Cmd::StopDownload(m, c)
             }
             (Some((n, all)), _) => {
-                p.ring(cx, cy, 11.0 * dp, 2.0 * dp, LINE, 1.0);
-                p.ring(cx, cy, 11.0 * dp, 2.0 * dp, PRIMARY, *n as f32 / *all as f32);
-                p.icon(Icon::ArrowDown, cx, cy, 14.0 * dp, PRIMARY);
+                p.ring(cx, cy, 11.0 * dp, 2.0 * dp, ink::line(), 1.0);
+                p.ring(cx, cy, 11.0 * dp, 2.0 * dp, ink::primary(), *n as f32 / *all as f32);
+                p.icon(Icon::ArrowDown, cx, cy, 14.0 * dp, ink::primary());
                 Cmd::StopDownload(m, c)
             }
             (_, None) => {
@@ -3888,12 +4064,12 @@ impl App {
             }
             // Files of other apps are not this one's to delete.
             (_, Some(f)) if !mine(f) => {
-                p.icon(Icon::Downloaded, cx, cy, 24.0 * dp, FAINT);
+                p.icon(Icon::Downloaded, cx, cy, 24.0 * dp, ink::faint());
                 Cmd::Nothing
             }
             _ if self.doomed.as_ref() == Some(&chapter.path) => {
-                p.circle(cx, cy, 16.0 * dp, ERROR);
-                p.icon(Icon::Delete, cx, cy, 20.0 * dp, BLACK);
+                p.circle(cx, cy, 16.0 * dp, ink::error());
+                p.icon(Icon::Delete, cx, cy, 20.0 * dp, ink::on_error());
                 Cmd::Delete(m, c)
             }
             _ => {
@@ -3951,14 +4127,14 @@ impl App {
         s.by(0.0);
         let scroll = s.y;
         let state = p.fonts.fit(&state, 13.0 * dp, self.w - l - 32.0 * dp);
-        p.text(&state, 13.0 * dp, l + 16.0 * dp, top + 26.0 * dp - scroll, FAINT);
+        p.text(&state, 13.0 * dp, l + 16.0 * dp, top + 26.0 * dp - scroll, ink::faint());
         let mut items = items.into_iter();
         for (label, at) in lines {
             let y = top + at - scroll;
             if let Some(label) = label {
                 if y + head > top && y < end {
                     p.fonts.bold = true;
-                    p.text(&label, 14.0 * dp, l + 16.0 * dp, y + 28.0 * dp, DIM);
+                    p.text(&label, 14.0 * dp, l + 16.0 * dp, y + 28.0 * dp, ink::dim());
                     p.fonts.bold = false;
                 }
                 continue;
@@ -3970,7 +4146,7 @@ impl App {
             let manga = &self.library[m];
             let chapter = &manga.chapters[c];
             let g = self.store.progress(&key(&chapter.path));
-            let (ink, detail) = if g.read { (READ, READ) } else { (TEXT, DIM) };
+            let (ink, detail) = if g.read { (ink::read(), ink::read()) } else { (ink::text(), ink::dim()) };
             let cover = Rect::new(l + 16.0 * dp, y + 8.0 * dp, 43.0 * dp, 64.0 * dp);
             self.cover(p, &manga.path, cover, 6.0 * dp);
             let (x, width) = (l + 75.0 * dp, self.w - l - 75.0 * dp - 64.0 * dp);
@@ -3980,7 +4156,7 @@ impl App {
             p.fonts.bold = false;
             let mut cx = x;
             if !g.read {
-                p.circle(cx + 4.0 * dp, y + 50.0 * dp, 4.0 * dp, PRIMARY);
+                p.circle(cx + 4.0 * dp, y + 50.0 * dp, 4.0 * dp, ink::primary());
                 cx += 14.0 * dp;
             }
             let name = match g {
@@ -4019,7 +4195,7 @@ impl App {
             let width = self.w - 88.0 * dp;
             p.fonts.bold = true;
             let title = p.fonts.fit(&d.title, 15.0 * dp, width);
-            p.text(&title, 15.0 * dp, 16.0 * dp, y + 24.0 * dp, TEXT);
+            p.text(&title, 15.0 * dp, 16.0 * dp, y + 24.0 * dp, ink::text());
             p.fonts.bold = false;
             let (done, all) = self.downloads.get(&d.id).copied().unwrap_or((0, 0));
             let state = match (self.store.paused, all) {
@@ -4028,13 +4204,13 @@ impl App {
                 _ => format!("{done} of {all} pages"),
             };
             let line = p.fonts.fit(&format!("{name}  ·  {state}"), 13.0 * dp, width);
-            p.text(&line, 13.0 * dp, 16.0 * dp, y + 44.0 * dp, DIM);
+            p.text(&line, 13.0 * dp, 16.0 * dp, y + 44.0 * dp, ink::dim());
             let track = Rect::new(16.0 * dp, y + 56.0 * dp, width, 4.0 * dp);
-            p.round_rect(track, 2.0 * dp, LINE);
+            p.round_rect(track, 2.0 * dp, ink::line());
             if all > 0 && done > 0 {
-                p.round_rect(Rect { w: track.w * done as f32 / all as f32, ..track }, 2.0 * dp, PRIMARY);
+                p.round_rect(Rect { w: track.w * done as f32 / all as f32, ..track }, 2.0 * dp, ink::primary());
             }
-            self.icon_button(p, self.w - 36.0 * dp, y + row / 2.0, Icon::Close, DIM, Cmd::Unqueue(i));
+            self.icon_button(p, self.w - 36.0 * dp, y + row / 2.0, Icon::Close, ink::dim(), Cmd::Unqueue(i));
         }
         if !queue.is_empty() {
             // A floating button to pause and go on, as in Mihon.
@@ -4042,10 +4218,10 @@ impl App {
             p.fonts.bold = true;
             let fw = p.fonts.width(label, 15.0 * dp) + 68.0 * dp;
             let r = Rect::new(self.w - 16.0 * dp - fw, self.h - self.bottom - 72.0 * dp, fw, 56.0 * dp);
-            p.round_rect(Rect { y: r.y + 2.0 * dp, ..r }, 16.0 * dp, SHADOW);
-            p.round_rect(r, 16.0 * dp, PRIMARY_BOX);
-            p.icon(icon, r.x + 30.0 * dp, r.y + r.h / 2.0, 24.0 * dp, ON_PRIMARY_BOX);
-            p.text(label, 15.0 * dp, r.x + 50.0 * dp, r.y + 33.0 * dp, ON_PRIMARY_BOX);
+            p.round_rect(Rect { y: r.y + 2.0 * dp, ..r }, 16.0 * dp, ink::shadow());
+            p.round_rect(r, 16.0 * dp, ink::primary_box());
+            p.icon(icon, r.x + 30.0 * dp, r.y + r.h / 2.0, 24.0 * dp, ink::on_primary_box());
+            p.text(label, 15.0 * dp, r.x + 50.0 * dp, r.y + 33.0 * dp, ink::on_primary_box());
             p.fonts.bold = false;
             self.hits.push((r, Cmd::PauseDownloads, None));
         }
@@ -4077,7 +4253,7 @@ impl App {
         if repos.is_empty() {
             let hint = ["No sites come with the app. Add a list of", "sites by its address; its sites appear here."];
             for (i, line) in hint.iter().enumerate() {
-                p.text(line, 14.0 * dp, l + 16.0 * dp, self.h - self.bottom - 60.0 * dp + i as f32 * 22.0 * dp, DIM);
+                p.text(line, 14.0 * dp, l + 16.0 * dp, self.h - self.bottom - 60.0 * dp + i as f32 * 22.0 * dp, ink::dim());
             }
         }
         let height: f32 = lines.iter().map(|l| if l.0.is_some() { head } else { row }).sum::<f32>() + (repos.len() + 1) as f32 * row;
@@ -4088,7 +4264,7 @@ impl App {
         for line in lines {
             if let (Some(language), _) = line {
                 p.fonts.bold = true;
-                p.text(language, 14.0 * dp, l + 16.0 * dp, y + 28.0 * dp, DIM);
+                p.text(language, 14.0 * dp, l + 16.0 * dp, y + 28.0 * dp, ink::dim());
                 p.fonts.bold = false;
                 y += head;
                 continue;
@@ -4104,25 +4280,25 @@ impl App {
                 let x = l + 72.0 * dp;
                 let room = self.w - x - bw - 28.0 * dp;
                 let name = p.fonts.fit(site.name(), 16.0 * dp, room);
-                p.text(&name, 16.0 * dp, x, y + 29.0 * dp, TEXT);
+                p.text(&name, 16.0 * dp, x, y + 29.0 * dp, ink::text());
                 let from = crate::web::host(&site.info().repo);
                 let kind = match engine_name(site) {
                     "" => format!("from {from}"),
                     engine => format!("{engine} site, from {from}"),
                 };
                 let detail = p.fonts.fit(&format!("{}  ·  {kind}", site.domain()), 13.0 * dp, room);
-                p.text(&detail, 13.0 * dp, x, y + 48.0 * dp, DIM);
+                p.text(&detail, 13.0 * dp, x, y + 48.0 * dp, ink::dim());
                 self.hits.push((Rect::new(l, y, self.w - l, row), Cmd::Install(site), None));
                 let r = Rect::new(self.w - 16.0 * dp - bw, y + 14.0 * dp, bw, 36.0 * dp);
                 if on {
-                    p.round_rect(r, r.h / 2.0, LINE);
-                    p.round_rect(r.inset(1.0 * dp), r.h / 2.0, BG);
+                    p.round_rect(r, r.h / 2.0, ink::line());
+                    p.round_rect(r.inset(1.0 * dp), r.h / 2.0, ink::bg());
                     p.fonts.bold = true;
-                    p.centered(label, 14.0 * dp, r, PRIMARY);
+                    p.centered(label, 14.0 * dp, r, ink::primary());
                     p.fonts.bold = false;
                     self.hits.push((r, Cmd::Install(site), None));
                 } else {
-                    self.button(p, r, label, PRIMARY, ON_PRIMARY, Cmd::Install(site));
+                    self.button(p, r, label, ink::primary(), ink::on_primary(), Cmd::Install(site));
                 }
             }
             y += row;
@@ -4130,12 +4306,12 @@ impl App {
         for (i, url) in repos.iter().enumerate() {
             let count = Site::all().iter().filter(|s| s.info().repo == *url).count();
             let detail = format!("{}  ·  {count} sites", crate::web::host(url));
-            self.row(p, y, row, Lead::Icon(Icon::Public), url, &detail, TEXT, self.w - 56.0 * dp);
+            self.row(p, y, row, Lead::Icon(Icon::Public), url, &detail, ink::text(), self.w - 56.0 * dp);
             self.hits.push((Rect::new(l, y, self.w - l, row), Cmd::Nothing, None));
-            self.icon_button(p, self.w - 32.0 * dp, y + row / 2.0, Icon::Delete, DIM, Cmd::RemoveRepo(i));
+            self.icon_button(p, self.w - 32.0 * dp, y + row / 2.0, Icon::Delete, ink::dim(), Cmd::RemoveRepo(i));
             y += row;
         }
-        self.row(p, y, row, Lead::Icon(Icon::Add), "Add a list", "By its address", PRIMARY, self.w - 16.0 * dp);
+        self.row(p, y, row, Lead::Icon(Icon::Add), "Add a list", "By its address", ink::primary(), self.w - 16.0 * dp);
         self.hits.push((Rect::new(l, y, self.w - l, row), Cmd::AddRepo, None));
         self.bar(p, "Sites", true);
         if !repos.is_empty() {
@@ -4186,7 +4362,7 @@ impl App {
             if let Some(label) = label {
                 if y + head > top && y < end {
                     p.fonts.bold = true;
-                    p.text(&label, 14.0 * dp, l + 16.0 * dp, y + 28.0 * dp, DIM);
+                    p.text(&label, 14.0 * dp, l + 16.0 * dp, y + 28.0 * dp, ink::dim());
                     p.fonts.bold = false;
                 }
                 continue;
@@ -4204,7 +4380,7 @@ impl App {
             let mut ty = y + 30.0 * dp + if lines.len() == 1 { 8.0 * dp } else { 0.0 };
             p.fonts.bold = true;
             for line in &lines {
-                p.text(line, 15.0 * dp, x, ty, TEXT);
+                p.text(line, 15.0 * dp, x, ty, ink::text());
                 ty += 19.0 * dp;
             }
             p.fonts.bold = false;
@@ -4216,9 +4392,9 @@ impl App {
             };
             let detail = format!("{}{page}  ·  {}", manga.chapters[c].name, ago(now.saturating_sub(t)));
             let detail = p.fonts.fit(&detail, 13.0 * dp, width);
-            p.text(&detail, 13.0 * dp, x, ty + 2.0 * dp, DIM);
+            p.text(&detail, 13.0 * dp, x, ty + 2.0 * dp, ink::dim());
             self.hits.push((Rect::new(l, y, self.w - l, row), Cmd::Open(m), Some(Cmd::Read(m, c))));
-            self.icon_button(p, self.w - 36.0 * dp, y + row / 2.0, Icon::Play, DIM, Cmd::Read(m, c));
+            self.icon_button(p, self.w - 36.0 * dp, y + row / 2.0, Icon::Play, ink::dim(), Cmd::Read(m, c));
         }
         self.bar(p, "History", false);
     }
@@ -4244,16 +4420,16 @@ impl App {
                 match line {
                     (Some(language), _) => {
                         p.fonts.bold = true;
-                        p.text(language, 14.0 * dp, l + 16.0 * dp, y + 28.0 * dp, DIM);
+                        p.text(language, 14.0 * dp, l + 16.0 * dp, y + 28.0 * dp, ink::dim());
                         p.fonts.bold = false;
                         y += head;
                     }
                     (_, Some(site)) => {
                         avatar(p, site, Rect::new(l + 16.0 * dp, y + 12.0 * dp, 40.0 * dp, 40.0 * dp), dp);
                         let x = l + 72.0 * dp;
-                        p.text(site.name(), 16.0 * dp, x, y + 29.0 * dp, TEXT);
-                        p.text(site.domain(), 13.0 * dp, x, y + 48.0 * dp, DIM);
-                        p.icon(Icon::Search, self.w - 32.0 * dp, y + row / 2.0, 22.0 * dp, DIM);
+                        p.text(site.name(), 16.0 * dp, x, y + 29.0 * dp, ink::text());
+                        p.text(site.domain(), 13.0 * dp, x, y + 48.0 * dp, ink::dim());
+                        p.icon(Icon::Search, self.w - 32.0 * dp, y + row / 2.0, 22.0 * dp, ink::dim());
                         self.hits.push((Rect::new(l, y, self.w - l, row), Cmd::Site(site), None));
                         y += row;
                     }
@@ -4262,7 +4438,7 @@ impl App {
                             0 => "Add a list of sites first".to_string(),
                             known => format!("{known} sites to choose from, or more lists"),
                         };
-                        self.row(p, y, row, Lead::Icon(Icon::Add), "Add sites", &detail, PRIMARY, self.w - 16.0 * dp);
+                        self.row(p, y, row, Lead::Icon(Icon::Add), "Add sites", &detail, ink::primary(), self.w - 16.0 * dp);
                         self.hits.push((Rect::new(l, y, self.w - l, row), Cmd::Extensions, None));
                         y += row;
                     }
@@ -4289,27 +4465,27 @@ impl App {
             self.grid_item(p, &t.id(), &t.name, r, 0.0);
             if self.store.shelf.titles.iter().any(|k| k.site == t.site && k.url == t.url) {
                 // Mihon dims what is already in the library.
-                p.shade(r, BG, 0.5);
-                p.round_corners(r, 6.0 * dp, BG);
-                self.badges(p, x + 4.0 * dp, y + 4.0 * dp, &[("In library".into(), PRIMARY, ON_PRIMARY)]);
+                p.shade(r, ink::bg(), 0.5);
+                p.round_corners(r, 6.0 * dp, ink::bg());
+                self.badges(p, x + 4.0 * dp, y + 4.0 * dp, &[("In library".into(), ink::primary(), ink::on_primary())]);
             }
             self.hits.push((r, Cmd::Result(i), None));
         }
         let below = if b.titles.is_empty() { self.h * 0.42 } else { top + list - scroll + 12.0 * dp };
         let r = Rect::new(l + 16.0 * dp, below, self.w - l - 32.0 * dp, 24.0 * dp);
         if b.request.is_some() {
-            p.centered("Loading…", 15.0 * dp, r, DIM);
+            p.centered("Loading…", 15.0 * dp, r, ink::dim());
         } else if let Some(e) = &b.error {
             let e = p.fonts.fit(e, 15.0 * dp, r.w);
-            p.centered(&e, 15.0 * dp, r, DIM);
+            p.centered(&e, 15.0 * dp, r, ink::dim());
             let r = Rect::new(l + (self.w - l) / 2.0 - 70.0 * dp, below + 34.0 * dp, 140.0 * dp, 40.0 * dp);
             let again = if b.page == 0 { Cmd::Enter } else { Cmd::MoreResults };
-            self.button(p, r, "Try again", CARD, TEXT, again);
+            self.button(p, r, "Try again", ink::card(), ink::text(), again);
         } else if b.titles.is_empty() {
             self.empty(p, &["Nothing found."]);
         } else if b.more && below < end {
             // Reaching the end fetches the next page.
-            p.centered("Loading…", 15.0 * dp, r, DIM);
+            p.centered("Loading…", 15.0 * dp, r, ink::dim());
             self.wants_more = true;
         }
         self.text_bar(p, &b.query, &format!("Search {}", b.site.name()), Icon::Search);
@@ -4321,9 +4497,7 @@ impl App {
         let l = self.left;
         let shown = self.library.iter().filter(|m| m.online.as_ref().is_none_or(|o| o.kept));
         let total: usize = shown.map(|m| m.chapters.len()).sum();
-        let folders = self.bases.iter().map(|b| b.display().to_string()).collect::<Vec<_>>().join(", ");
         let found = format!("{} titles, {}", self.kept, chapters(total));
-        let folder = if self.desktop { Cmd::Folder } else { Cmd::Nothing };
         let state = match (self.scanned, self.refreshing) {
             (false, _) => "Scanning…".into(),
             (_, 0) => found,
@@ -4335,35 +4509,19 @@ impl App {
             (n, _) if self.store.paused => format!("{} waiting, paused", chapters(n)),
             (n, _) => format!("{} left", chapters(n)),
         };
-        let every = match self.store.check_hours {
-            0 => "Off".to_string(),
-            168 => "Once a week".into(),
-            h => format!("Every {h} hours"),
-        };
-        let fetch = self.download_rows().iter().map(|r| format!("{}: {}", r.3, r.2)).collect::<Vec<_>>().join(" · ");
         let categories = match self.store.categories.len() {
             0 => "None yet, tap to add".into(),
             _ => self.store.categories.join(", "),
         };
         let mut rows = vec![
-            (Icon::ReaderMode, "Default reading mode".to_string(), self.store.default_mode.label().to_string(), Cmd::DefaultMode),
-            (Icon::TwoPages, "On wide screens".into(), self.store.default_spread.label().into(), Cmd::DefaultSpread),
+            (Icon::Download, "Download queue".to_string(), downloads, Cmd::Downloads),
             (Icon::Label, "Categories".into(), categories, Cmd::Categories),
-            (Icon::Restore, "Import from Mihon".into(), "Online titles, reading progress and categories".into(), Cmd::Backups),
             (Icon::Refresh, "Refresh library".into(), state, Cmd::Rescan),
-            (Icon::Download, "Download queue".into(), downloads, Cmd::Downloads),
-            (Icon::Update, "Look for new chapters".into(), every, Cmd::CheckEvery),
-            (Icon::ReaderMode, "Reader settings".into(), "Borders, background, taps, brightness".into(), Cmd::ReaderSettings),
-            (Icon::Downloaded, "Downloads".into(), fetch, Cmd::DownloadSettings),
-            (Icon::Folder, "Folders".into(), if folders.is_empty() { "None found".into() } else { folders }, folder),
-            (Icon::Storage, "Unsupported files".into(), format!("{} skipped (PDF, MOBI, AVIF)", self.skipped), Cmd::Nothing),
-            (Icon::NewReleases, "App updates".into(), self.update_detail(), Cmd::Updates),
-            (Icon::Update, "Look for app updates".into(), if self.store.auto_update { "Each time the app opens" } else { "Off" }.into(), Cmd::AutoUpdate),
-            (Icon::Info, format!("About · version {}", env!("CARGO_PKG_VERSION")), "Based on Mihon (Apache 2.0). Not affiliated. Tap for the changes.".into(), Cmd::Changes),
+            (Icon::Settings, "Settings".into(), "Theme, language, reader, downloads and more".into(), Cmd::Settings),
+            (Icon::Info, "About".into(), "Version, changes, licence".into(), Cmd::Section(Section::About)),
         ];
-        if self.desktop {
-            let keys = "Arrows or Space: pages · M: menu · V: reading mode · D: two pages · Ctrl+F: search · F11: full screen · Esc: back";
-            rows.insert(13, (Icon::Keyboard, "Keyboard".into(), keys.into(), Cmd::Nothing));
+        if self.release.is_some() {
+            rows.insert(0, (Icon::NewReleases, "App updates".into(), self.update_detail(), Cmd::Updates));
         }
         let (row, logo) = (72.0 * dp, 160.0 * dp);
         let top = self.top;
@@ -4375,24 +4533,24 @@ impl App {
         let y = top - scroll;
         let (cx, width) = (l + (self.w - l) / 2.0, self.w - l);
         let mark = Rect::new(cx - 36.0 * dp, y + 28.0 * dp, 72.0 * dp, 72.0 * dp);
-        p.round_rect(mark, 22.0 * dp, PRIMARY_BOX);
-        p.icon(Icon::Book, cx, mark.y + 36.0 * dp, 42.0 * dp, ON_PRIMARY_BOX);
+        p.round_rect(mark, 22.0 * dp, ink::primary_box());
+        p.icon(Icon::Book, cx, mark.y + 36.0 * dp, 42.0 * dp, ink::on_primary_box());
         p.fonts.bold = true;
-        p.centered("Rust Manga", 18.0 * dp, Rect::new(l, y + 108.0 * dp, width, 24.0 * dp), TEXT);
+        p.centered("Rust Manga", 18.0 * dp, Rect::new(l, y + 108.0 * dp, width, 24.0 * dp), ink::text());
         p.fonts.bold = false;
         let version = format!("Version {}", env!("CARGO_PKG_VERSION"));
-        p.centered(&version, 13.0 * dp, Rect::new(l, y + 130.0 * dp, width, 20.0 * dp), DIM);
-        p.fill(Rect::new(l, y + logo - 1.0, width, 1.0), LINE);
+        p.centered(&version, 13.0 * dp, Rect::new(l, y + 130.0 * dp, width, 20.0 * dp), ink::dim());
+        p.fill(Rect::new(l, y + logo - 1.0, width, 1.0), ink::line());
         for (i, (icon, title, detail, cmd)) in rows.into_iter().enumerate() {
             let y = y + logo + i as f32 * row;
             if y + row < 0.0 || y > end {
                 continue;
             }
-            self.row(p, y, row, Lead::Icon(icon), &title, &detail, TEXT, self.w - 16.0 * dp);
+            self.row(p, y, row, Lead::Icon(icon), &title, &detail, ink::text(), self.w - 16.0 * dp);
             self.hits.push((Rect::new(l, y, self.w - l, row), cmd, None));
         }
         // Only the space of the system's status bar stays clear.
-        p.fill(Rect::new(l, 0.0, self.w - l, self.top), BG);
+        p.fill(Rect::new(l, 0.0, self.w - l, self.top), ink::bg());
     }
 
     fn draw_reader(&mut self, p: &mut Painter) {
@@ -4400,7 +4558,8 @@ impl App {
         let look = self.store.look;
         let r = self.reader.as_mut().unwrap();
         r.update(&self.loader, w, h, (760.0 * dp).min(w * look.width as f32 / 10.0));
-        let end = r.draw(p, 15.0 * dp);
+        let paper = ink::on_paper(look.background % 3 == 2);
+        let end = r.draw(p, 15.0 * dp, paper.dim);
         if look.dim > 0 {
             p.shade(Rect::new(0.0, 0.0, w, h), BLACK, look.dim as f32 / 10.0);
         }
@@ -4411,20 +4570,20 @@ impl App {
         let manga = self.library[m].clone();
         if let Some(r) = end {
             let line = |i: f32| Rect::new(r.x + 24.0 * dp, r.y + h * 0.4 + i * 26.0 * dp, w - 48.0 * dp, 26.0 * dp);
-            p.centered("Finished", 14.0 * dp, line(-2.0), DIM);
+            p.centered("Finished", 14.0 * dp, line(-2.0), paper.dim);
             p.fonts.bold = true;
-            p.centered(&manga.chapters[c].name, 18.0 * dp, line(-1.0), TEXT);
+            p.centered(&manga.chapters[c].name, 18.0 * dp, line(-1.0), paper.text);
             p.fonts.bold = false;
             match manga.chapters.get(c + 1) {
                 Some(next) => {
-                    p.centered("Next", 14.0 * dp, line(1.0), DIM);
+                    p.centered("Next", 14.0 * dp, line(1.0), paper.dim);
                     p.fonts.bold = true;
-                    p.centered(&next.name, 18.0 * dp, line(2.0), TEXT);
+                    p.centered(&next.name, 18.0 * dp, line(2.0), paper.text);
                     p.fonts.bold = false;
                     let b = Rect::new(r.x + w / 2.0 - 90.0 * dp, line(4.0).y, 180.0 * dp, 48.0 * dp);
-                    self.button(p, b, "Next chapter", PRIMARY, ON_PRIMARY, Cmd::Chapter(true));
+                    self.button(p, b, "Next chapter", paper.primary, paper.on_primary, Cmd::Chapter(true));
                 }
-                None => p.centered("There is no next chapter", 15.0 * dp, line(1.5), DIM),
+                None => p.centered("There is no next chapter", 15.0 * dp, line(1.5), paper.dim),
             }
         }
         let counter = match shown + 1 {
@@ -4438,22 +4597,22 @@ impl App {
                 let r = Rect::new((w - tw) / 2.0, h - self.bottom - 24.0 * dp, tw, 20.0 * dp);
                 p.shade(r, BLACK, 0.55);
                 p.round_corners(r, 6.0 * dp, BLACK);
-                p.centered(&counter, size, r, TEXT);
+                p.centered(&counter, size, r, WHITE);
             }
             return;
         }
 
         let bar = Rect::new(0.0, 0.0, w, self.top + 64.0 * dp);
-        p.shade(bar, BAR, 0.95);
+        p.shade(bar, ink::bar(), 0.95);
         self.hits.push((bar, Cmd::Nothing, None));
-        self.icon_button(p, 28.0 * dp, self.top + 32.0 * dp, Icon::Back, TEXT, Cmd::Back);
+        self.icon_button(p, 28.0 * dp, self.top + 32.0 * dp, Icon::Back, ink::text(), Cmd::Back);
         let width = w - 80.0 * dp;
         p.fonts.bold = true;
         let title = p.fonts.fit(&manga.title, 17.0 * dp, width);
-        p.text(&title, 17.0 * dp, 64.0 * dp, self.top + 28.0 * dp, TEXT);
+        p.text(&title, 17.0 * dp, 64.0 * dp, self.top + 28.0 * dp, ink::text());
         p.fonts.bold = false;
         let name = p.fonts.fit(&manga.chapters[c].name, 13.5 * dp, width);
-        p.text(&name, 13.5 * dp, 64.0 * dp, self.top + 48.0 * dp, DIM);
+        p.text(&name, 13.5 * dp, 64.0 * dp, self.top + 48.0 * dp, ink::dim());
 
         let y = h - self.bottom - 136.0 * dp;
         let bar = Rect::new(0.0, y, w, h - y);
@@ -4464,31 +4623,31 @@ impl App {
         let rtl = mode == Mode::RightToLeft;
         let row = y + 12.0 * dp;
         for (cx, forward, icon) in [(32.0 * dp, rtl, Icon::Previous), (w - 32.0 * dp, !rtl, Icon::Next)] {
-            p.circle(cx, row + 24.0 * dp, 24.0 * dp, BAR);
-            self.icon_button(p, cx, row + 24.0 * dp, icon, TEXT, Cmd::Chapter(forward));
+            p.circle(cx, row + 24.0 * dp, 24.0 * dp, ink::bar());
+            self.icon_button(p, cx, row + 24.0 * dp, icon, ink::text(), Cmd::Chapter(forward));
         }
         let pill = Rect::new(64.0 * dp, row, w - 128.0 * dp, 48.0 * dp);
-        p.round_rect(pill, 24.0 * dp, BAR);
+        p.round_rect(pill, 24.0 * dp, ink::bar());
         let (first, total) = ((if shown == 0 { 0 } else { last }).min(n - 1) + 1, n.to_string());
         let (a, b) = if rtl { (total.clone(), first.to_string()) } else { (first.to_string(), total.clone()) };
-        p.centered(&a, 13.0 * dp, Rect::new(pill.x + 4.0 * dp, row, 40.0 * dp, 48.0 * dp), TEXT);
-        p.centered(&b, 13.0 * dp, Rect::new(pill.x + pill.w - 44.0 * dp, row, 40.0 * dp, 48.0 * dp), TEXT);
+        p.centered(&a, 13.0 * dp, Rect::new(pill.x + 4.0 * dp, row, 40.0 * dp, 48.0 * dp), ink::text());
+        p.centered(&b, 13.0 * dp, Rect::new(pill.x + pill.w - 44.0 * dp, row, 40.0 * dp, 48.0 * dp), ink::text());
         let track = Rect::new(pill.x + 48.0 * dp, row + 22.0 * dp, pill.w - 96.0 * dp, 4.0 * dp);
         // A spread counts as its last page, so that the end is reached.
         let mut f = (first - 1) as f32 / (n.max(2) - 1) as f32;
         if rtl {
             f = 1.0 - f;
         }
-        p.round_rect(track, 2.0 * dp, LINE);
+        p.round_rect(track, 2.0 * dp, ink::line());
         let filled = if rtl {
             Rect { x: track.x + track.w * f, w: track.w * (1.0 - f), ..track }
         } else {
             Rect { w: track.w * f, ..track }
         };
         if filled.w > 1.0 {
-            p.round_rect(filled, 2.0 * dp, PRIMARY);
+            p.round_rect(filled, 2.0 * dp, ink::primary());
         }
-        p.circle(track.x + track.w * f, track.y + track.h / 2.0, 9.0 * dp, PRIMARY);
+        p.circle(track.x + track.w * f, track.y + track.h / 2.0, 9.0 * dp, ink::primary());
         self.slider = Some(Rect::new(track.x - 8.0 * dp, row, track.w + 16.0 * dp, 48.0 * dp));
 
         // Settings as tonal buttons with an icon and a word.
@@ -4502,9 +4661,9 @@ impl App {
         let mut x = (w - widths.iter().sum::<f32>() - 8.0 * dp * (widths.len() - 1) as f32) / 2.0;
         for ((icon, label, cmd), bw) in buttons.into_iter().zip(widths) {
             let r = Rect::new(x.max(8.0 * dp), row + 64.0 * dp, bw, 44.0 * dp);
-            p.round_rect(r, 22.0 * dp, BAR);
-            p.icon(icon, r.x + 26.0 * dp, r.y + 22.0 * dp, 20.0 * dp, PRIMARY);
-            p.text(label, size, r.x + 44.0 * dp, r.y + 27.0 * dp, TEXT);
+            p.round_rect(r, 22.0 * dp, ink::bar());
+            p.icon(icon, r.x + 26.0 * dp, r.y + 22.0 * dp, 20.0 * dp, ink::primary());
+            p.text(label, size, r.x + 44.0 * dp, r.y + 27.0 * dp, ink::text());
             self.hits.push((r, cmd, None));
             x += bw + 8.0 * dp;
         }
@@ -4522,8 +4681,8 @@ impl App {
         let height = rows.len() as f32 * row + 16.0 * dp;
         let top = (bottom - 8.0 * dp - height).max(self.top + 72.0 * dp);
         let card = Rect::new((self.w - width) / 2.0, top, width, bottom - 8.0 * dp - top);
-        p.round_rect(Rect { y: card.y + 2.0 * dp, ..card }, 20.0 * dp, SHADOW);
-        p.round_rect(card, 20.0 * dp, CARD);
+        p.round_rect(Rect { y: card.y + 2.0 * dp, ..card }, 20.0 * dp, ink::shadow());
+        p.round_rect(card, 20.0 * dp, ink::card());
         self.hits.push((card, Cmd::Nothing, None));
         let mut y = card.y + 8.0 * dp;
         for (icon, name, value, on, cmd) in rows {
@@ -4531,17 +4690,17 @@ impl App {
                 break;
             }
             let r = Rect::new(card.x, y, card.w, row);
-            p.icon(icon, r.x + 28.0 * dp, y + row / 2.0, 22.0 * dp, DIM);
+            p.icon(icon, r.x + 28.0 * dp, y + row / 2.0, 22.0 * dp, ink::dim());
             let size = 15.0 * dp;
             let name = p.fonts.fit(name, size, card.w * 0.55);
-            p.text(&name, size, r.x + 56.0 * dp, y + row / 2.0 + 5.0 * dp, TEXT);
+            p.text(&name, size, r.x + 56.0 * dp, y + row / 2.0 + 5.0 * dp, ink::text());
             let right = r.x + r.w - 16.0 * dp;
             match on {
                 Some(on) => switch(p, right, y + row / 2.0, on, dp),
                 None => {
                     let value = p.fonts.fit(&value, 14.0 * dp, card.w * 0.4);
                     let vw = p.fonts.width(&value, 14.0 * dp);
-                    p.text(&value, 14.0 * dp, right - vw, y + row / 2.0 + 5.0 * dp, PRIMARY);
+                    p.text(&value, 14.0 * dp, right - vw, y + row / 2.0 + 5.0 * dp, ink::primary());
                 }
             }
             self.hits.push((r, cmd, None));
