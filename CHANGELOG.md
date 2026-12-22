@@ -1,5 +1,18 @@
 # Changes
 
+## 0.13.0
+
+- Settings are a page of their own in More, in sections as in Mihon:
+  General, Appearance, Library, Reader, Downloads, Browse, Data and storage,
+  About
+- Themes: light, dark, black for AMOLED screens, or as the system
+- The app speaks Ukrainian: as the system, or as chosen in General
+- Screens, menus and switches move smoothly; this can be turned off in
+  Appearance
+- Touchpads: pages and lists follow the fingers without jerks, a swipe to the
+  side turns one page, and pinching zooms
+- Messages on a white reader background can be read
+
 ## 0.12.1
 
 - New versions are looked for each time the app opens, and when it comes

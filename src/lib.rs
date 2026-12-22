@@ -5,6 +5,7 @@ pub mod bitmap;
 #[cfg(not(target_os = "android"))]
 pub mod desktop;
 pub mod icon;
+pub mod lang;
 pub mod library;
 pub mod loader;
 pub mod names;

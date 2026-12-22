@@ -1,6 +1,6 @@
 [package]
 name = "rustmanga"
-version = "0.12.1"
+version = "0.13.0"
 description = "A fast native manga reader for Linux, Windows and Android"
 edition = "2021"
 license = "Apache-2.0"
@@ -28,6 +28,7 @@ dirs = "6"
 fontdb = "0.23"
 rfd = "0.15"
 softbuffer = "0.4"
+sys-locale = "0.3"
 winit = "0.30"
 
 [target.'cfg(target_os = "android")'.dependencies]

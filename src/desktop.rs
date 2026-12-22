@@ -1,6 +1,7 @@
 //! Linux, Windows and macOS front end: a native window, mouse and keyboard.
 
 use crate::app::{Action, App, Key, Phase, Touch};
+use crate::lang::tr;
 use crate::library::Root;
 use crate::loader::{Loader, Places};
 use crate::store::Store;
@@ -14,7 +15,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key as WinitKey, KeyCode, ModifiersState, NamedKey, PhysicalKey};
-use winit::window::{Fullscreen, Icon, Window, WindowId};
+use winit::window::{Fullscreen, Icon, Theme, Window, WindowId};
 
 /// Sent to the window's thread from background threads.
 enum Wake {
@@ -121,6 +122,12 @@ fn shortcut(typed: &str, physical: PhysicalKey) -> String {
 }
 
 impl Desktop {
+    /// Passes on the system's theme and language.
+    fn dress(&mut self, theme: Option<Theme>) {
+        let language = sys_locale::get_locale().unwrap_or_default();
+        self.app.set_system(theme == Some(Theme::Light), &language);
+    }
+
     fn now(&self) -> f64 {
         self.clock.elapsed().as_secs_f64()
     }
@@ -143,13 +150,14 @@ impl Desktop {
             return;
         }
         let proxy = self.proxy.clone();
+        let (title, kinds) = if backup { (tr("Choose a Mihon backup"), tr("Backups")) } else { (tr("Choose your manga folder"), "") };
         let pick = move || {
             let dialog = rfd::FileDialog::new();
             let choice = if backup {
-                let dialog = dialog.set_title("Choose a Mihon backup").add_filter("Backups", &["tachibk", "gz"]);
+                let dialog = dialog.set_title(title).add_filter(kinds, &["tachibk", "gz"]);
                 dialog.pick_file().map(Wake::Backup)
             } else {
-                dialog.set_title("Choose your manga folder").pick_folder().map(Wake::Folder)
+                dialog.set_title(title).pick_folder().map(Wake::Folder)
             };
             let _ = proxy.send_event(choice.unwrap_or(Wake::Cancelled));
         };
@@ -211,7 +219,7 @@ impl Desktop {
         let text = arboard::Clipboard::new().and_then(|mut c| c.get_text()).unwrap_or_default();
         let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
         if line.is_empty() {
-            self.app.say("Nothing to paste");
+            self.app.say(tr("Nothing to paste"));
         } else {
             self.app.text(&line);
         }
@@ -279,6 +287,7 @@ impl ApplicationHandler<Wake> for Desktop {
         let window = Rc::new(events.create_window(attributes).expect("cannot open a window"));
         let context = softbuffer::Context::new(window.clone()).expect("cannot draw to the window");
         let surface = softbuffer::Surface::new(&context, window.clone()).expect("cannot draw to the window");
+        self.dress(window.theme());
         self.screen = Some(Screen { window, surface });
         self.redraw();
     }
@@ -315,6 +324,7 @@ impl ApplicationHandler<Wake> for Desktop {
                 return;
             }
             WindowEvent::RedrawRequested => return self.draw(),
+            WindowEvent::ThemeChanged(theme) => self.dress(Some(theme)),
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = (position.x as f32, position.y as f32);

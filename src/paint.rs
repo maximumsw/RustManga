@@ -256,7 +256,7 @@ pub struct Painter<'a> {
 }
 
 /// `f` of 256 parts `b` over `a`, for all channels at once.
-fn mix(a: u32, b: u32, f: u32) -> u32 {
+pub fn mix(a: u32, b: u32, f: u32) -> u32 {
     const M: u32 = 0x00ff_00ff;
     let low = ((a & M) * (256 - f) + (b & M) * f) >> 8 & M;
     let high = ((a >> 8 & M) * (256 - f) + (b >> 8 & M) * f) & !M;
@@ -294,6 +294,22 @@ impl Painter<'_> {
                 row.fill(c);
             } else {
                 row.iter_mut().for_each(|p| *p = mix(*p, c, f));
+            }
+        }
+    }
+
+    /// Draws something within `r` so that only `alpha` of it shows.
+    pub fn faded(&mut self, r: Rect, alpha: f32, draw: impl FnOnce(&mut Self)) {
+        let (x0, y0, x1, y1) = self.clip(r);
+        if alpha >= 1.0 || x0 >= x1 {
+            return draw(self);
+        }
+        let (w, f) = (self.w, (alpha.max(0.0) * 256.0) as u32);
+        let before: Vec<u32> = (y0..y1).flat_map(|y| self.px[y * w..][x0..x1].iter().copied()).collect();
+        draw(self);
+        for (y, old) in (y0..y1).zip(before.chunks_exact(x1 - x0)) {
+            for (p, o) in self.px[y * w..][x0..x1].iter_mut().zip(old) {
+                *p = mix(*o, *p, f);
             }
         }
     }
@@ -684,6 +700,31 @@ pub mod ink {
     }
 }
 
+/// Blends the new screen in `px` over the `old` one: `f` of 256 of it shows.
+/// The old one is moved left by `out` pixels and the new one by `come`.
+pub fn cross(px: &mut [u32], old: &[u32], w: usize, f: u32, out: i32, come: i32) {
+    let mut line = vec![0; w];
+    for (new, old) in px.chunks_exact_mut(w).zip(old.chunks_exact(w)) {
+        let (o, n) = (shifted(old, out), shifted(new, come));
+        let (from, to) = (o.0.max(n.0), o.1.min(n.1));
+        let (a, b) = (&old[(from as i32 + out) as usize..], &new[(from as i32 + come) as usize..]);
+        for ((l, a), b) in line[from..to].iter_mut().zip(a).zip(b) {
+            *l = mix(*a, *b, f);
+        }
+        // Where one of them has moved away, its nearest pixel goes on.
+        let at = |row: &[u32], x: usize, by: i32| row[(x as i32 + by).clamp(0, w as i32 - 1) as usize];
+        for x in (0..from).chain(to..w) {
+            line[x] = mix(at(old, x, out), at(new, x, come), f);
+        }
+        new.copy_from_slice(&line);
+    }
+}
+
+/// The part of a line that stays inside when moved left by `by`.
+fn shifted(line: &[u32], by: i32) -> (usize, usize) {
+    ((-by).max(0) as usize, line.len() - by.max(0) as usize)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -715,5 +756,16 @@ mod tests {
         assert_eq!(mix(TEXT, BG, 0), TEXT);
         assert_eq!(mix(TEXT, BG, 256), BG);
         assert_eq!(hex(0x102030), crate::bitmap::rgb(0x10, 0x20, 0x30));
+    }
+
+    #[test]
+    fn screens_cross() {
+        let (old, new) = ([1u32, 2, 3, 4].map(hex), [5u32, 6, 7, 8].map(hex));
+        let mut px = new;
+        cross(&mut px, &old, 4, 256, 1, -1);
+        assert_eq!(px, [5, 5, 6, 7].map(hex));
+        let mut px = new;
+        cross(&mut px, &old, 4, 0, 1, -1);
+        assert_eq!(px, [2, 3, 4, 4].map(hex));
     }
 }

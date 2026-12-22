@@ -1,6 +1,7 @@
 //! Android front end: window, touches, the back button and the permission.
 
 use crate::app::{Action, App, Key, Touch};
+use crate::lang::{fill, message, tr};
 use crate::library::Root;
 use crate::loader::{Loader, Places};
 use crate::store::Store;
@@ -9,6 +10,7 @@ use android_activity::input::{InputEvent, KeyAction, Keycode, MotionAction};
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent, WindowManagerFlags};
 use jni::objects::{JObject, JValue};
 use jni::{JNIEnv, JavaVM};
+use ndk::configuration::UiModeNight;
 use ndk::hardware_buffer_format::HardwareBufferFormat;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -264,7 +266,7 @@ fn notify(app: &AndroidApp, title: &str, text: &str, package: Option<&str>, busy
         let manager =
             env.call_method(activity, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;", &[JValue::Object(&service)])?.l()?;
         let id = env.new_string("updates")?;
-        let label = env.new_string("App updates")?;
+        let label = env.new_string(tr("App updates"))?;
         // IMPORTANCE_DEFAULT: in the list and the status bar, with a sound.
         let channel = env.new_object(
             "android/app/NotificationChannel",
@@ -340,31 +342,31 @@ fn perform(android: &AndroidApp, app: &mut App) {
             Action::Paste => match clipboard(android) {
                 // One line: a field here holds a name or an address.
                 Some(text) if !text.trim().is_empty() => app.text(text.split_whitespace().collect::<Vec<_>>().join(" ").as_str()),
-                _ => app.say("Nothing to paste"),
+                _ => app.say(tr("Nothing to paste")),
             },
             Action::Install(file) => {
                 if !install(android, &file) {
-                    app.say("Cannot open the installer");
+                    app.say(tr("Cannot open the installer"));
                 }
             }
             Action::AskNotifications => ask_notifications(android),
             Action::Downloading(version) => {
-                notify(android, &format!("Downloading RustManga {version}"), "The update is on its way", None, true);
+                notify(android, &fill("Downloading RustManga {}", &[&version]), tr("The update is on its way"), None, true);
             }
             Action::Downloaded(file, version) => match publish(android, &file) {
                 Some(uri) => {
-                    notify(android, &format!("RustManga {version} is downloaded"), "Tap to install the update", Some(&uri), false);
+                    notify(android, &fill("RustManga {} is downloaded", &[&version]), tr("Tap to install the update"), Some(&uri), false);
                 }
                 None => {
-                    notify(android, "The update failed", "Cannot save the downloaded package", None, false);
+                    notify(android, tr("The update failed"), tr("Cannot save the downloaded package"), None, false);
                 }
             },
             Action::UpdateFailed(why) => {
-                notify(android, "The update could not be downloaded", &why, None, false);
+                notify(android, tr("The update could not be downloaded"), &message(&why), None, false);
             }
             Action::Open(url) => {
                 if !open_page(android, &url) {
-                    app.say("No browser found");
+                    app.say(tr("No browser found"));
                 }
             }
             // Android finds the library and the backups by itself; an
@@ -381,6 +383,13 @@ fn perform(android: &AndroidApp, app: &mut App) {
             }
         }
     }
+}
+
+/// Passes on the system's theme and language.
+fn dress(android: &AndroidApp, app: &mut App) {
+    let config = android.config();
+    let light = config.ui_mode_night() == UiModeNight::No;
+    app.set_system(light, config.language().as_deref().unwrap_or(""));
 }
 
 fn draw(android: &AndroidApp, app: &mut App) {
@@ -417,6 +426,7 @@ fn android_main(android: AndroidApp) {
     let places = Places::new(private.as_deref(), Some(storage.join("RustManga")));
     let loader = Loader::new(places, Internet::new(), move || waker.wake());
     let mut app = App::new(Some(Root::Storage(storage)), store, loader, has_permission(&android));
+    dress(&android, &mut app);
     let clock = Instant::now();
 
     loop {
@@ -453,6 +463,9 @@ fn android_main(android: AndroidApp) {
         if quit {
             app.save();
             return;
+        }
+        if redraw {
+            dress(&android, &mut app);
         }
         if came_back {
             app.came_back();

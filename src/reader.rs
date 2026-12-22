@@ -2,6 +2,7 @@
 
 use crate::library::Page;
 use crate::loader::{Job, Loader, PageImage, PageJob};
+use crate::lang::{fill, message, tr};
 use crate::paint::{Painter, Rect};
 use crate::store::{Mode, Spread};
 use std::collections::{HashMap, HashSet};
@@ -436,8 +437,8 @@ impl Reader {
                 };
                 p.image(best, r);
             }
-            Some(Slot::Failed(e)) => p.centered(&format!("Page {}: {e}", i + 1), size, centre, ink),
-            _ => p.centered("Loading…", size, centre, ink),
+            Some(Slot::Failed(e)) => p.centered(&fill("Page {}: {}", &[&(i + 1), &message(e)]), size, centre, ink),
+            _ => p.centered(tr("Loading…"), size, centre, ink),
         }
     }
 

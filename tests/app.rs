@@ -1198,3 +1198,37 @@ fn settings_and_themes() {
     d.app.set_system(true, "en-GB");
     assert_eq!(corner(&mut d), dark, "kept after a restart");
 }
+
+#[test]
+fn ukrainian_and_animations() {
+    let t = fixture("moving");
+    let mut d = Driver::new(&t);
+    d.press("Tab(More)");
+    d.press("Settings");
+    d.press("Section(General)");
+    let english = d.app.render().to_vec();
+    d.press("Languages");
+    d.press("Language(2)");
+    assert!(d.app.render() != english.as_slice(), "in Ukrainian now");
+    assert!(d.state(&t).contains("language\t2\n"), "{}", d.state(&t));
+
+    // A screen comes over several frames, and ends as it is without them.
+    let steps = |d: &mut Driver| {
+        d.app.back();
+        let mut frames = vec![d.app.render().to_vec()];
+        while d.app.next_frame().is_some() && frames.len() < 100 {
+            d.t += 0.016;
+            d.app.tick(d.t);
+            frames.push(d.app.render().to_vec());
+        }
+        frames
+    };
+    let moving = steps(&mut d);
+    assert!((8..40).contains(&moving.len()), "{} frames", moving.len());
+    assert!(moving[0] != moving[4] && moving[4] != *moving.last().unwrap());
+    d.press("Section(Appearance)");
+    d.press("Motion");
+    let still = steps(&mut d);
+    assert_eq!(still.len(), 1);
+    assert!(still[0] == *moving.last().unwrap(), "the same settings page");
+}

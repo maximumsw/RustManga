@@ -13,7 +13,9 @@ and is being extended in stages; it is not a full port.
 - Chapters as image folders, CBZ/ZIP, CBR/RAR, CB7/7Z, CBT/TAR or EPUB;
   JPEG, PNG, WebP, GIF and BMP pages
 - Right-to-left, left-to-right and long strip reading; zoom in the paged modes
-- Reader settings, in the reader's menu and in More: crop white or black
+- Light, dark and black (AMOLED) themes, or as the system; English and
+  Ukrainian; smooth changes of screen, which can be turned off
+- Reader settings, in the reader's menu and in Settings: crop white or black
   borders, black, grey or white background, space between strip pages, strip
   width, page number, which way taps turn pages (or none), darker pages,
   keeping the screen on, and on Android the volume keys
@@ -26,13 +28,13 @@ and is being extended in stages; it is not a full port.
   are added by their address. Sites made with the WordPress themes Madara and
   MangaThemesia, or by Iken or Keyoapp, need only a line in such a list
 - An Updates tab with the new chapters of the library, which the app looks
-  for by itself (every 24 hours unless changed in More), and can download
+  for by itself (every 24 hours unless changed in Settings), and can download
   as soon as they are found
 - A download queue that survives restarts, with pause and cancel
 - Mihon's download menu (next chapter, next 5, 10 or 25, unread, all), deleting
   a chapter after reading it (the last read one, or up to the 5th before it;
   bookmarked chapters stay) and downloading 2, 3, 5 or 10 chapters ahead while
-  reading, set in More, "Downloads"
+  reading, set in Settings, "Downloads"
 - A menu on each chapter (long press or right click): read or unread, mark
   the ones before as read, bookmark, download or delete; the chapter list can
   show only unread, downloaded or bookmarked chapters, oldest or newest first
@@ -71,11 +73,11 @@ library, or downloaded by chapter (the arrow in a circle) or several at once
 check mark twice deletes the file.
 
 The app looks for new chapters of the library's online titles when it starts
-and while it runs, every 24 hours by default (More, "Look for new chapters":
+and while it runs, every 24 hours by default (Settings, Library, "Look for new chapters":
 off, 6, 12, 24 or 48 hours, or once a week); Refresh in Updates or More does it
 at once, and opening a title does it every three hours at most. What it finds
 is listed in Updates, newest first, with the number of unread ones on the tab.
-More, "Download new chapters" downloads them straight away.
+Settings, Downloads, "Download new chapters" downloads them straight away.
 
 Chapters that Mihon has downloaded are recognised, shown as "On device" and
 read from there. The app's own downloads are CBZ files laid out and named like
@@ -122,7 +124,7 @@ check, or with images in AVIF, cannot be read yet.
 
 ## Importing from Mihon
 
-Open More, Import from Mihon, and pick a `.tachibk` file. Backups in the manga
+Open More, Settings, Data and storage, Import from Mihon, and pick a `.tachibk` file. Backups in the manga
 folder and in Downloads are listed; on a computer, any file can be chosen or
 dropped into the window. Backups made by Suwayomi and Aniyomi also work.
 

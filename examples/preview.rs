@@ -215,6 +215,27 @@ fn main() {
         s.app.render();
     }
     println!("library frame: {:?}", frame.elapsed() / 30);
+    // How long frames take while a title opens.
+    let (_, x, y) = s.app.targets().into_iter().find(|t| t.0 == "Open(1)").unwrap();
+    s.app.touch(Touch::Down, 0, x, y, s.t);
+    s.t += 0.04;
+    s.app.touch(Touch::Up, 0, x, y, s.t);
+    let (mut frames, mut worst) = (0, Duration::ZERO);
+    let start = Instant::now();
+    while frames == 0 || s.app.next_frame().is_some() {
+        let one = Instant::now();
+        s.t += 0.016;
+        s.app.tick(s.t);
+        s.app.render();
+        worst = worst.max(one.elapsed());
+        frames += 1;
+        if frames == 5 {
+            s.shot("13opening.png");
+        }
+    }
+    println!("opening: {frames} frames, {:?} each with a screenshot, worst {worst:?}", start.elapsed() / frames);
+    s.app.back();
+    s.settle();
     // The library's sheet, and other ways to show titles.
     s.press("Sort");
     s.press("LibraryFilter(1)");
@@ -246,6 +267,37 @@ fn main() {
     s.press("LibraryDisplay(0)");
     s.app.back();
     s.settle();
+    // In Ukrainian and light.
+    s.app.set_system(true, "uk");
+    s.shot("16library.png");
+    s.press("Tab(More)");
+    s.shot("16more.png");
+    s.press("Settings");
+    s.shot("16settings.png");
+    for name in ["General", "Reader", "Library", "Downloads"] {
+        s.press(&format!("Section({name})"));
+        s.shot(&format!("16{name}.png"));
+        s.app.back();
+        s.settle();
+    }
+    s.app.back();
+    s.settle();
+    s.press("Tab(Browse)");
+    s.press("Extensions");
+    s.shot("16sites.png");
+    s.app.back();
+    s.settle();
+    s.press("Tab(Library)");
+    s.press("Sort");
+    s.press("LibrarySheet(Some(2))");
+    s.shot("16sheet.png");
+    s.app.back();
+    s.settle();
+    s.press("Open(0)");
+    s.shot("16manga.png");
+    s.app.back();
+    s.settle();
+    s.app.set_system(false, "en");
     // A desktop window: tabs at the side.
     let (w, h) = (1400usize, 900usize);
     s.app.set_view(w as f32, h as f32, 1.0, 0.0, 0.0);
