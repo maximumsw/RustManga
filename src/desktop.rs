@@ -30,7 +30,29 @@ struct Screen {
     surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
 }
 
+#[cfg(all(unix, not(target_os = "macos")))]
+type WaylandClipboard = smithay_clipboard::Clipboard;
+#[cfg(not(all(unix, not(target_os = "macos"))))]
+type WaylandClipboard = std::convert::Infallible;
+
+/// The clipboard of Wayland, when the window is there.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn wayland_clipboard(window: &Window) -> Option<WaylandClipboard> {
+    use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+    let RawDisplayHandle::Wayland(d) = window.display_handle().ok()?.as_raw() else { return None };
+    // SAFETY: the display belongs to the event loop, which outlives this:
+    // `exiting` drops the clipboard before the loop ends.
+    Some(unsafe { smithay_clipboard::Clipboard::new(d.display.as_ptr()) })
+}
+
+#[cfg(not(all(unix, not(target_os = "macos"))))]
+fn wayland_clipboard(_: &Window) -> Option<WaylandClipboard> {
+    None
+}
+
 struct Desktop {
+    /// Before the window, so that it goes first.
+    wayland: Option<WaylandClipboard>,
     app: App,
     proxy: EventLoopProxy<Wake>,
     screen: Option<Screen>,
@@ -43,7 +65,17 @@ struct Desktop {
 }
 
 pub fn run() {
-    let events = EventLoop::with_user_event().build().expect("no display available");
+    let events = match EventLoop::with_user_event().build() {
+        Ok(events) => events,
+        Err(e) => {
+            eprintln!("RustManga cannot open a window: {e}");
+            if cfg!(target_os = "linux") {
+                eprintln!("It needs the libraries libwayland-client and libxkbcommon, or libX11, of the system.");
+                eprintln!("On NixOS, add them to programs.nix-ld.libraries.");
+            }
+            std::process::exit(1);
+        }
+    };
     let data = dirs::data_local_dir().map(|d| d.join("rustmanga"));
     if let Some(d) = &data {
         let _ = std::fs::create_dir_all(d);
@@ -63,6 +95,7 @@ pub fn run() {
     let wake = move || drop(waker.send_event(Wake::Loaded));
     let loader = Loader::new(Places::new(data.as_deref(), data.clone()), Internet::new(), wake);
     let mut desktop = Desktop {
+        wayland: None,
         app: App::new(folder.map(Root::Folder), store, loader, true),
         proxy: events.create_proxy(),
         screen: None,
@@ -216,7 +249,12 @@ impl Desktop {
     /// Types the clipboard's text into the field, as one line: a field here
     /// holds a name or an address.
     fn paste(&mut self) {
-        let text = arboard::Clipboard::new().and_then(|mut c| c.get_text()).unwrap_or_default();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let text = self.wayland.as_ref().and_then(|c| c.load().ok());
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        let text: Option<String> = None;
+        let text = text.filter(|t| !t.trim().is_empty());
+        let text = text.or_else(|| arboard::Clipboard::new().and_then(|mut c| c.get_text()).ok()).unwrap_or_default();
         let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
         if line.is_empty() {
             self.app.say(tr("Nothing to paste"));
@@ -288,8 +326,14 @@ impl ApplicationHandler<Wake> for Desktop {
         let context = softbuffer::Context::new(window.clone()).expect("cannot draw to the window");
         let surface = softbuffer::Surface::new(&context, window.clone()).expect("cannot draw to the window");
         self.dress(window.theme());
+        // Made at once, as it must see the keyboard come to the window.
+        self.wayland = wayland_clipboard(&window);
         self.screen = Some(Screen { window, surface });
         self.redraw();
+    }
+
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        self.wayland = None;
     }
 
     fn new_events(&mut self, _: &ActiveEventLoop, cause: StartCause) {

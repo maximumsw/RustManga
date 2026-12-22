@@ -12,6 +12,8 @@
 - Touchpads: pages and lists follow the fingers without jerks, a swipe to the
   side turns one page, and pinching zooms
 - Messages on a white reader background can be read
+- Linux: pasting works on Wayland
+- Linux: when libraries for windows are missing, the app says which
 
 ## 0.12.1
 

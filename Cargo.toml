@@ -31,6 +31,10 @@ softbuffer = "0.4"
 sys-locale = "0.3"
 winit = "0.30"
 
+# The clipboard of Wayland; arboard only knows that of X11 there.
+[target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))'.dependencies]
+smithay-clipboard = { version = "=0.7.2", default-features = false, features = ["dlopen"] }
+
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "0.6", features = ["native-activity"] }
 ndk = "0.9"
