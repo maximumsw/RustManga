@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{LazyLock, RwLock};
 
+mod extra;
 mod more;
 
 /// A site, by its place among those the app knows of.
@@ -46,6 +47,19 @@ pub enum Engine {
     Komiku,
     TruyenQQ,
     DgManga,
+    /// The theme "ZeistManga" for blogs on Blogger.
+    Zeist,
+    /// Sites with the scripts of Yiimanga.
+    Yii,
+    /// Copies of Madara with chapters at `/api/comics`.
+    Zin,
+    /// UzayManga and its sister sites.
+    Uzay,
+    /// Readers of scanlators made with PizzaReader.
+    Pizza,
+    Faust,
+    ComixTopia,
+    UaManga,
 }
 
 impl Engine {
@@ -68,10 +82,18 @@ impl Engine {
             Engine::Komiku => "komiku",
             Engine::TruyenQQ => "truyenqq",
             Engine::DgManga => "dgmanga",
+            Engine::Zeist => "zeistmanga",
+            Engine::Yii => "yiimanga",
+            Engine::Zin => "zinmangaart",
+            Engine::Uzay => "uzaymanga",
+            Engine::Pizza => "pizzareader",
+            Engine::Faust => "faust",
+            Engine::ComixTopia => "comixtopia",
+            Engine::UaManga => "uamanga",
         }
     }
 
-    const ALL: [Engine; 16] = [
+    const ALL: [Engine; 24] = [
         Engine::MangaInUa,
         Engine::HoneyManga,
         Engine::Zenko,
@@ -88,6 +110,14 @@ impl Engine {
         Engine::Komiku,
         Engine::TruyenQQ,
         Engine::DgManga,
+        Engine::Zeist,
+        Engine::Yii,
+        Engine::Zin,
+        Engine::Uzay,
+        Engine::Pizza,
+        Engine::Faust,
+        Engine::ComixTopia,
+        Engine::UaManga,
     ];
 
     fn parse(code: &str) -> Option<Engine> {
@@ -100,9 +130,10 @@ impl Engine {
         matches!(self, MangaInUa | HoneyManga | Zenko | MangaKatana | Mangatown | WeebCentral)
     }
 
-    /// The folder titles are in, where the site does not say otherwise.
+    /// The folder titles are in, where the site does not say otherwise; for
+    /// blogs, the label of chapters.
     fn path(self) -> &'static str {
-        "manga"
+        if self == Engine::Zeist { "Chapter" } else { "manga" }
     }
 }
 
@@ -160,7 +191,9 @@ pub fn parse_list(text: &str, repo: &str) -> Result<Vec<Info>, String> {
         let mut urls = BTreeMap::new();
         for (key, url) in s["urls"].as_object().into_iter().flatten() {
             let url = text_of(url).trim_end_matches('/');
-            if plain(key) && plain(url) && url.starts_with("https://") {
+            // Longer than others, as one may hold a key.
+            let fits = url.len() < 500 && !url.contains(char::is_whitespace);
+            if plain(key) && fits && url.starts_with("https://") {
                 urls.insert(key.clone(), url.to_string());
             }
         }
@@ -340,9 +373,10 @@ impl Site {
     /// Hashes by which Mihon marks downloads of a chapter. The first one is
     /// used for new downloads, the others by older versions.
     pub fn hashes(self, title: &str, chapter: &str) -> Vec<String> {
-        let mut forms = vec![chapter.to_string()];
+        let mut forms = vec![self.mihon_urls(title, chapter).1, chapter.to_string()];
         if self.engine() == Engine::HoneyManga {
-            forms.push(format!("{}/read/{chapter}/{title}", self.info().home));
+            // New downloads have the bare number.
+            forms.swap(0, 1);
         }
         forms.iter().map(|f| format!("{:x}", md5::compute(f))[..6].to_string()).collect()
     }
@@ -364,6 +398,10 @@ impl Site {
 
     /// Addresses of a title and of a chapter as Mihon's extension has them.
     pub fn mihon_urls(self, title: &str, chapter: &str) -> (String, String) {
+        if matches!(self.engine(), Engine::Zin | Engine::UaManga) {
+            let last = |s: &str| s.rsplit('/').next().unwrap_or(s).to_string();
+            return (last(title), last(chapter));
+        }
         if self.engine() == Engine::HoneyManga {
             let home = &self.info().home;
             return (format!("{home}/book/{title}"), format!("{home}/read/{chapter}/{title}"));
@@ -386,24 +424,34 @@ impl Site {
         }
     }
 
-    /// Titles matching `query`, or popular ones without a query. Pages count from 1.
-    pub fn search(self, web: &dyn Web, query: &str, page: usize) -> Result<Found, String> {
+    /// Titles matching `query`; without one, those with the `latest` chapters
+    /// or the popular ones. Pages count from 1.
+    pub fn search(self, web: &dyn Web, query: &str, latest: bool, page: usize) -> Result<Found, String> {
         let query = query.trim();
+        let latest = latest && query.is_empty();
         let q = escape(query);
         let (home, api, images) = (&self.info().home, self.url("api"), self.url("images"));
         match self.engine() {
-            Engine::Madara => self.madara_search(web, query, page),
-            Engine::Themesia => self.themesia_search(web, query, page),
-            Engine::Iken => self.iken_search(web, query, page),
-            Engine::Keyoapp => self.keyoapp_search(web, query, page),
-            Engine::MangaDex => self.dex_search(web, query, page),
-            Engine::GroupLe => self.grouple_search(web, query, page),
-            Engine::MangaWorld => self.world_search(web, query, page),
-            Engine::Komiku => self.komiku_search(web, query, page),
-            Engine::TruyenQQ => self.qq_search(web, query, page),
-            Engine::DgManga => self.dg_search(web, query, page),
+            Engine::Madara => self.madara_search(web, query, latest, page),
+            Engine::Themesia => self.themesia_search(web, query, latest, page),
+            Engine::Iken => self.iken_search(web, query, latest, page),
+            Engine::Keyoapp => self.keyoapp_search(web, query, latest, page),
+            Engine::MangaDex => self.dex_search(web, query, latest, page),
+            Engine::GroupLe => self.grouple_search(web, query, latest, page),
+            Engine::MangaWorld => self.world_search(web, query, latest, page),
+            Engine::Komiku => self.komiku_search(web, query, latest, page),
+            Engine::TruyenQQ => self.qq_search(web, query, latest, page),
+            Engine::DgManga => self.dg_search(web, query, latest, page),
+            Engine::Zeist => self.zeist_search(web, query, latest, page),
+            Engine::Yii => self.yii_search(web, query, latest, page),
+            Engine::Zin => self.zin_search(web, query, latest, page),
+            Engine::Uzay => self.uzay_search(web, query, latest, page),
+            Engine::Pizza => self.pizza_search(web, query, latest, page),
+            Engine::Faust => self.faust_search(web, query, latest, page),
+            Engine::ComixTopia => self.comix_search(web, query, latest, page),
+            Engine::UaManga => self.uam_search(web, query, latest, page),
             Engine::MangaInUa => {
-                let url = format!("{home}/engine/ajax/mgsearch.php?mode=catalog&sort=pop&page={page}&per=36&q={q}");
+                let url = format!("{home}/engine/ajax/mgsearch.php?mode=catalog&sort={}&page={page}&per=36&q={q}", if latest { "new" } else { "pop" });
                 let d = json(web, &url, Send::Nothing)?;
                 // Entries without a picture have been deleted.
                 let titles = list(&d["items"])
@@ -413,7 +461,7 @@ impl Site {
             }
             Engine::HoneyManga => {
                 let (d, more) = if query.is_empty() {
-                    let body = json!({"page": page, "pageSize": 30, "sort": {"sortBy": "likes", "sortOrder": "DESC"}});
+                    let body = json!({"page": page, "pageSize": 30, "sort": {"sortBy": if latest { "lastUpdated" } else { "likes" }, "sortOrder": "DESC"}});
                     let d = json(web, &format!("{api}/v2/manga/cursor-list"), Send::Json(&body.to_string()))?;
                     let more = d["cursorNext"].as_object().is_some_and(|c| !c.is_empty());
                     (d["data"].clone(), more)
@@ -431,7 +479,8 @@ impl Site {
                     return Err("This site needs at least 2 letters".into());
                 }
                 let offset = (page - 1) * 30;
-                let mut url = format!("{api}/titles?limit=30&offset={offset}&sortBy=viewsCount&order=DESC");
+                let sort = if latest { "lastChapterCreatedAt" } else { "viewsCount" };
+                let mut url = format!("{api}/titles?limit=30&offset={offset}&sortBy={sort}&order=DESC");
                 if !query.is_empty() {
                     url += &format!("&name={q}");
                 }
@@ -440,8 +489,10 @@ impl Site {
                 Ok(Found { titles: titles.collect(), more: d["meta"]["hasNextPage"] == true })
             }
             Engine::MangaKatana => {
-                let url = if query.is_empty() {
+                let url = if latest {
                     format!("{home}/page/{page}")
+                } else if query.is_empty() {
+                    format!("{home}/manga/page/{page}")
                 } else {
                     format!("{home}/page/{page}?search={q}&search_by=book_name")
                 };
@@ -465,7 +516,9 @@ impl Site {
                 Ok(Found { titles, more: first(d.root_element(), "a.next.page-numbers").is_some() })
             }
             Engine::Mangatown => {
-                let url = if query.is_empty() {
+                let url = if latest {
+                    format!("{home}/latest/{page}.htm")
+                } else if query.is_empty() {
                     format!("{home}/directory/0-0-0-0-0-0/{page}.htm")
                 } else {
                     format!("{home}/search?page={page}&name={q}")
@@ -481,7 +534,7 @@ impl Site {
                 Ok(Found { titles, more })
             }
             Engine::WeebCentral => {
-                let sort = if query.is_empty() { "Popularity" } else { "Best%20Match" };
+                let sort = if latest { "Latest%20Updates" } else if query.is_empty() { "Popularity" } else { "Best%20Match" };
                 // The site reads these as separators.
                 let text: String = query.chars().map(|c| if "!#:(),-".contains(c) { ' ' } else { c }).collect();
                 let url = format!(
@@ -516,6 +569,14 @@ impl Site {
             Engine::Komiku => self.komiku_title(web, url)?,
             Engine::TruyenQQ => self.qq_title(web, url)?,
             Engine::DgManga => self.dg_title(web, url)?,
+            Engine::Zeist => self.zeist_title(web, url)?,
+            Engine::Yii => self.yii_title(web, url)?,
+            Engine::Zin => self.zin_title(web, url)?,
+            Engine::Uzay => self.uzay_title(web, url)?,
+            Engine::Pizza => self.pizza_title(web, url)?,
+            Engine::Faust => self.faust_title(web, url)?,
+            Engine::ComixTopia => self.comix_title(web, url)?,
+            Engine::UaManga => self.uam_title(web, url)?,
             Engine::MangaInUa => {
                 let d = html(web, &self.absolute(url))?;
                 let root = d.root_element();
@@ -653,6 +714,14 @@ impl Site {
             Engine::Komiku => self.komiku_pages(web, chapter)?,
             Engine::TruyenQQ => self.qq_pages(web, chapter)?,
             Engine::DgManga => self.dg_pages(web, chapter)?,
+            Engine::Zeist => self.zeist_pages(web, chapter)?,
+            Engine::Yii => self.yii_pages(web, chapter)?,
+            Engine::Zin => self.zin_pages(web, chapter)?,
+            Engine::Uzay => self.uzay_pages(web, chapter)?,
+            Engine::Pizza => self.pizza_pages(web, chapter)?,
+            Engine::Faust => self.faust_pages(web, chapter)?,
+            Engine::ComixTopia => self.comix_pages(web, chapter)?,
+            Engine::UaManga => self.uam_pages(web, chapter)?,
             Engine::Keyoapp => {
                 let d = html(web, &self.absolute(chapter))?;
                 select(d.root_element(), "#strip-reader img.reader-page").into_iter().map(image).collect()
@@ -718,7 +787,7 @@ const THEMESIA_CARDS: &str = ".utao .uta .imgu, .listupd .bs .bsx, .listo .bs .b
 const MADARA_PER_PAGE: usize = 20;
 
 impl Site {
-    fn madara_search(self, web: &dyn Web, query: &str, page: usize) -> Result<Found, String> {
+    fn madara_search(self, web: &dyn Web, query: &str, latest: bool, page: usize) -> Result<Found, String> {
         let home = &self.info().home;
         let mut form = vec![
             ("action", "madara_load_more".to_string()),
@@ -736,7 +805,7 @@ impl Site {
         ];
         if query.is_empty() {
             form.push(("vars[orderby]", "meta_value_num".into()));
-            form.push(("vars[meta_key]", "_wp_manga_views".into()));
+            form.push(("vars[meta_key]", if latest { "_latest_update" } else { "_wp_manga_views" }.into()));
             form.push(("vars[order]", "DESC".into()));
         } else {
             form.push(("vars[s]", query.to_string()));
@@ -751,7 +820,7 @@ impl Site {
         }
         // Sites that turned the above off still have the ordinary pages.
         let url = if query.is_empty() {
-            format!("{home}/{}/page/{page}/?m_orderby=views", self.info().path)
+            format!("{home}/{}/page/{page}/?m_orderby={}", self.info().path, if latest { "latest" } else { "views" })
         } else {
             format!("{home}/page/{page}/?s={}&post_type=wp-manga", escape(query))
         };
@@ -826,11 +895,11 @@ impl Site {
         Ok(images)
     }
 
-    fn themesia_search(self, web: &dyn Web, query: &str, page: usize) -> Result<Found, String> {
+    fn themesia_search(self, web: &dyn Web, query: &str, latest: bool, page: usize) -> Result<Found, String> {
         let base = format!("{}/{}/", self.info().home, self.info().path);
         // WordPress's own search, as some sites ignore the theme's.
         let url = if query.is_empty() {
-            format!("{base}?page={page}&order=popular")
+            format!("{base}?page={page}&order={}", if latest { "update" } else { "popular" })
         } else {
             format!("{}/page/{page}/?s={}", self.info().home, escape(query))
         };
@@ -901,11 +970,12 @@ impl Site {
         self.info().home.replacen("://", "://api.", 1)
     }
 
-    fn iken_search(self, web: &dyn Web, query: &str, page: usize) -> Result<Found, String> {
+    fn iken_search(self, web: &dyn Web, query: &str, latest: bool, page: usize) -> Result<Found, String> {
         let url = format!(
-            "{}/api/query?perPage={IKEN_PER_PAGE}&searchTerm={}&page={page}&orderBy=totalViews",
+            "{}/api/query?perPage={IKEN_PER_PAGE}&searchTerm={}&page={page}&orderBy={}",
             self.iken_api(),
-            escape(query)
+            escape(query),
+            if latest { "lastChapterAddedAt" } else { "totalViews" }
         );
         let d = json(web, &url, Send::Nothing)?;
         let titles = list(&d["posts"]).filter(|t| t["isNovel"] != true).map(|t| self.iken_title_of(t)).collect();
@@ -970,8 +1040,19 @@ impl Site {
 const KEYOAPP_NOVEL: &str = r#"[data-type="novel" i], [aria-label="novel" i]"#;
 
 impl Site {
-    fn keyoapp_search(self, web: &dyn Web, query: &str, page: usize) -> Result<Found, String> {
+    fn keyoapp_search(self, web: &dyn Web, query: &str, latest: bool, page: usize) -> Result<Found, String> {
         let home = &self.info().home;
+        if latest {
+            let d = html(web, &format!("{home}/?_ajax=recent-chapters&page={page}"))?;
+            let root = d.root_element();
+            let cards = select(root, "article.ru-card").into_iter().filter(|c| first(*c, KEYOAPP_NOVEL).is_none());
+            let titles = cards.filter_map(|c| {
+                let a = first(c, "h2.ru-title > a")?;
+                Some(Title::new(self, attr(a, "href"), &words(a), &first(c, "img.ru-cover-img").map(image).unwrap_or_default()))
+            });
+            let more = first(root, "button[aria-label^=Next]:not([disabled])").is_some();
+            return Ok(Found { titles: titles.collect(), more });
+        }
         let ask = if query.is_empty() { "sort=popular".to_string() } else { format!("q={}", escape(query)) };
         let d = json(web, &format!("{home}/?_ajax=search&{ask}&offset={}", (page - 1) * 20), Send::Nothing)?;
         let cards = Html::parse_fragment(text(&d["html"]));
@@ -1241,6 +1322,11 @@ fn language(code: &str) -> &'static str {
         "zh" | "zh-hans" | "zh-hant" => "Chinese",
         "vi" => "Vietnamese",
         "th" => "Thai",
+        "he" => "Hebrew",
+        "ro" => "Romanian",
+        "ka" => "Georgian",
+        "bg" => "Bulgarian",
+        "be" => "Belarusian",
         _ => "Other",
     }
 }

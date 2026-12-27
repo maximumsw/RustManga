@@ -83,6 +83,12 @@ pub fn package() -> Option<Package> {
     })
 }
 
+/// Whether the installer for Windows put the program here, which then brings the
+/// new versions as well: it leaves its own remover next to the program.
+pub fn installed() -> bool {
+    cfg!(windows) && program().is_ok_and(|exe| exe.with_file_name("unins000.exe").exists())
+}
+
 /// Has the system install a package, which asks for the password.
 pub fn install_package(kind: Package, file: &Path) -> Result<(), String> {
     let mut command = std::process::Command::new("pkexec");
@@ -108,7 +114,7 @@ pub fn wanted() -> Option<&'static str> {
     } else if cfg!(target_os = "android") {
         Some(".apk")
     } else if cfg!(all(windows, target_arch = "x86_64")) {
-        Some("windows-x64.zip")
+        Some(if installed() { "windows-x64-setup.exe" } else { "windows-x64.zip" })
     } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         Some("linux-x64.tar.gz")
     } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
@@ -239,6 +245,7 @@ mod tests {
     const ANSWER: &str = r#"{"tag_name":"v0.12.0","html_url":"https://github.com/o/r/releases/tag/v0.12.0","body":"- Updates\n- **Bold** `code`\n\n## Skip","assets":[
         {"name":"RustManga-0.12.0-linux-x64.tar.gz","browser_download_url":"https://d/l.tgz"},
         {"name":"RustManga-0.12.0-windows-x64.zip","browser_download_url":"https://d/w.zip"},
+        {"name":"RustManga-0.12.0-windows-x64-setup.exe","browser_download_url":"https://d/w.exe"},
         {"name":"rustmanga.apk","browser_download_url":"https://d/a.apk"}]}"#;
 
     #[test]
@@ -250,6 +257,7 @@ mod tests {
         assert_eq!(r.file.as_deref(), Some("https://d/a.apk"));
         assert_eq!(r.page, "https://github.com/o/r/releases/tag/v0.12.0");
         assert_eq!(parse(ANSWER, "0.11.0", Some("windows-x64.zip")).unwrap().unwrap().file.as_deref(), Some("https://d/w.zip"));
+        assert_eq!(parse(ANSWER, "0.11.0", Some("windows-x64-setup.exe")).unwrap().unwrap().file.as_deref(), Some("https://d/w.exe"));
         assert_eq!(parse(ANSWER, "0.11.0", None).unwrap().unwrap().file, None);
         assert_eq!(parse(ANSWER, "0.12.0", Some(".apk")), Ok(None));
         assert!(parse(r#"{"message":"Not Found"}"#, "0.1.0", None).unwrap_err().contains("Not Found"));

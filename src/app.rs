@@ -8,14 +8,14 @@ use crate::bitmap::Bitmap;
 use crate::icon::Icon;
 use crate::library::{self, key, Manga, Page, Root};
 use crate::loader::{Done, Download, Job, Loader, THUMB};
-use crate::lang::{self, count, fill, message, tr, CHAPTERS, OF_CHAPTERS, OF_TITLES, SITES, TITLES};
+use crate::lang::{self, count, fill, message, tr, CHAPTERS, OF_CHAPTERS, OF_SITES, OF_TITLES, SITES, TITLES};
 use crate::paint::*;
 use crate::reader::{Reader, Step};
 use crate::source::{Found, Site, Title};
 use crate::stats::Stats;
 use crate::store::{Mode, Progress, Store, BADGE_DOWNLOADED, BADGE_LANGUAGE, BADGE_LOCAL, BADGE_UNREAD, CONTINUE_BUTTON, FILTERS, SORTS, TAB_COUNTS};
 use crate::update;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -71,6 +71,21 @@ enum Cmd {
     /// Opens a title the site has found.
     Result(usize),
     MoreResults,
+    /// Whether a site lists its latest titles or its popular ones.
+    Latest(bool),
+    /// Opens the search of every site; there, one of the sites that found
+    /// something, and a title by site and place.
+    Hunt,
+    HuntSite(usize),
+    Hunted(usize, usize),
+    /// Looks for a title on other sites, and moves it to the one on the screen.
+    Move(usize),
+    MoveHere(usize),
+    /// Turns pages by itself, until a tap.
+    Flow,
+    Pace,
+    Incognito,
+    BackupEvery,
     /// Puts an online title into the library or takes it out.
     Keep(usize),
     Download(usize, usize),
@@ -422,6 +437,8 @@ struct Browse {
     /// Text being typed, and the text the results are for.
     query: String,
     asked: String,
+    /// Without a text: the latest rather than the popular ones.
+    latest: bool,
     titles: Vec<Title>,
     /// Last page of results that has arrived.
     page: usize,
@@ -429,6 +446,28 @@ struct Browse {
     error: Option<String>,
     /// Number of the request under way.
     request: Option<u64>,
+}
+
+/// Sites asked at the same time, which leaves some threads to covers.
+const HUNTERS: usize = 4;
+/// Automatic backups that are kept.
+const BACKUPS: usize = 4;
+
+/// A search of every added site.
+#[derive(Default)]
+struct Hunt {
+    query: String,
+    asked: String,
+    /// Sites still to ask, and those being asked by request number.
+    waiting: VecDeque<Site>,
+    running: Vec<(u64, Site)>,
+    /// What was found, in the order it came, so that nothing moves away
+    /// from under a finger.
+    found: Vec<(Site, Vec<Title>)>,
+    all: usize,
+    failed: usize,
+    /// The title that looks for another site, by its id.
+    moving: Option<PathBuf>,
 }
 
 /// An online chapter whose pages are being looked up, by title and chapter.
@@ -567,6 +606,9 @@ pub struct App {
     /// An online title that is open without being in the library.
     look: Option<Title>,
     browse: Option<Browse>,
+    hunt: Option<Hunt>,
+    /// When pages turn by themselves: when the next one does.
+    flow: Option<f64>,
     /// What the lists of sites are searched for, and whether keys go there.
     find: String,
     finding: bool,
@@ -633,9 +675,9 @@ pub struct App {
     fonts: Fonts,
     frame: Vec<u32>,
     hits: Vec<(Rect, Cmd, Option<Cmd>)>,
-    /// Library, history, more, the manga page, panels, browsing, updates
-    /// and the library's sheet.
-    scroll: [Scroll; 10],
+    /// Library, history, more, the manga page, panels, browsing, updates,
+    /// the library's sheet, the new version, menus and the search of all sites.
+    scroll: [Scroll; 11],
     slider: Option<Rect>,
     /// Which list has a bar at its right, and the room the bar moves in.
     lane: Option<(usize, Rect)>,
@@ -697,6 +739,8 @@ impl App {
             local: Vec::new(),
             look: None,
             browse: None,
+            hunt: None,
+            flow: None,
             find: String::new(),
             finding: false,
             opening: None,
@@ -856,7 +900,9 @@ impl App {
     fn count_time(&mut self) {
         let Some(r) = &self.reader else { return };
         if let Some(from) = self.counted.replace(self.now) {
-            self.owed += (self.now - from).clamp(0.0, 180.0);
+            if !self.store.incognito {
+                self.owed += (self.now - from).clamp(0.0, 180.0);
+            }
         }
         // In larger steps, as each is written to the disk.
         if self.owed >= 5.0 {
@@ -883,7 +929,8 @@ impl App {
             b.request.is_some() || !b.titles.iter().all(|t| self.covers.contains_key(&t.id()))
         });
         let downloading = !self.downloads.is_empty() && !self.store.paused;
-        let online = !browsing && self.opening.is_none() && self.looking.is_empty() && !downloading;
+        let hunting = self.hunt.as_ref().is_some_and(|h| !h.running.is_empty() || !self.awaited.is_empty());
+        let online = !browsing && !hunting && self.opening.is_none() && self.looking.is_empty() && !downloading;
         self.scanned && covers && online && self.reader.as_ref().is_none_or(|r| !r.loading())
     }
 
@@ -919,7 +966,9 @@ impl App {
             || self.stats_grow() < 1.0;
         if moving || self.store.motion && (lively || fading) {
             Some(Duration::from_millis(4))
-        } else if self.gesture == Gesture::Tap || self.waiting_tap.is_some() || self.message.is_some() {
+        } else if self.flow.is_some() && self.reader.as_ref().is_some_and(Reader::strip) {
+            Some(Duration::from_millis(4))
+        } else if self.flow.is_some() || self.gesture == Gesture::Tap || self.waiting_tap.is_some() || self.message.is_some() {
             Some(Duration::from_millis(50))
         } else {
             None
@@ -930,7 +979,7 @@ impl App {
     fn site_list(&self) -> bool {
         match &self.panel {
             Some(panel) => matches!(panel, Panel::Extensions),
-            None => self.manga.is_none() && self.tab == Tab::Browse && self.browse.is_none(),
+            None => self.manga.is_none() && self.tab == Tab::Browse && self.browse.is_none() && self.hunt.is_none(),
         }
     }
 
@@ -952,6 +1001,7 @@ impl App {
             (Some(_), _) => 4,
             (_, Some(_)) => 3,
             _ if self.tab == Tab::Library && self.library_sheet.is_some() => 7,
+            _ if self.tab == Tab::Browse && self.browse.is_none() && self.hunt.is_some() => 10,
             _ => self.tab as usize,
         }
     }
@@ -1093,6 +1143,7 @@ impl App {
 
     /// Looks for new chapters of titles not looked at for long enough.
     fn check_due(&mut self) {
+        self.backup_due();
         let now = unix_now();
         self.next_check = now + 1800;
         let hours = self.store.check_hours;
@@ -1105,6 +1156,25 @@ impl App {
         }
         for (site, url) in due {
             self.refreshing += usize::from(self.look_up(site, url));
+        }
+    }
+
+    /// Makes a backup when the last one is old enough.
+    // shortcut: written on the thread that draws, move it to the loader if a
+    // large library makes that felt.
+    fn backup_due(&mut self) {
+        let (now, hours) = (unix_now(), self.store.backup_hours);
+        if hours == 0 || now.saturating_sub(self.store.backed_up) < hours * 3600 || self.store.is_empty() {
+            return;
+        }
+        let Some(dir) = self.loader.library().map(|d| d.join("backups")) else { return };
+        match backup::automatic(&dir, &self.library, &self.store, now, BACKUPS) {
+            Ok(()) => {
+                self.store.backed_up = now;
+                self.store.touch();
+                self.store.save();
+            }
+            Err(e) => self.say(format!("{}: {}", tr("No backup was made"), message(&e))),
         }
     }
 
@@ -1270,8 +1340,13 @@ impl App {
         };
         let mode = self.store.mode(&key(&manga.path));
         // Opening alone already puts the chapter into the history.
-        let opened = Progress { page, total: pages.len(), read: saved.read, time: unix_now() };
-        self.store.set_progress(&k, opened);
+        if !self.store.incognito {
+            let opened = Progress { page, total: pages.len(), read: saved.read, time: unix_now() };
+            self.store.set_progress(&k, opened);
+            self.store.count_pages(1, unix_now());
+        } else if self.reader.is_none() {
+            self.say(tr("Incognito: this reading is not written down"));
+        }
         let epoch = self.loader.next_epoch();
         if self.reader.is_none() && self.store.look.awake {
             self.actions.push(Action::KeepScreenOn(true));
@@ -1280,7 +1355,6 @@ impl App {
         self.counted = Some(self.now);
         // Later ones count as they come onto the screen.
         self.seen = HashSet::from([page]);
-        self.store.count_pages(1, unix_now());
         let manga = &self.library[m];
         let mut reader = Reader::new(m, c, mode, pages, page, epoch);
         reader.spread = self.store.spread(&key(&manga.path));
@@ -1300,7 +1374,7 @@ impl App {
     /// Queues the next chapters of a title in the library, as set in the settings.
     fn download_ahead(&mut self, m: usize, c: usize) {
         let ahead = self.store.ahead as usize;
-        if ahead == 0 || !self.library[m].online.as_ref().is_some_and(|o| o.kept) {
+        if ahead == 0 || self.store.incognito || !self.library[m].online.as_ref().is_some_and(|o| o.kept) {
             return;
         }
         let next: Vec<usize> = (c + 1..self.library[m].chapters.len())
@@ -1344,6 +1418,9 @@ impl App {
     }
 
     fn note_progress(&mut self) {
+        if self.store.incognito {
+            return;
+        }
         let Some(r) = &self.reader else { return };
         let Some(c) = self.library.get(r.manga).and_then(|m| m.chapters.get(r.chapter)) else { return };
         let k = key(&c.path);
@@ -1419,6 +1496,13 @@ impl App {
         } else if self.tab == Tab::Browse && self.browse.take().is_some() {
             self.keyboard = false;
             self.scroll[5] = Scroll::default();
+        } else if let Some(hunt) = self.hunt.take_if(|_| self.tab == Tab::Browse) {
+            self.keyboard = false;
+            // Back to the title that was to be moved.
+            if let Some(m) = hunt.moving.and_then(|id| self.library.iter().position(|m| m.path == id)) {
+                self.tab = Tab::Library;
+                self.manga = Some(m);
+            }
         } else if self.site_list() && !self.find.is_empty() {
             self.find.clear();
         } else if self.search.take().is_some() {
@@ -1466,30 +1550,71 @@ impl App {
                 self.scroll[3] = Scroll::default();
                 self.look_again(m);
             }
-            Cmd::Site(site) => {
-                self.finding = false;
-                self.keyboard = false;
-                self.browse = Some(Browse {
-                    site,
-                    query: String::new(),
-                    asked: String::new(),
-                    titles: Vec::new(),
-                    page: 0,
-                    more: false,
-                    error: None,
-                    request: None,
-                });
-                self.ask(true);
-            }
+            Cmd::Site(site) => self.open_site(site, String::new()),
             Cmd::MoreResults => self.ask(false),
             Cmd::Result(i) => {
-                let Some(t) = self.browse.as_ref().and_then(|b| b.titles.get(i)).cloned() else { return };
-                let id = t.id();
-                self.look = self.store.shelf.find(t.site, &t.url).is_none().then_some(t);
-                self.rebuild();
-                if let Some(m) = self.library.iter().position(|m| m.path == id) {
-                    self.run(Cmd::Open(m));
+                if let Some(t) = self.browse.as_ref().and_then(|b| b.titles.get(i)).cloned() {
+                    self.open_found(t);
                 }
+            }
+            Cmd::Latest(latest) => {
+                self.store.latest = latest;
+                self.store.touch();
+                if let Some(b) = &mut self.browse {
+                    b.latest = latest;
+                    b.query.clear();
+                }
+                self.keyboard = false;
+                self.ask(true);
+            }
+            Cmd::Hunt => {
+                self.finding = false;
+                // What was typed to find a site may well be a title.
+                let query = std::mem::take(&mut self.find);
+                self.keyboard = !self.desktop;
+                self.start_hunt(Hunt { query, ..Hunt::default() });
+            }
+            Cmd::HuntSite(i) => {
+                let Some(h) = &self.hunt else { return };
+                let Some(site) = h.found.get(i).map(|f| f.0) else { return };
+                let query = h.asked.clone();
+                self.open_site(site, query);
+            }
+            Cmd::Hunted(i, j) => {
+                if let Some(t) = self.hunt.as_ref().and_then(|h| h.found.get(i)?.1.get(j)).cloned() {
+                    self.keyboard = false;
+                    self.open_found(t);
+                }
+            }
+            Cmd::Move(m) => {
+                let manga = &self.library[m];
+                let hunt = Hunt { query: manga.title.clone(), moving: Some(manga.path.clone()), ..Hunt::default() };
+                (self.manga, self.browse, self.search) = (None, None, None);
+                self.sort();
+                self.tab = Tab::Browse;
+                self.start_hunt(hunt);
+                self.hunt_all();
+            }
+            Cmd::MoveHere(m) => self.move_here(m),
+            Cmd::Flow => {
+                let Some(r) = &mut self.reader else { return };
+                r.menu = false;
+                self.sheet = false;
+                self.flow = Some(self.now + self.store.look.seconds());
+                self.actions.push(Action::KeepScreenOn(true));
+                self.say(tr("A tap stops it"));
+            }
+            Cmd::Incognito => {
+                self.store.incognito = !self.store.incognito;
+                self.store.touch();
+                self.store.save();
+            }
+            Cmd::BackupEvery => {
+                const STEPS: [u64; 4] = [0, 24, 168, 720];
+                let at = STEPS.iter().position(|h| *h == self.store.backup_hours).unwrap_or(0);
+                self.store.backup_hours = STEPS[(at + 1) % STEPS.len()];
+                self.store.touch();
+                self.store.save();
             }
             Cmd::Keep(m) => self.keep(m),
             Cmd::Expand => self.expanded = !self.expanded,
@@ -1864,6 +1989,7 @@ impl App {
             | Cmd::Awake
             | Cmd::Taps
             | Cmd::Dim
+            | Cmd::Pace
             | Cmd::Volume => self.change_look(cmd),
             Cmd::ReaderMode => {
                 let Some(r) = &mut self.reader else { return };
@@ -1989,27 +2115,129 @@ impl App {
         }
         self.requests += 1;
         (b.request, b.error, b.more) = (Some(self.requests), None, false);
-        self.loader.push(Job::Search(self.requests, b.site, b.asked.clone(), b.page + 1));
+        self.loader.push(Job::Search(self.requests, b.site, b.asked.clone(), b.latest, b.page + 1));
+    }
+
+    fn open_site(&mut self, site: Site, query: String) {
+        self.finding = false;
+        self.keyboard = false;
+        self.browse = Some(Browse {
+            site,
+            query,
+            asked: String::new(),
+            latest: self.store.latest,
+            titles: Vec::new(),
+            page: 0,
+            more: false,
+            error: None,
+            request: None,
+        });
+        self.ask(true);
+    }
+
+    /// Opens the page of a title that a site has found.
+    fn open_found(&mut self, t: Title) {
+        let id = t.id();
+        self.look = self.store.shelf.find(t.site, &t.url).is_none().then_some(t);
+        self.rebuild();
+        if let Some(m) = self.library.iter().position(|m| m.path == id) {
+            self.run(Cmd::Open(m));
+        }
+    }
+
+    fn start_hunt(&mut self, hunt: Hunt) {
+        self.hunt = Some(hunt);
+        self.scroll[10] = Scroll::default();
+    }
+
+    /// Asks every added site of the chosen languages.
+    fn hunt_all(&mut self) {
+        let sites = Site::all().into_iter().filter(|s| self.store.installed(*s));
+        let sites = by_language(sites.filter(|s| self.store.site_languages.is_empty() || self.store.site_languages.contains(s.language())));
+        let Some(h) = &mut self.hunt else { return };
+        let query = h.query.trim().to_string();
+        if query.is_empty() {
+            return;
+        }
+        let (query, moving) = (query, h.moving.take());
+        self.start_hunt(Hunt { asked: query.clone(), query, all: sites.len(), waiting: sites.into(), moving, ..Hunt::default() });
+        self.hunt_on();
+    }
+
+    fn hunt_on(&mut self) {
+        let Some(h) = &mut self.hunt else { return };
+        while h.running.len() < HUNTERS {
+            let Some(site) = h.waiting.pop_front() else { return };
+            self.requests += 1;
+            h.running.push((self.requests, site));
+            self.loader.push(Job::Search(self.requests, site, h.asked.clone(), false, 1));
+        }
+    }
+
+    /// Asks for a cover, unless that was done.
+    fn want_cover(&mut self, t: &Title) {
+        let id = t.id();
+        if !self.covers.contains_key(&id) && self.awaited.insert(id) {
+            let (manga, _) = library::join(&[], &[], Some(t), &HashMap::new());
+            manga.into_iter().for_each(|m| self.loader.push(Job::Cover(Box::new(m))));
+        }
+    }
+
+    /// Puts the title on the screen in place of the one that was to be moved.
+    fn move_here(&mut self, m: usize) {
+        let Some(from) = self.hunt.as_ref().and_then(|h| h.moving.clone()) else { return };
+        let Some(old) = self.library.iter().find(|m| m.path == from).cloned() else { return };
+        let new = self.library[m].clone();
+        if new.chapters.is_empty() {
+            let looking = self.looking.contains(&new.path);
+            return self.say(if looking { tr("Looking for chapters…") } else { tr("No chapters") });
+        }
+        library::transfer(&mut self.store, &old, &new);
+        let place = |app: &App, id: &Path| app.library.iter().position(|m| m.path == id);
+        if new.online.as_ref().is_some_and(|o| !o.kept) {
+            self.keep(m);
+        }
+        if let Some(m) = place(self, &old.path).filter(|m| self.library[*m].online.as_ref().is_some_and(|o| o.kept)) {
+            self.keep(m);
+        }
+        (self.look, self.hunt, self.browse, self.tab) = (None, None, None, Tab::Library);
+        self.rebuild();
+        self.manga = place(self, &new.path);
+        self.say(fill("Moved to {}", &[&new.source]));
     }
 
     fn results(&mut self, n: u64, found: Result<Found, String>) {
+        if let Some(h) = &mut self.hunt {
+            if let Some(i) = h.running.iter().position(|r| r.0 == n) {
+                let site = h.running.remove(i).1;
+                match found {
+                    Ok(f) => {
+                        let mut titles = f.titles;
+                        // The one to be moved is no place to move it to.
+                        titles.retain(|t| h.moving.as_ref() != Some(&t.id()));
+                        if !titles.is_empty() {
+                            h.found.push((site, titles));
+                        }
+                    }
+                    Err(_) => h.failed += 1,
+                }
+                return self.hunt_on();
+            }
+        }
         let Some(b) = self.browse.as_mut().filter(|b| b.request == Some(n)) else { return };
         b.request = None;
         match found {
             Ok(found) => {
                 (b.page, b.more) = (b.page + 1, found.more && !found.titles.is_empty());
+                let before = b.titles.len();
                 // Lists move on between requests, so some come twice.
                 for t in found.titles {
                     if b.titles.iter().any(|o| o.url == t.url) {
                         continue;
                     }
-                    let id = t.id();
-                    if !self.covers.contains_key(&id) && self.awaited.insert(id) {
-                        let (manga, _) = library::join(&[], &[], Some(&t), &HashMap::new());
-                        manga.into_iter().for_each(|m| self.loader.push(Job::Cover(Box::new(m))));
-                    }
                     b.titles.push(t);
                 }
+                b.titles[before..].to_vec().iter().for_each(|t| self.want_cover(t));
             }
             // The button for more results stays, to try again.
             Err(e) => (b.error, b.more) = (Some(e), b.page > 0),
@@ -2376,7 +2604,10 @@ impl App {
         match (&self.reader, &mut self.panel, self.manga, self.tab) {
             (None, Some(Panel::Name(_, text) | Panel::Repo(text)), ..) => Some(text),
             (None, None, None, Tab::Library) => self.search.as_mut(),
-            (None, None, None, Tab::Browse) => self.browse.as_mut().map(|b| &mut b.query),
+            (None, None, None, Tab::Browse) => match &mut self.browse {
+                Some(b) => Some(&mut b.query),
+                None => self.hunt.as_mut().map(|h| &mut h.query),
+            },
             _ => None,
         }
     }
@@ -2422,6 +2653,7 @@ impl App {
             Cmd::Taps => l.taps = (l.taps + 1) % 3,
             Cmd::Dim => l.dim = (l.dim + 2) % 8,
             Cmd::Volume => l.volume = !l.volume,
+            Cmd::Pace => l.pace = l.pace % 9 + 1,
             _ => return,
         }
         let l = *l;
@@ -2455,6 +2687,7 @@ impl App {
             (Icon::Info, tr("Page number"), String::new(), Some(l.counter), Cmd::Counter),
             (Icon::Play, tr("Tapping turns pages"), taps.into(), None, Cmd::Taps),
             (Icon::Stop, tr("Darken pages"), dim, None, Cmd::Dim),
+            (Icon::Speed, tr("Auto-scroll speed"), fill("{} of {}", &[&l.pace, &9]), None, Cmd::Pace),
             (Icon::Waiting, tr("Keep the screen on"), String::new(), Some(l.awake), Cmd::Awake),
         ];
         if !self.desktop {
@@ -2547,7 +2780,7 @@ impl App {
             }
         } else if self.tab == Tab::Browse && self.typing() {
             self.keyboard = false;
-            self.ask(true);
+            if self.browse.is_some() { self.ask(true) } else { self.hunt_all() }
         } else if self.keyboard {
             // Phones only put the keyboard away.
             self.keyboard = false;
@@ -2728,7 +2961,10 @@ impl App {
 
     fn after_step(&mut self, step: Step) {
         match step {
-            Step::Moved => self.note_progress(),
+            Step::Moved => {
+                self.flow = self.flow.map(|_| self.now + self.store.look.seconds());
+                self.note_progress();
+            }
             Step::PastStart => self.step_chapter(false, true),
             Step::PastEnd => self.step_chapter(true, false),
         }
@@ -2744,6 +2980,10 @@ impl App {
         }
         let (w, h, now, near) = (self.w, self.h, self.now, 60.0 * self.dp);
         let Some(r) = &mut self.reader else { return };
+        if self.flow.is_some() {
+            r.menu = true;
+            return;
+        }
         if r.menu {
             r.menu = false;
             self.sheet = false;
@@ -3113,10 +3353,41 @@ impl App {
                 }
             }
         }
+        self.flow_on(dt, held || !self.pointers.is_empty());
         if self.reader.as_ref().is_some_and(Reader::moving) {
             self.reader.as_mut().unwrap().tick(dt, held);
             self.note_progress();
         }
+    }
+
+    /// Moves the pages on by themselves. The menu stops that, and so does the
+    /// end of the chapter.
+    fn flow_on(&mut self, dt: f32, held: bool) {
+        let Some(next) = self.flow else { return };
+        let look = self.store.look;
+        let done = self.reader.as_ref().is_none_or(|r| r.menu || r.finished());
+        if done {
+            self.flow = None;
+            self.actions.push(Action::KeepScreenOn(self.reader.is_some() && look.awake));
+            return self.note_progress();
+        }
+        let Some(r) = &mut self.reader else { return };
+        if held || r.loading() || self.opening.is_some() {
+            // A page is shown for its whole time.
+            self.flow = Some(next.max(self.now + look.seconds()));
+            return;
+        }
+        if r.strip() {
+            r.flow(self.h / look.seconds() as f32 * dt);
+        } else if self.now >= next {
+            r.turn(true);
+            self.flow = Some(self.now + look.seconds());
+        } else {
+            return;
+        }
+        // Someone is reading, though nothing is touched.
+        self.stirred = true;
+        self.note_progress();
     }
 
     // ---- Drawing -------------------------------------------------------
@@ -3138,10 +3409,11 @@ impl App {
                     Panel::News(..) => (0, 9),
                     Panel::Section(section) => (0, 10 + *section as usize),
                 };
-                (3 + self.under.len() + typing, id)
+                (4 + self.under.len() + typing, id)
             }
-            (.., Some(_)) => (2, 0),
-            _ if self.tab == Tab::Browse && self.browse.is_some() => (1, 0),
+            (.., Some(_)) => (3, 0),
+            _ if self.tab == Tab::Browse && self.browse.is_some() => (1 + self.hunt.is_some() as usize, 0),
+            _ if self.tab == Tab::Browse && self.hunt.is_some() => (1, 1),
             _ => (0, self.tab as usize),
         };
         let over = [
@@ -4098,10 +4370,20 @@ impl App {
                 let count = fill("{} of {} added to Browse", &[&added, &known.len()]);
                 vec![(Icon::Public, tr("Sites and lists of sites").into(), count, None, Cmd::Extensions)]
             }
-            Section::Backup => vec![
+            Section::Backup => {
+                let every = match s.backup_hours {
+                    0 => tr("Off"),
+                    24 => tr("Once a day"),
+                    168 => tr("Once a week"),
+                    _ => tr("Once a month"),
+                };
+                let last = if s.backed_up == 0 { String::new() } else { format!("  ·  {}", fill("last one: {}", &[&ago(unix_now().saturating_sub(s.backed_up)).to_lowercase()])) };
+                vec![
+                (Icon::Update, tr("Automatic backups").into(), format!("{every}{last}"), None, Cmd::BackupEvery),
                 (Icon::Storage, tr("Create backup").into(), tr("With everything (.rsmanga), or for Mihon (.tachibk)").into(), None, Cmd::CreateBackup),
                 (Icon::Restore, tr("Restore backup").into(), tr("From RustManga or Mihon. Nothing here is lost.").into(), None, Cmd::Backups),
-            ],
+                ]
+            }
             Section::About => vec![
                 (Icon::Info, tr("Version").into(), env!("CARGO_PKG_VERSION").into(), None, Cmd::Nothing),
                 (Icon::NewReleases, tr("What's new").into(), tr("Changes in every version").into(), None, Cmd::Changes),
@@ -4535,8 +4817,16 @@ impl App {
             self.store.categories.iter().filter(|c| self.store.in_category(&k, c)).map(|c| c.as_str()).collect();
         let mut buttons = Vec::new();
         if let Some(o) = &manga.online {
-            let (icon, text) = if o.kept { (Icon::Favorite, tr("In library")) } else { (Icon::FavoriteBorder, tr("Add to library")) };
-            buttons.push((icon, text.to_string(), o.kept, Cmd::Keep(m)));
+            let moving = self.hunt.as_ref().and_then(|h| h.moving.as_ref()).filter(|_| self.tab == Tab::Browse);
+            if moving.is_some_and(|id| *id != manga.path) {
+                buttons.push((Icon::Move, tr("Move here").to_string(), true, Cmd::MoveHere(m)));
+            } else {
+                let (icon, text) = if o.kept { (Icon::Favorite, tr("In library")) } else { (Icon::FavoriteBorder, tr("Add to library")) };
+                buttons.push((icon, text.to_string(), o.kept, Cmd::Keep(m)));
+                if o.kept {
+                    buttons.push((Icon::Move, tr("Move").into(), false, Cmd::Move(m)));
+                }
+            }
             buttons.push((Icon::Download, tr("Download").into(), false, Cmd::DownloadMenu(m)));
         }
         let category = if names.is_empty() { tr("Categories").into() } else { names.join(", ") };
@@ -4544,12 +4834,13 @@ impl App {
         buttons.push((Icon::ReaderMode, tr(self.store.mode(&k).label()).into(), false, Cmd::TitleMode(m)));
         // Wide windows keep the buttons together under the cover.
         let bw = ((w - 16.0 * dp) / buttons.len() as f32).min(120.0 * dp);
+        let size = if bw < 80.0 * dp { 10.5 * dp } else { 12.0 * dp };
         for (i, (icon, text, on, cmd)) in buttons.into_iter().enumerate() {
             let r = Rect::new(8.0 * dp + i as f32 * bw, y0 + actions, bw, 64.0 * dp);
             let ink = if on { ink::primary() } else { ink::dim() };
             p.icon(icon, r.x + bw / 2.0, r.y + 20.0 * dp, 24.0 * dp, ink);
-            let text = p.fonts.fit(&text, 12.0 * dp, bw - 8.0 * dp);
-            p.centered(&text, 12.0 * dp, Rect::new(r.x + 4.0 * dp, r.y + 38.0 * dp, bw - 8.0 * dp, 16.0 * dp), ink);
+            let text = p.fonts.fit(&text, size, bw - 4.0 * dp);
+            p.centered(&text, size, Rect::new(r.x + 2.0 * dp, r.y + 38.0 * dp, bw - 4.0 * dp, 16.0 * dp), ink);
             self.hits.push((r, cmd, None));
         }
 
@@ -5060,9 +5351,76 @@ impl App {
         self.bar(p, tr("History"), false);
     }
 
+    /// What every site has found: for each its name and a row of covers.
+    fn draw_hunt(&mut self, p: &mut Painter, h: &Hunt) {
+        let dp = self.dp;
+        let (l, top, end) = (self.left, self.top + 64.0 * dp, self.tabs_top());
+        let (cols, gap, cw, ch) = self.grid();
+        let (state, head) = (40.0 * dp, 52.0 * dp);
+        let row = head + ch + gap;
+        let covered = if self.keyboard { 180.0 * dp } else { 0.0 };
+        let s = &mut self.scroll[10];
+        s.max = (state + h.found.len() as f32 * row + 8.0 * dp + covered - (end - top)).max(0.0);
+        s.by(0.0);
+        let scroll = s.y;
+        let left = h.waiting.len() + h.running.len();
+        let line = match (left, h.failed) {
+            _ if h.asked.is_empty() => tr("Asks every site you have added").to_string(),
+            (0, 0) => fill("Found on {} of {}", &[&h.found.len(), &count(h.all, OF_SITES)]),
+            (0, n) => fill("Found on {} of {}, no answer from {}", &[&h.found.len(), &count(h.all, OF_SITES), &n]),
+            _ => fill("Asked {} of {}…", &[&(h.all - left), &count(h.all, OF_SITES)]),
+        };
+        let line = if h.moving.is_some() { format!("{}  ·  {line}", tr("Choose where to move")) } else { line };
+        let line = p.fonts.fit(&line, 13.0 * dp, self.w - l - 32.0 * dp);
+        p.text(&line, 13.0 * dp, l + 16.0 * dp, top + 26.0 * dp - scroll, ink::dim());
+        for (i, (site, titles)) in h.found.iter().enumerate() {
+            let y = top + state + i as f32 * row - scroll;
+            if y + row < top || y > end {
+                continue;
+            }
+            avatar(p, *site, Rect::new(l + 12.0 * dp, y + 8.0 * dp, 36.0 * dp, 36.0 * dp), dp);
+            let room = self.w - l - 104.0 * dp;
+            p.fonts.bold = true;
+            let name = p.fonts.fit(site.name(), 15.0 * dp, room);
+            p.text(&name, 15.0 * dp, l + 58.0 * dp, y + 23.0 * dp, ink::text());
+            p.fonts.bold = false;
+            p.text(tr(site.language()), 12.5 * dp, l + 58.0 * dp, y + 41.0 * dp, ink::dim());
+            p.icon(Icon::Search, self.w - 28.0 * dp, y + head / 2.0, 22.0 * dp, ink::dim());
+            self.hits.push((Rect::new(l, y, self.w - l, head), Cmd::HuntSite(i), None));
+            for (j, t) in titles.iter().take(cols).enumerate() {
+                self.want_cover(t);
+                let r = Rect::new(l + gap + j as f32 * (cw + gap), y + head, cw, ch);
+                self.found_item(p, t, r, Cmd::Hunted(i, j));
+            }
+        }
+        if left == 0 && h.found.is_empty() && !h.asked.is_empty() {
+            self.empty(p, &[tr("Nothing found.")]);
+        }
+        self.scroll_bar(p, 10, Rect::new(l, top, self.w - l, end - top));
+        self.text_bar(p, &h.query, tr("Search all sites"), Icon::Search);
+    }
+
+    /// A title of a site in a grid, dimmed when it is in the library.
+    fn found_item(&mut self, p: &mut Painter, t: &Title, r: Rect, cmd: Cmd) {
+        let dp = self.dp;
+        self.grid_item(p, &t.id(), &t.name, r, 0.0);
+        if self.store.shelf.titles.iter().any(|k| k.site == t.site && k.url == t.url) {
+            // Mihon dims what is already in the library.
+            p.shade(r, ink::bg(), 0.5);
+            p.round_corners(r, 6.0 * dp, ink::bg());
+            self.badges(p, r.x + 4.0 * dp, r.y + 4.0 * dp, &[(tr("In library").into(), ink::primary(), ink::on_primary())]);
+        }
+        self.hits.push((r, cmd, None));
+    }
+
     fn draw_browse(&mut self, p: &mut Painter) {
         let dp = self.dp;
         let (l, top, end) = (self.left, self.top + 64.0 * dp, self.tabs_top());
+        if let Some(h) = self.hunt.take_if(|_| self.browse.is_none()) {
+            self.draw_hunt(p, &h);
+            self.hunt = Some(h);
+            return;
+        }
         let Some(b) = self.browse.take() else {
             let top = top + FIND * dp;
             let (row, head) = (64.0 * dp, 44.0 * dp);
@@ -5078,7 +5436,7 @@ impl App {
                 }
                 lines.push((None, Some(site)));
             }
-            let height: f32 = lines.iter().map(|l| if l.0.is_some() { head } else { row }).sum();
+            let height: f32 = lines.iter().map(|l| if l.0.is_some() { head } else { row }).sum::<f32>() + if some { row } else { 0.0 };
             let covered = if self.keyboard { end - self.keyboard_top() } else { 0.0 };
             let s = &mut self.scroll[5];
             s.max = (height + 8.0 * dp + covered - (end - top)).max(0.0);
@@ -5110,6 +5468,11 @@ impl App {
                         self.row(p, y, row, Lead::Icon(Icon::Add), tr("Add sites"), &detail, ink::primary(), self.w - 16.0 * dp);
                         self.hits.push((Rect::new(l, y, self.w - l, row), Cmd::Extensions, None));
                         y += row;
+                        if some {
+                            self.row(p, y, row, Lead::Icon(Icon::Search), tr("Search all sites"), tr("One title, everywhere at once"), ink::primary(), self.w - 16.0 * dp);
+                            self.hits.push((Rect::new(l, y, self.w - l, row), Cmd::Hunt, None));
+                            y += row;
+                        }
                     }
                 }
             }
@@ -5124,6 +5487,10 @@ impl App {
         };
         let (cols, gap, cw, ch) = self.grid();
         let row = ch + gap;
+        // Without a text there are two lists to choose from.
+        let chips = b.asked.is_empty();
+        let bar = top;
+        let top = top + if chips { 48.0 * dp } else { 0.0 };
         let list = b.titles.len().div_ceil(cols) as f32 * row + gap;
         let covered = if self.keyboard { 180.0 * dp } else { 0.0 };
         let s = &mut self.scroll[5];
@@ -5137,14 +5504,7 @@ impl App {
                 continue;
             }
             let r = Rect::new(x, y, cw, ch);
-            self.grid_item(p, &t.id(), &t.name, r, 0.0);
-            if self.store.shelf.titles.iter().any(|k| k.site == t.site && k.url == t.url) {
-                // Mihon dims what is already in the library.
-                p.shade(r, ink::bg(), 0.5);
-                p.round_corners(r, 6.0 * dp, ink::bg());
-                self.badges(p, x + 4.0 * dp, y + 4.0 * dp, &[(tr("In library").into(), ink::primary(), ink::on_primary())]);
-            }
-            self.hits.push((r, Cmd::Result(i), None));
+            self.found_item(p, t, r, Cmd::Result(i));
         }
         let below = if b.titles.is_empty() { self.h * 0.42 } else { top + list - scroll + 12.0 * dp };
         let r = Rect::new(l + 16.0 * dp, below, self.w - l - 32.0 * dp, 24.0 * dp);
@@ -5164,6 +5524,20 @@ impl App {
             self.wants_more = true;
         }
         self.scroll_bar(p, 5, Rect::new(l, top, self.w - l, end - top));
+        if chips {
+            let strip = Rect::new(l, bar, self.w - l, top - bar);
+            p.fill(strip, ink::bg());
+            self.hits.push((strip, Cmd::Nothing, None));
+            let mut x = l + 16.0 * dp;
+            for (name, latest) in [(tr("Popular"), false), (tr("New"), true)] {
+                p.fonts.bold = true;
+                let bw = p.fonts.width(name, 14.0 * dp) + 40.0 * dp;
+                p.fonts.bold = false;
+                let (back, front) = if b.latest == latest { (ink::primary_box(), ink::on_primary_box()) } else { (ink::card(), ink::dim()) };
+                self.button(p, Rect::new(x, bar + 4.0 * dp, bw, 36.0 * dp), name, back, front, Cmd::Latest(latest));
+                x += bw + 8.0 * dp;
+            }
+        }
         self.text_bar(p, &b.query, &fill("Search {}", &[&b.site.name()]), Icon::Search);
         self.browse = Some(b);
     }
@@ -5190,7 +5564,8 @@ impl App {
             _ => self.store.categories.join(", "),
         };
         let mut rows = vec![
-            (Icon::Download, tr("Download queue").to_string(), downloads, Cmd::Downloads),
+            (Icon::Hidden, tr("Incognito").to_string(), tr("Reading is not written down").into(), Cmd::Incognito),
+            (Icon::Download, tr("Download queue").into(), downloads, Cmd::Downloads),
             (Icon::Chart, tr("Statistics").into(), tr("Time, streaks, charts and awards").into(), Cmd::Statistics),
             (Icon::Label, tr("Categories").into(), categories, Cmd::Categories),
             (Icon::Refresh, tr("Refresh library").into(), state, Cmd::Rescan),
@@ -5223,7 +5598,13 @@ impl App {
             if y + row < 0.0 || y > end {
                 continue;
             }
-            self.row(p, y, row, Lead::Icon(icon), &title, &detail, ink::text(), self.w - 16.0 * dp);
+            let mut right = self.w - 16.0 * dp;
+            if cmd == Cmd::Incognito {
+                let on = self.knob(cmd, self.store.incognito);
+                switch(p, right, y + row / 2.0, on, dp);
+                right -= 64.0 * dp;
+            }
+            self.row(p, y, row, Lead::Icon(icon), &title, &detail, ink::text(), right);
             self.hits.push((Rect::new(l, y, self.w - l, row), cmd, None));
         }
         self.scroll_bar(p, 2, Rect::new(l, top, self.w - l, end - top));
@@ -5333,9 +5714,11 @@ impl App {
         if let Some(spread) = spread {
             buttons.push((Icon::TwoPages, tr(spread.label()), Cmd::ReaderSpread));
         }
-        buttons.push((Icon::Settings, tr("Settings"), Cmd::ReaderSettings));
+        // These two are known by their icons, as there is little room.
+        buttons.push((Icon::Play, "", Cmd::Flow));
+        buttons.push((Icon::Settings, "", Cmd::ReaderSettings));
         let size = 14.0 * dp;
-        let widths: Vec<f32> = buttons.iter().map(|b| p.fonts.width(b.1, size) + 64.0 * dp).collect();
+        let widths: Vec<f32> = buttons.iter().map(|b| if b.1.is_empty() { 52.0 * dp } else { p.fonts.width(b.1, size) + 64.0 * dp }).collect();
         let mut x = (w - widths.iter().sum::<f32>() - 8.0 * dp * (widths.len() - 1) as f32) / 2.0;
         for ((icon, label, cmd), bw) in buttons.into_iter().zip(widths) {
             let r = Rect::new(x.max(8.0 * dp), row + 64.0 * dp, bw, 44.0 * dp);

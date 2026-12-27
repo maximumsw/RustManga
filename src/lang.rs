@@ -75,6 +75,8 @@ pub const OF_PAGES: Noun = Noun(["page", "pages", "сторінки", "стор�
 pub const OF_CHAPTERS: Noun = Noun(["chapter", "chapters", "розділу", "розділів", "розділів"]);
 pub const OF_TITLES: Noun = Noun(["title", "titles", "тайтлу", "тайтлів", "тайтлів"]);
 
+pub const OF_SITES: Noun = Noun(["site", "sites", "сайту", "сайтів", "сайтів"]);
+
 pub fn count(n: usize, noun: Noun) -> String {
     let word = if !ukrainian() {
         noun.0[usize::from(n != 1)]
@@ -550,6 +552,11 @@ const UKRAINIAN: &[(&str, &str)] = &[
     ("Italian", "Італійська"),
     ("Polish", "Польська"),
     ("Turkish", "Турецька"),
+    ("Hebrew", "Іврит"),
+    ("Romanian", "Румунська"),
+    ("Georgian", "Грузинська"),
+    ("Bulgarian", "Болгарська"),
+    ("Belarusian", "Білоруська"),
     ("Arabic", "Арабська"),
     ("German", "Німецька"),
     ("Japanese", "Японська"),
@@ -557,6 +564,29 @@ const UKRAINIAN: &[(&str, &str)] = &[
     ("Chinese", "Китайська"),
     ("Vietnamese", "В'єтнамська"),
     ("Thai", "Тайська"),
+    // Search of all sites, and moving between them
+    ("Search all sites", "Пошук на всіх сайтах"),
+    ("One title, everywhere at once", "Один тайтл, усюди одразу"),
+    ("Asks every site you have added", "Питає кожен доданий сайт"),
+    ("Asked {} of {}…", "Опитано {} з {}…"),
+    ("Found on {} of {}", "Знайдено на {} з {}"),
+    ("Found on {} of {}, no answer from {}", "Знайдено на {} з {}, не відповіли: {}"),
+    ("Choose where to move", "Виберіть, куди перенести"),
+    ("Move", "Перенести"),
+    ("Move here", "Сюди"),
+    ("Moved to {}", "Перенесено: {}"),
+    ("Popular", "Популярне"),
+    ("New", "Нове"),
+    // Reading by itself, and without traces
+    ("Auto-scroll speed", "Швидкість автогортання"),
+    ("A tap stops it", "Торкніться, щоб зупинити"),
+    ("Incognito", "Інкогніто"),
+    ("Reading is not written down", "Прочитане не записується"),
+    ("Incognito: this reading is not written down", "Інкогніто: це читання не записується"),
+    ("Automatic backups", "Автоматичні копії"),
+    ("Once a day", "Щодня"),
+    ("Once a month", "Щомісяця"),
+    ("last one: {}", "остання: {}"),
     // Messages of sites, files and updates
     ("The site no longer has this", "На сайті цього вже немає"),
     ("The site refused the request", "Сайт відхилив запит"),

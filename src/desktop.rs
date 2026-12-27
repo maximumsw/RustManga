@@ -136,10 +136,15 @@ pub fn run() {
     let folder = std::env::args_os().nth(1).map(PathBuf::from).or_else(|| store.folder.clone());
     // What an update replaced; Windows lets it go once it has stopped.
     if let Ok(exe) = crate::update::program() {
+        let setup = data.as_ref().map(|d| d.join("update/setup.exe"));
+        let tidy = move || {
+            crate::update::tidy(&exe);
+            setup.iter().for_each(|f| drop(std::fs::remove_file(f)));
+        };
         std::thread::spawn(move || {
-            crate::update::tidy(&exe);
+            tidy();
             std::thread::sleep(Duration::from_secs(10));
-            crate::update::tidy(&exe);
+            tidy();
         });
     }
     let waker = events.create_proxy();
@@ -169,6 +174,12 @@ fn restart() {
     if std::process::Command::new(exe).args(std::env::args_os().skip(1)).spawn().is_ok() {
         std::process::exit(0);
     }
+}
+
+/// Runs the installer of a new version, which starts that one, and ends this one.
+fn install(setup: &std::path::Path) -> std::io::Result<()> {
+    std::process::Command::new(setup).args(["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/relaunch=1"]).spawn()?;
+    std::process::exit(0);
 }
 
 /// Opens a web page in the usual browser.
@@ -290,11 +301,16 @@ impl Desktop {
                 Action::ChooseBackup => self.choose(true),
                 Action::SaveBackup(kind) => self.save(kind),
                 Action::Restart => restart(),
+                Action::Install(setup) => {
+                    self.app.save();
+                    if install(&setup).is_err() {
+                        self.app.say(tr("Cannot open the installer"));
+                    }
+                }
                 Action::Open(url) => open(&url),
                 Action::Paste => self.paste(),
                 Action::AskPermission
                 | Action::KeepScreenOn(_)
-                | Action::Install(_)
                 | Action::Downloaded(..)
                 | Action::Downloading(_)
                 | Action::UpdateFailed(_)

@@ -58,8 +58,9 @@ pub enum Job {
     Page(PageJob),
     /// The list of pages of an online chapter: its site, address and id.
     Pages(Site, String, PathBuf),
-    /// Request number, site, text and page of results.
-    Search(u64, Site, String, usize),
+    /// Request number, site, text, whether the latest are wanted without one,
+    /// and page of results.
+    Search(u64, Site, String, bool, usize),
     Title(Site, String),
     Download(Download),
     /// A list of sites, by its address.
@@ -343,7 +344,7 @@ fn run(job: Job, shared: &Shared, tx: &Sender<Done>, wake: &dyn Fn()) -> Option<
             Done::Update(asked, found.and_then(|j| update::parse(&j, env!("CARGO_PKG_VERSION"), update::wanted())))
         }
         Job::GetUpdate(url) => Done::Updated(guarded(|| get_update(shared, &url))),
-        Job::Search(n, site, query, page) => Done::Search(n, guarded(|| site.search(web, &query, page))),
+        Job::Search(n, site, query, latest, page) => Done::Search(n, guarded(|| site.search(web, &query, latest, page))),
         Job::Title(site, url) => {
             let title = guarded(|| site.title(web, &url));
             Done::Title(site, url, title)
@@ -359,8 +360,8 @@ fn run(job: Job, shared: &Shared, tx: &Sender<Done>, wake: &dyn Fn()) -> Option<
     })
 }
 
-/// Downloads a new version. Android installs the package by itself; on a
-/// computer the program is replaced, to start next time.
+/// Downloads a new version. Android installs the package by itself, and so does
+/// the installer for Windows; else the program is replaced, to start next time.
 fn get_update(shared: &Shared, url: &str) -> Result<Option<PathBuf>, String> {
     let data = shared.web.fetch(url, web::Send::Nothing, "", &|| false)?;
     if cfg!(target_os = "android") {
@@ -380,6 +381,15 @@ fn get_update(shared: &Shared, url: &str) -> Result<Option<PathBuf>, String> {
         let done = update::install_package(kind, &file);
         let _ = std::fs::remove_file(&file);
         done.map(|_| None)
+    } else if update::installed() {
+        if !data.starts_with(b"MZ") {
+            return Err("The download is damaged".into());
+        }
+        let dir = shared.places.updates.as_ref().ok_or("Nowhere to keep the download")?;
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let file = dir.join("setup.exe");
+        std::fs::write(&file, data).map_err(|e| e.to_string())?;
+        Ok(Some(file))
     } else {
         let exe = update::program().map_err(|e| e.to_string())?;
         update::replace(&exe, &data).map(|_| None)

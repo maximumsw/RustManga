@@ -22,9 +22,9 @@ impl Site {
         }
     }
 
-    pub(super) fn dex_search(self, web: &dyn Web, query: &str, page: usize) -> Result<Found, String> {
+    pub(super) fn dex_search(self, web: &dyn Web, query: &str, latest: bool, page: usize) -> Result<Found, String> {
         let offset = (page - 1) * DEX_PER_PAGE;
-        let sort = if query.is_empty() { "order[followedCount]=desc".into() } else { format!("order[relevance]=desc&title={}", escape(query)) };
+        let sort = if latest { "order[latestUploadedChapter]=desc".into() } else if query.is_empty() { "order[followedCount]=desc".into() } else { format!("order[relevance]=desc&title={}", escape(query)) };
         let url = format!(
             "{}/manga?limit={DEX_PER_PAGE}&offset={offset}&availableTranslatedLanguage[]={}&hasAvailableChapters=true\
              &includes[]=cover_art&contentRating[]=safe&contentRating[]=suggestive&{sort}",
@@ -100,9 +100,9 @@ impl Site {
 
     // ---- GroupLe: ReadManga and its sisters ----------------------------
 
-    pub(super) fn grouple_search(self, web: &dyn Web, query: &str, page: usize) -> Result<Found, String> {
+    pub(super) fn grouple_search(self, web: &dyn Web, query: &str, latest: bool, page: usize) -> Result<Found, String> {
         let q = if query.is_empty() { String::new() } else { format!("&q={}", escape(query)) };
-        let d = json(web, &format!("{}/api/catalog/search?offset={}&sortType=RATING{q}", self.info().home, (page - 1) * 50), Send::Nothing)?;
+        let d = json(web, &format!("{}/api/catalog/search?offset={}&sortType={}{q}", self.info().home, (page - 1) * 50, if latest { "DATE_UPDATE" } else { "RATING" }), Send::Nothing)?;
         let titles = list(&d["list"])
             .filter(|t| !text(&t["elementId"]["linkName"]).is_empty())
             .map(|t| Title::new(self, &format!("/{}", text(&t["elementId"]["linkName"])), text(&t["name"]), text(&t["picUrl"])));
@@ -144,8 +144,8 @@ impl Site {
 
     // ---- MangaWorld ----------------------------------------------------
 
-    pub(super) fn world_search(self, web: &dyn Web, query: &str, page: usize) -> Result<Found, String> {
-        let ask = if query.is_empty() { "sort=most_read".into() } else { format!("keyword={}", escape(query)) };
+    pub(super) fn world_search(self, web: &dyn Web, query: &str, latest: bool, page: usize) -> Result<Found, String> {
+        let ask = if latest { "sort=newest".into() } else if query.is_empty() { "sort=most_read".into() } else { format!("keyword={}", escape(query)) };
         let d = html(web, &format!("{}/archive?{ask}&page={page}", self.info().home))?;
         let root = d.root_element();
         let mut titles = Vec::new();
@@ -181,10 +181,12 @@ impl Site {
 
     // ---- Komiku --------------------------------------------------------
 
-    pub(super) fn komiku_search(self, web: &dyn Web, query: &str, page: usize) -> Result<Found, String> {
+    pub(super) fn komiku_search(self, web: &dyn Web, query: &str, latest: bool, page: usize) -> Result<Found, String> {
         let part = if page > 1 { format!("page/{page}/") } else { String::new() };
         let api = self.url("api");
-        let url = if query.is_empty() {
+        let url = if latest {
+            format!("{api}/manga/{part}?orderby=modified")
+        } else if query.is_empty() {
             format!("{api}/other/hot/{part}?orderby=meta_value_num")
         } else {
             format!("{api}/manga/{part}?s={}", escape(query))
@@ -223,7 +225,7 @@ impl Site {
 
     // ---- TruyenQQ ------------------------------------------------------
 
-    pub(super) fn qq_search(self, web: &dyn Web, query: &str, page: usize) -> Result<Found, String> {
+    pub(super) fn qq_search(self, web: &dyn Web, query: &str, latest: bool, page: usize) -> Result<Found, String> {
         let part = if page > 1 { format!("/trang-{page}") } else { String::new() };
         let home = &self.info().home;
         if !query.is_empty() {
@@ -236,7 +238,7 @@ impl Site {
             });
             return Ok(Found { titles: found.collect(), more: false });
         }
-        let d = html(web, &format!("{home}/truyen-yeu-thich{part}"))?;
+        let d = html(web, &format!("{home}/{}{part}", if latest { "truyen-moi-cap-nhat" } else { "truyen-yeu-thich" }))?;
         let root = d.root_element();
         let mut titles: Vec<Title> = Vec::new();
         for card in select(root, "li") {
@@ -271,12 +273,12 @@ impl Site {
 
     // ---- DGManga -------------------------------------------------------
 
-    pub(super) fn dg_search(self, web: &dyn Web, query: &str, page: usize) -> Result<Found, String> {
+    pub(super) fn dg_search(self, web: &dyn Web, query: &str, latest: bool, page: usize) -> Result<Found, String> {
         if query.chars().count() == 1 {
             return Err("This site needs at least 2 letters".into());
         }
         let q = if query.is_empty() { String::new() } else { format!("&q={}", escape(query)) };
-        let d = json(web, &format!("{}/api/titles?page={page}&limit=28&sort=popular{q}", self.info().home), Send::Nothing)?;
+        let d = json(web, &format!("{}/api/titles?page={page}&limit=28&sort={}{q}", self.info().home, if latest { "updated" } else { "popular" }), Send::Nothing)?;
         let titles = list(&d["titles"]).map(|t| self.dg_title_of(t)).collect();
         Ok(Found { titles, more: (page as u64) < d["totalPages"].as_u64().unwrap_or(1) })
     }

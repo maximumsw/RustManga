@@ -619,6 +619,28 @@ pub fn free_path(dir: &Path, name: &str) -> PathBuf {
     std::iter::once(dir.join(name)).chain(numbered).find(|p| !p.exists()).unwrap()
 }
 
+/// How the names of automatic backups start.
+const AUTOMATIC: &str = "RustManga_auto_";
+
+/// Makes a backup of the app's own kind in `dir` and leaves the newest `keep`
+/// of those made this way. Other files are never touched.
+pub fn automatic(dir: &Path, library: &[Manga], store: &Store, now: u64, keep: usize) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("Cannot save: {e}"))?;
+    let name = file_name(Kind::Own, now).replacen("RustManga_", AUTOMATIC, 1);
+    write(&dir.join(name), Kind::Own, library, store, now)?;
+    let ours = |p: &PathBuf| {
+        let name = p.file_name().unwrap_or_default().to_string_lossy();
+        name.starts_with(AUTOMATIC) && name.ends_with(".rsmanga")
+    };
+    // The date in the name puts them in order.
+    let mut old: Vec<PathBuf> = library::entries(dir).into_iter().filter(ours).collect();
+    old.sort();
+    for path in old.iter().rev().skip(keep) {
+        let _ = std::fs::remove_file(path);
+    }
+    Ok(())
+}
+
 /// Writes a backup and reads it again, to be sure that it is good.
 pub fn write(path: &Path, kind: Kind, library: &[Manga], store: &Store, now: u64) -> Result<Written, String> {
     let (data, written) = match kind {
@@ -891,6 +913,22 @@ mod tests {
         assert_eq!(find("D:\\Manga\\Beta\\Ch 1.zip"), "/home/me/MANGA/local/Beta/Ch 1");
         assert_eq!(find("D:\\Manga\\Alpha\\Ch 1.zip"), "D:\\Manga\\Alpha\\Ch 1.zip", "there are two of them");
         assert_eq!(find("online:zenko.online/1"), "online:zenko.online/1");
+    }
+
+    #[test]
+    fn automatic_ones_make_room() {
+        let dir = std::env::temp_dir().join(format!("rustmanga-auto-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("RustManga_2020-01-01.rsmanga"), "mine").unwrap();
+        let store = Store::load(None);
+        for week in 0..6 {
+            automatic(&dir, &[], &store, 1_700_000_000 + week * 7 * 86400, 4).unwrap();
+        }
+        let mut names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        assert_eq!(names.len(), 5, "{names:?}");
+        assert_eq!((names[0].as_str(), names[1].as_str()), ("RustManga_2020-01-01.rsmanga", "RustManga_auto_2023-11-28.rsmanga"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

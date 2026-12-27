@@ -39,6 +39,10 @@ jobs:
           else
             (cd "$d" && 7z a -tzip "../dist/RustManga-$v-windows-x64.zip" .)
           fi
+      - name: Make and try the installer
+        if: matrix.name == 'windows'
+        shell: pwsh
+        run: windows/setup.ps1 ("${{ github.ref_name }}".TrimStart('v'))
       - name: Try the .deb package
         if: matrix.name == 'linux'
         run: |

@@ -4,6 +4,7 @@
 use crate::archive::{self, MAX_PAGE_BYTES};
 use crate::names::{chapter_number, download_hash, natural_cmp, strip_download_hash};
 use crate::source::{Remote, Site, Title};
+use crate::store::{Progress, Store};
 use crate::web::{Send, Web};
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -15,7 +16,7 @@ use std::time::SystemTime;
 const IMAGES: [&str; 6] = ["jpg", "jpeg", "png", "webp", "gif", "bmp"];
 const UNSUPPORTED: [&str; 3] = ["pdf", "mobi", "avif"];
 
-#[derive(Clone, Debug)]
+#[derive(Default, Clone, Debug)]
 pub struct Chapter {
     pub name: String,
     /// Tells chapters apart: the file, or `Site::id` for online ones.
@@ -207,6 +208,43 @@ fn bases(root: &Root) -> Vec<PathBuf> {
         Root::Folder(dir) if dir.join("local").is_dir() || dir.join("downloads").is_dir() => vec![dir.clone()],
         Root::Folder(dir) => mihon_folders(dir),
     }
+}
+
+/// Gives a title what is known about the same one of another site. As in Mihon,
+/// chapters are told by their numbers, and all up to the last read one count
+/// as read, unless the old title has that very number unread.
+pub fn transfer(store: &mut Store, old: &Manga, new: &Manga) {
+    let known: Vec<((f64, f64), Progress, bool)> = old
+        .chapters
+        .iter()
+        .filter_map(|c| Some((chapter_number(&old.title, &c.name)?, store.progress(&key(&c.path)), store.bookmarked(&key(&c.path)))))
+        .collect();
+    let last = known.iter().filter(|k| k.1.read).map(|k| k.0 .1).fold(f64::MIN, f64::max);
+    for c in &new.chapters {
+        let Some((volume, n)) = chapter_number(&new.title, &c.name) else { continue };
+        // Numbers may start again in each volume, if both sites name them.
+        let same = |k: &&((f64, f64), Progress, bool)| k.0 .1 == n && (volume == 0.0 || k.0 .0 == 0.0 || k.0 .0 == volume);
+        let same: Vec<_> = known.iter().filter(same).collect();
+        let k = key(&c.path);
+        let mut p = store.progress(&k);
+        p.read |= if same.is_empty() { n <= last } else { same.iter().any(|s| s.1.read) };
+        for (_, was, marked) in same {
+            p.page = p.page.max(was.page);
+            p.time = p.time.max(was.time);
+            if *marked {
+                store.set_bookmark(&k, true);
+            }
+        }
+        store.set_progress(&k, p);
+    }
+    let (from, to) = (key(&old.path), key(&new.path));
+    store.carry(&from, &to, new.online.as_ref().is_some_and(|o| !o.kept));
+    if let Some(t) = store.spent.remove(&from) {
+        let here = store.spent.entry(to).or_default();
+        here.secs += t.secs;
+        here.brought += t.brought;
+    }
+    store.touch();
 }
 
 /// The library as shown: local titles, the online ones in `kept`, and the
@@ -434,4 +472,41 @@ pub fn cover_bytes(m: &Manga, web: &dyn Web, stale: &dyn Fn() -> bool) -> Result
     }
     let file = m.chapters.iter().find_map(|c| c.file.as_ref()).ok_or("No cover")?;
     pages(file)?[0].read_alone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moving_goes_by_numbers() {
+        let title = |site: &str, chapters: &[&str]| {
+            let chapter = |name: &&str| Chapter { path: format!("{site}/{name}").into(), name: name.to_string(), ..Chapter::default() };
+            Manga {
+                title: "T".into(),
+                source: site.into(),
+                path: site.into(),
+                cover: None,
+                chapters: chapters.iter().map(chapter).collect(),
+                online: None,
+            }
+        };
+        let old = title("old", &["Том 1 Розділ 1", "Том 1 Розділ 2", "Том 2 Розділ 1", "Том 2 Розділ 2", "Том 2 Розділ 4"]);
+        let mut s = Store::load(None);
+        let read = Progress { read: true, time: 5, ..Progress::default() };
+        for name in ["Том 1 Розділ 1", "Том 1 Розділ 2", "Том 2 Розділ 1"] {
+            s.set_progress(&format!("old/{name}"), read);
+        }
+        s.set_progress("old/Том 2 Розділ 2", Progress { page: 7, total: 20, ..Progress::default() });
+        s.set_bookmark("old/Том 2 Розділ 4", true);
+        s.set_mode("old", crate::store::Mode::Strip);
+        s.spend("old", 60, 1_700_000_000);
+        // Volumes with numbers of their own do not mix.
+        let new = title("new", &["Vol. 1 Ch. 1.5", "Vol. 1 Ch. 2", "Vol. 2 Ch. 2", "Vol. 2 Ch. 3", "Chapter 4", "Extra"]);
+        transfer(&mut s, &old, &new);
+        let got: Vec<(bool, usize)> = new.chapters.iter().map(|c| s.progress(&key(&c.path))).map(|p| (p.read, p.page)).collect();
+        assert_eq!(got, [(true, 0), (true, 0), (false, 7), (false, 0), (false, 0), (false, 0)]);
+        assert!(s.bookmarked("new/Chapter 4") && !s.bookmarked("new/Vol. 2 Ch. 3"));
+        assert_eq!((s.mode("new"), s.spent["new"].secs, s.spent.contains_key("old")), (crate::store::Mode::Strip, 60, false));
+    }
 }

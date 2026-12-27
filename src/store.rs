@@ -103,19 +103,26 @@ pub struct Look {
     pub dim: u8,
     /// Volume keys turn pages (Android).
     pub volume: bool,
+    /// How fast pages go by themselves, 1 to 9.
+    pub pace: u8,
 }
 
 impl Default for Look {
     fn default() -> Look {
-        Look { crop: false, background: 0, gap: false, width: 10, counter: true, awake: true, taps: 0, dim: 0, volume: false }
+        Look { crop: false, background: 0, gap: false, width: 10, counter: true, awake: true, taps: 0, dim: 0, volume: false, pace: 4 }
     }
 }
 
 impl Look {
+    /// How long a screenful is shown when pages go by themselves.
+    pub fn seconds(&self) -> f64 {
+        40.0 / f64::from(self.pace)
+    }
+
     fn code(&self) -> String {
         let b = |v: bool| v as u8;
         let (c, g, n, a, v) = (b(self.crop), b(self.gap), b(self.counter), b(self.awake), b(self.volume));
-        format!("{c} {} {g} {} {n} {a} {} {} {v}", self.background, self.width, self.taps, self.dim)
+        format!("{c} {} {g} {} {n} {a} {} {} {v} {}", self.background, self.width, self.taps, self.dim, self.pace)
     }
 
     fn parse(code: &str) -> Look {
@@ -132,6 +139,7 @@ impl Look {
         l.taps = get(6, 2).unwrap_or(l.taps);
         l.dim = get(7, 6).unwrap_or(l.dim);
         l.volume = flag(8, l.volume);
+        l.pace = get(9, 9).filter(|p| *p > 0).unwrap_or(l.pace);
         l
     }
 }
@@ -285,6 +293,13 @@ pub struct Store {
     pub delete_after: u8,
     /// Chapters downloaded ahead of the one being read, 0 for none.
     pub ahead: u8,
+    /// Whether sites open with their latest titles.
+    pub latest: bool,
+    /// Whether reading leaves no traces here.
+    pub incognito: bool,
+    /// How often a backup is made by itself, 0 for never, and when one was.
+    pub backup_hours: u64,
+    pub backed_up: u64,
     /// Chapters with a bookmark, by key.
     bookmarks: BTreeSet<String>,
     /// Chapters shown on a manga's page: `UNREAD`, `SAVED`, `MARKED` and `OLDEST_FIRST`.
@@ -354,6 +369,10 @@ impl Store {
             look: Look::default(),
             delete_after: 0,
             ahead: 0,
+            latest: false,
+            incognito: false,
+            backup_hours: 168,
+            backed_up: 0,
             bookmarks: BTreeSet::new(),
             chapter_view: 0,
             theme: 0,
@@ -401,6 +420,12 @@ impl Store {
                 ["look", code] => s.look = Look::parse(code),
                 ["delafter", v] => s.delete_after = v.parse().unwrap_or(0).min(5),
                 ["ahead", v] => s.ahead = v.parse().unwrap_or(0).min(10),
+                ["latest", v] => s.latest = v == "1",
+                ["incognito", v] => s.incognito = v == "1",
+                ["autobackup", hours, last] => {
+                    s.backup_hours = hours.parse().unwrap_or(s.backup_hours);
+                    s.backed_up = last.parse().unwrap_or(0);
+                }
                 ["chview", v] => s.chapter_view = v.parse().unwrap_or(0),
                 ["bm", key] => {
                     s.bookmarks.insert(key.into());
@@ -643,6 +668,11 @@ impl Store {
         }
     }
 
+    /// Whether there is nothing worth a backup.
+    pub fn is_empty(&self) -> bool {
+        self.shelf.titles.is_empty() && self.chapters.is_empty() && self.categories.is_empty()
+    }
+
     /// Everything but the online titles, one thing a line.
     pub fn text(&self) -> String {
         let mut out = format!("default\t{}\nspreads\t{}\n", self.default_mode.code(), self.default_spread.code());
@@ -669,6 +699,8 @@ impl Store {
         }
         out += &format!("look\t{}\n", self.look.code());
         out += &format!("delafter\t{}\nahead\t{}\nchview\t{}\n", self.delete_after, self.ahead, self.chapter_view);
+        out += &format!("latest\t{}\nincognito\t{}\n", self.latest as u8, self.incognito as u8);
+        out += &format!("autobackup\t{}\t{}\n", self.backup_hours, self.backed_up);
         for k in self.bookmarks.iter().filter(|k| plain(k)) {
             out += &format!("bm\t{k}\n");
         }
@@ -769,11 +801,12 @@ impl Store {
         if let Some(sites) = other.installed {
             self.installed.get_or_insert_with(old_choice).extend(sites);
         }
-        // Not the folder, the queue and the version: those belong to a device.
+        // Not the folder, the queue, incognito and the version: those belong to a device.
         (self.default_mode, self.default_spread) = (other.default_mode, other.default_spread);
         (self.shelving, self.look, self.chapter_view) = (other.shelving, other.look, other.chapter_view);
         (self.check_hours, self.fetch_new, self.auto_update) = (other.check_hours, other.fetch_new, other.auto_update);
-        (self.delete_after, self.ahead) = (other.delete_after, other.ahead);
+        (self.delete_after, self.ahead, self.latest) = (other.delete_after, other.ahead, other.latest);
+        self.backup_hours = other.backup_hours;
         (self.theme, self.language, self.motion) = (other.theme, other.language, other.motion);
         self.site_languages = other.site_languages;
         self.dirty = true;
@@ -826,9 +859,10 @@ mod tests {
             name: "Т_Розділ 1_abcdef".into(),
         };
         (s.queue, s.paused, s.check_hours, s.fetch_new, s.seen) = (vec![d.clone()], true, 6, true, 77);
-        let look = Look { crop: true, background: 2, gap: true, width: 8, counter: false, awake: false, taps: 1, dim: 3, volume: true };
+        let look = Look { crop: true, background: 2, gap: true, width: 8, counter: false, awake: false, taps: 1, dim: 3, volume: true, pace: 9 };
         s.look = look;
         (s.delete_after, s.ahead, s.chapter_view) = (2, 5, 9);
+        (s.latest, s.incognito, s.backup_hours, s.backed_up) = (true, true, 24, 88);
         s.set_bookmark("/a/Розділ 1.cbz", true);
         s.save();
         let s = Store::load(Some(file.clone()));
@@ -842,6 +876,7 @@ mod tests {
         assert_eq!((&s.queue, s.paused, s.check_hours, s.fetch_new, s.seen), (&vec![d], true, 6, true, 77));
         assert_eq!(s.look, look);
         assert_eq!((s.delete_after, s.ahead, s.chapter_view), (2, 5, 9));
+        assert_eq!((s.latest, s.incognito, s.backup_hours, s.backed_up), (true, true, 24, 88));
         assert!(s.bookmarked("/a/Розділ 1.cbz") && !s.bookmarked("/a"));
         assert_eq!(Look::parse("1 9 x"), Look { crop: true, ..Look::default() });
 

@@ -15,7 +15,7 @@ fn main() {
         Site::add(info);
     }
     for site in Site::all().into_iter().filter(|s| only.as_deref().is_none_or(|o| s.name() == o)) {
-        let result = site.search(&web, &query, 1).and_then(|found| {
+        let result = site.search(&web, &query, false, 1).and_then(|found| {
             println!("{}: {} titles, more: {}", site.name(), found.titles.len(), found.more);
             let t = found.titles.first().ok_or("nothing found")?;
             let cover = web_image(&web, site, &t.cover);

@@ -19,7 +19,15 @@ jobs:
       - run: rustup toolchain install stable --profile minimal
       - run: cargo test --locked
       - run: cargo build --release --locked --bin rustmanga
+      - name: Make and try the installer
+        if: matrix.os == 'windows-latest'
+        run: |
+          mkdir RustManga-windows
+          copy LICENSE, NOTICE, README.md, CHANGELOG.md, target/release/rustmanga.exe RustManga-windows
+          windows/setup.ps1 0.0.0
       - uses: actions/upload-artifact@v4
         with:
           name: rustmanga-${{ matrix.os }}
-          path: target/release/${{ matrix.file }}
+          path: |
+            target/release/${{ matrix.file }}
+            dist/*

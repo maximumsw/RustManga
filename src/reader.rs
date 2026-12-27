@@ -416,6 +416,11 @@ impl Reader {
         Step::Moved
     }
 
+    /// Moves the strip on by `dy` pixels at once, for a steady pace.
+    pub fn flow(&mut self, dy: f32) {
+        self.scroll(dy);
+    }
+
     /// Scrolls the strip smoothly by `dy` pixels.
     pub fn glide(&mut self, dy: f32) {
         self.velocity = 0.0;

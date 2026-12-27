@@ -1,5 +1,22 @@
 # Changes
 
+## 0.14.0
+
+- "Search all sites" in Browse looks for a title on every added site at once
+- "Move" on a title's page takes it to another site with its progress,
+  bookmarks, categories, reading mode and time spent
+- Sites open with "Popular" or "New" titles, as you choose
+- Many more sites can be in lists: those made with ZeistManga, Yiimanga,
+  ZinManga, UzayManga and PizzaReader, and the Ukrainian Faust, ComixTopia
+  and UAManga (whose chapters are translated by a machine)
+- Auto-scroll: the button with a triangle in the reader's menu turns pages or
+  moves the strip by itself, at one of nine speeds; a tap stops it
+- Incognito, in More: reading leaves no progress, history or statistics
+- Backups are made by themselves every week, and the last four are kept.
+  Settings, Data and storage, "Automatic backups" changes that
+- Windows: an installer, with shortcuts on the desktop and in the Start menu.
+  It needs no administrator and updates itself; the portable `.zip` stays
+
 ## 0.13.3
 
 - Android: turning pages is smooth on 90 and 120 Hz screens: every frame is

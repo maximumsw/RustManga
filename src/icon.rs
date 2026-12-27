@@ -83,6 +83,8 @@ icons! {
     Calendar = "today",
     Lock = "lock",
     Shelf = "local_library",
+    Move = "swap_horiz",
+    Hidden = "visibility_off",
 }
 
 static DATA: &[u8] = include_bytes!("../assets/icons.bin");

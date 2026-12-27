@@ -39,7 +39,7 @@ fn main() {
 }
 
 fn check(site: Site, web: &Internet) -> Result<String, String> {
-    let found = site.search(web, "", 1)?;
+    let found = site.search(web, "", false, 1)?;
     let mut last = "no titles".to_string();
     // The first title may be a novel or have been taken down.
     for t in found.titles.iter().take(3) {
@@ -57,8 +57,9 @@ fn check(site: Site, web: &Internet) -> Result<String, String> {
         match result {
             Ok(s) => {
                 let word = t.name.split_whitespace().max_by_key(|w| w.chars().count()).unwrap_or_default();
-                let n = site.search(web, word, 1).map_or(0, |f| f.titles.len());
-                return if n > 0 { Ok(format!("{s}; search {n}")) } else { Err("search finds nothing".into()) };
+                let n = site.search(web, word, false, 1).map_or(0, |f| f.titles.len());
+                let latest = site.search(web, "", true, 1).map_or(0, |f| f.titles.len());
+                return if n > 0 { Ok(format!("{s}; search {n}, latest {latest}")) } else { Err("search finds nothing".into()) };
             }
             Err(e) => last = e,
         }

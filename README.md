@@ -25,12 +25,17 @@ and is being extended in stages; it is not a full port.
 - Statistics: time spent reading, streaks, charts, most read titles and awards,
   kept only on the device
 - Backups: its own (`.rsmanga`), with everything, and ones for Mihon
-  (`.tachibk`); both kinds can be restored
+  (`.tachibk`); both kinds can be restored. One is made by itself every week
+- Search of every added site at once, and moving a title to another site with
+  its progress, bookmarks, categories and time spent
+- Auto-scroll, and incognito reading that leaves no progress, history or
+  statistics
 - Progress, history and read marks, stored only in the app's private folder
 - Reads, searches and downloads from online sites. No site comes with the
   app: sites come from lists of sites, which are not part of this project and
   are added by their address. Sites made with the WordPress themes Madara and
-  MangaThemesia, or by Iken or Keyoapp, need only a line in such a list
+  MangaThemesia, or by Iken, Keyoapp, ZeistManga, PizzaReader and a few more,
+  need only a line in such a list
 - An Updates tab with the new chapters of the library, which the app looks
   for by itself (every 24 hours unless changed in Settings), and can download
   as soon as they are found
@@ -75,7 +80,15 @@ lists added, by language, with a button to add or remove each. Both have a
 field to find a site, and a filter by language at the top right. A title opened there can be read at once, added to the
 library, or downloaded by chapter (the arrow in a circle) or several at once
 (the download button: next chapter, next 5, 10 or 25, unread or all). Tapping a chapter that is loading stops it; tapping the
-check mark twice deletes the file.
+check mark twice deletes the file. A site opens with its popular titles; "New"
+shows the latest ones.
+
+"Search all sites" in Browse asks every added site, or those of the languages
+picked in the filter. A tap on a site's name shows all it has found. "Move" on
+the page of a title in the library looks for it the same way; "Move here" on the
+page of the one found takes over what was read. Chapters are told by their
+numbers: all up to the last read one count as read, unless that number was
+unread. Downloads of the old site stay as a title of their own.
 
 The app looks for new chapters of the library's online titles when it starts
 and while it runs, every 24 hours by default (Settings, Library, "Look for new chapters":
@@ -117,10 +130,12 @@ long press on the field, or its paste button. A list is a JSON file like this:
     ]}
 
 `engine` is `madara`, `mangathemesia`, `iken`, `keyoapp` (its second
-version, with addresses like `/title-name` instead of `/series/…`) or `grouple`
-(ReadManga and its sister sites); `path` is
+version, with addresses like `/title-name` instead of `/series/…`), `grouple`
+(ReadManga and its sister sites), `zeistmanga` (blogs on Blogger), `yiimanga`,
+`zinmangaart`, `uzaymanga` or `pizzareader`; `path` is
 the folder that Madara and MangaThemesia sites keep their titles in, `manga`
-when left out. A few engines read one site each; for those, `urls` gives the
+when left out, and for `zeistmanga` the label of its chapters, `Chapter` when
+left out. A few engines read one site each; for those, `urls` gives the
 site's other addresses (such as `{"api": "https://api.site.example"}`), and
 `pause` the seconds to wait between requests if the site asks for more than
 usual. `lang` is a language code, as Mihon gives
@@ -144,6 +159,11 @@ More, Settings, Data and storage, "Create backup" makes one of two kinds:
 On Android they go to `RustManga/backups` in the phone's storage; on a computer
 the app asks where. The files of the manga themselves are not in a backup.
 Neither are the manga folder and the download queue, which belong to a device.
+
+Once a week the app also makes an `.rsmanga` by itself, named
+`RustManga_auto_<date>`, in the folder `backups` of the app folder, and keeps the
+last four. Settings, Data and storage, "Automatic backups" makes that daily,
+monthly or never.
 
 "Restore backup" takes both kinds. Backups in `RustManga/backups`, the manga
 folder and in Downloads are listed; on a computer, any file can be chosen or
@@ -185,6 +205,15 @@ On a Mac, Cmd works wherever Ctrl is written.
 
 The program is `target/release/rustmanga` (`rustmanga.exe` on Windows). It needs
 no installation. On Linux, the folder dialog uses the XDG desktop portal.
+
+### Windows
+
+The release has an installer, `RustManga-<version>-windows-x64-setup.exe`, and a
+portable `.zip` that needs no installation. The installer asks where to put
+shortcuts, needs no administrator, and is removed like any other app; progress
+and settings stay in `%LOCALAPPDATA%\rustmanga`. Neither is signed, so Windows
+may warn at the first start: "More info", "Run anyway". Each updates itself the
+way it came. `windows/setup.ps1` makes the installer with Inno Setup and tries it.
 
 ### Debian, Ubuntu, Linux Mint
 

@@ -96,7 +96,8 @@ impl Web for FakeWeb {
         }
         let title = r#"{"id":7,"name":"Гамма","coverImg":"c","description":"Про що це","category":"MANGA"}"#;
         let chapter = |n: u32| format!(r#"{{"id":{n}0,"name":"1@#%&;№%#&**#!@{n}","publisher":{{"name":"Т"}}}}"#);
-        let path = url.strip_prefix("https://api.zenko.online").unwrap_or(url);
+        // A second site has the same titles.
+        let path = url.strip_prefix("https://api.zenko.online").or(url.strip_prefix("https://api.second.example")).unwrap_or(url);
         let reply = match path {
             "/titles/7" => title.to_string(),
             "/titles/7/chapters" if self.more.load(Ordering::Relaxed) => {
@@ -139,6 +140,13 @@ impl Web for FakeWeb {
 fn zenko() -> Site {
     let list = r#"{"sites":[{"name":"Zenko","lang":"uk","url":"https://zenko.online","engine":"zenko",
         "urls":{"api":"https://api.zenko.online","images":"https://storage.zenko.online"}}]}"#;
+    Site::add(rustmanga::source::parse_list(list, "https://lists.example/sites.json").unwrap().remove(0))
+}
+
+/// A site like it, which has the same titles.
+fn second() -> Site {
+    let list = r#"{"sites":[{"name":"Second","lang":"en","url":"https://second.example","engine":"zenko",
+        "urls":{"api":"https://api.second.example","images":"https://storage.zenko.online"}}]}"#;
     Site::add(rustmanga::source::parse_list(list, "https://lists.example/sites.json").unwrap().remove(0))
 }
 
@@ -723,6 +731,107 @@ fn online_titles() {
 }
 
 #[test]
+fn moving_to_another_site() {
+    let t = fixture("another-site");
+    let mut d = Driver::new(&t);
+    d.press("Tab(Browse)");
+    d.press("Site(Zenko)");
+    d.press("Latest(true)");
+    d.press("Result(0)");
+    d.press_like(|c| c.starts_with("Keep("));
+    // The newest chapter is on top: the second gets a bookmark, the first is read.
+    let y = d.chapter_row(0);
+    d.app.secondary(100.0, y);
+    d.press_like(|c| c.starts_with("Bookmark("));
+    d.read_row(1);
+    d.app.key(Key::End);
+    d.settle();
+    assert!(d.app.back());
+    d.settle();
+    let state = d.state(&t);
+    assert!(state.contains("latest\t1") && state.contains("bm\tonline:zenko.online/titles/7/20"), "{state}");
+
+    // Without another site there is nowhere to go, and back leads to the title.
+    d.press_like(|c| c.starts_with("Move("));
+    assert!(!d.app.targets().iter().any(|t| t.0.starts_with("Hunted(")));
+    assert!(d.app.back());
+    d.app.render();
+    assert!(d.app.targets().iter().any(|t| t.0.starts_with("Move(")));
+
+    // The next start knows the second site, and makes a backup by itself.
+    d.app.save();
+    let private = t.0.join("private/state.tsv");
+    let mut state = fs::read_to_string(&private).unwrap();
+    assert!(!t.0.join("own/backups").exists());
+    second();
+    state = state.replace("sites\tzenko.online", "sites\tsecond.example zenko.online");
+    fs::write(&private, state).unwrap();
+    let mut d = Driver::new(&t);
+    let backups: Vec<_> = fs::read_dir(t.0.join("own/backups")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    assert!(backups.len() == 1 && backups[0].starts_with("RustManga_auto_"), "{backups:?}");
+    d.app.key(Key::Search);
+    d.app.text("гам");
+    d.app.key(Key::Enter);
+    d.settle();
+    d.press_like(|c| c.starts_with("Open("));
+    d.press_like(|c| c.starts_with("Move("));
+    // Every site is asked; its name leads to all it has found.
+    d.press("HuntSite(0)");
+    d.press("Result(0)");
+    assert!(d.app.back() && d.app.back());
+    d.press("Hunted(0, 0)");
+    d.press_like(|c| c.starts_with("MoveHere("));
+    let shelf = fs::read_to_string(t.0.join("private/online.json")).unwrap();
+    assert!(shelf.contains("second.example") && !shelf.contains("\"zenko.online"), "{shelf}");
+    let state = d.state(&t);
+    assert!(state.contains("bm\tonline:second.example/titles/7/20"), "{state}");
+    let read = |l: &str| l.starts_with("ch\t") && l.split('\t').nth(3) == Some("1") && l.ends_with("online:second.example/titles/7/10");
+    assert!(state.lines().any(read), "{state}");
+    // The page of the new one is open, over the library.
+    d.read_row(1);
+    assert!(d.app.is_reading());
+}
+
+#[test]
+fn reading_by_itself_and_without_traces() {
+    let t = fixture("incognito");
+    let mut d = Driver::new(&t);
+    d.press("Tab(More)");
+    d.press("Incognito");
+    d.press("Tab(Browse)");
+    d.press("Site(Zenko)");
+    d.press("Result(0)");
+    d.read_row(1);
+    d.app.key(Key::End);
+    d.settle();
+    assert!(d.app.back());
+    let state = d.state(&t);
+    let traces = |s: &str| s.lines().any(|l| ["ch\t", "day\t", "spent\t"].iter().any(|k| l.starts_with(k)));
+    assert!(state.contains("incognito\t1") && !traces(&state), "{state}");
+
+    assert!(d.app.back() && d.app.back());
+    d.press("Tab(More)");
+    d.press("Incognito");
+    d.press("Tab(Browse)");
+    d.press("Site(Zenko)");
+    d.press("Result(0)");
+    d.read_row(1);
+    d.app.key(Key::Menu);
+    d.press("ReaderSettings");
+    for _ in 0..5 {
+        d.press("Pace");
+    }
+    // Goes through all pages and stops at the end.
+    let before = d.t;
+    d.press("Flow");
+    assert!((8.0..12.0).contains(&(d.t - before)), "{}", d.t - before);
+    let state = d.state(&t);
+    assert!(state.contains("ch\t2\t3\t1\t"), "{state}");
+    // The time counts, though nobody touched anything.
+    assert!(state.lines().any(|l| l.starts_with("spent\t")), "{state}");
+}
+
+#[test]
 fn backups_bring_online_titles() {
     let t = fixture("online-import");
     // The backup names the site, which must be known from a list.
@@ -1164,7 +1273,7 @@ fn reader_settings() {
     // Right to left, the other way round: the right side goes forward.
     d.tap(520.0, 600.0);
     assert!(d.state(&t).contains("ch\t1\t12\t0\t"), "{}", d.state(&t));
-    assert!(d.state(&t).contains("look\t1 0 0 10 1 1 1 2 0\n"), "{}", d.state(&t));
+    assert!(d.state(&t).contains("look\t1 0 0 10 1 1 1 2 0 4\n"), "{}", d.state(&t));
     // Taps that only show the menu.
     d.app.key(Key::Menu);
     d.press("ReaderSettings");
@@ -1184,7 +1293,7 @@ fn reader_settings() {
     d.press("Settings");
     d.press("Section(Reader)");
     d.press("Background");
-    assert!(d.state(&t).contains("look\t1 1 0 10 1 1 2 2 0\n"), "{}", d.state(&t));
+    assert!(d.state(&t).contains("look\t1 1 0 10 1 1 2 2 0 4\n"), "{}", d.state(&t));
 }
 
 #[test]
