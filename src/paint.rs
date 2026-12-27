@@ -481,11 +481,25 @@ impl Painter<'_> {
         };
         let xs: Vec<_> = (x0..x1).map(|x| sample(x, r.x, r.w, b.w)).collect();
         let draw = |first: usize, rows: &mut [u32]| {
+            // Lines of the image at their new width, kept for the rows below.
+            let widen = |line: &mut (usize, Vec<u32>), y: usize| {
+                if line.0 != y {
+                    let from = &b.px[y * b.w..][..b.w];
+                    line.0 = y;
+                    line.1.clear();
+                    line.1.extend(xs.iter().map(|&(xa, xb, fx)| mix(from[xa], from[xb], fx)));
+                }
+            };
+            let (mut above, mut below) = ((usize::MAX, Vec::new()), (usize::MAX, Vec::new()));
             for (i, row) in rows.chunks_exact_mut(w).enumerate() {
                 let (ya, yb, fy) = sample(first + i, r.y, r.h, b.h);
-                let (ra, rb) = (&b.px[ya * b.w..][..b.w], &b.px[yb * b.w..][..b.w]);
-                for (out, &(xa, xb, fx)) in row[x0..x1].iter_mut().zip(&xs) {
-                    *out = mix(mix(ra[xa], ra[xb], fx), mix(rb[xa], rb[xb], fx), fy);
+                if below.0 == ya {
+                    std::mem::swap(&mut above, &mut below);
+                }
+                widen(&mut above, ya);
+                widen(&mut below, yb);
+                for ((out, a), b) in row[x0..x1].iter_mut().zip(&above.1).zip(&below.1) {
+                    *out = mix(*a, *b, fy);
                 }
             }
         };
@@ -703,6 +717,15 @@ pub mod ink {
 /// Blends the new screen in `px` over the `old` one: `f` of 256 of it shows.
 /// The old one is moved left by `out` pixels and the new one by `come`.
 pub fn cross(px: &mut [u32], old: &[u32], w: usize, f: u32, out: i32, come: i32) {
+    let part = (px.len() / w).div_ceil(4).max(64) * w;
+    std::thread::scope(|s| {
+        for (px, old) in px.chunks_mut(part).zip(old.chunks(part)) {
+            s.spawn(move || cross_part(px, old, w, f, out, come));
+        }
+    });
+}
+
+fn cross_part(px: &mut [u32], old: &[u32], w: usize, f: u32, out: i32, come: i32) {
     let mut line = vec![0; w];
     for (new, old) in px.chunks_exact_mut(w).zip(old.chunks_exact(w)) {
         let (o, n) = (shifted(old, out), shifted(new, come));

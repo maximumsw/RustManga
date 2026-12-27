@@ -73,9 +73,9 @@ pub enum Job {
 pub struct PageImage {
     pub w: usize,
     pub h: usize,
-    /// Reduced to screen size, when the original is larger than that.
+    /// At the size it has on the screen, unless that is the original's.
     pub fit: Option<Bitmap>,
-    /// Original, kept for zooming or when no reduction was needed.
+    /// Original, kept for zooming or when it is shown as it is.
     pub full: Option<Bitmap>,
 }
 
@@ -412,6 +412,10 @@ fn fetch(shared: &Shared, page: &Remote, stale: &dyn Fn() -> bool) -> Result<Vec
     Ok(data)
 }
 
+/// Pages are not kept enlarged to more pixels than this, as long strips would
+/// take too much memory.
+const ENLARGED: usize = 8_000_000;
+
 fn load_page(shared: &Shared, j: &PageJob, stale: &dyn Fn() -> bool) -> Result<PageImage, String> {
     let full = match &j.page {
         Page::Online(r) => Bitmap::decode(&fetch(shared, r, stale)?)?,
@@ -424,8 +428,15 @@ fn load_page(shared: &Shared, j: &PageJob, stale: &dyn Fn() -> bool) -> Result<P
     if let Some(max_h) = j.fit.1 {
         scale = scale.min(max_h as f32 / h as f32);
     }
-    let fit = (scale < 1.0)
-        .then(|| full.shrink((w as f32 * scale).round() as usize, (h as f32 * scale).round() as usize));
+    let (fw, fh) = ((w as f32 * scale).round() as usize, (h as f32 * scale).round() as usize);
+    let fit = if scale < 1.0 {
+        Some(full.shrink(fw, fh))
+    } else if (fw, fh) != (w, h) && fw * fh <= ENLARGED {
+        // Done here once, and not in every frame that shows the page.
+        Some(full.enlarge(fw, fh))
+    } else {
+        None
+    };
     // Strips ask again when zoomed, as their originals can be very large.
     let keep = fit.is_none() || j.fit.1.is_some();
     Ok(PageImage { w, h, fit, full: keep.then_some(full) })

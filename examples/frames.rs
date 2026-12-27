@@ -1,5 +1,5 @@
 //! Measures how long the frames of turning pages take, as on a phone:
-//! cargo run --release --example frames -- <folder with a "MANGA/downloads" tree>
+//! cargo run --release --example frames -- <folder for the pages> [width of a page]
 use rustmanga::app::{App, Key, Touch};
 use rustmanga::bitmap::{rgb, Bitmap};
 use rustmanga::library::Root;
@@ -14,18 +14,20 @@ const H: usize = 2340;
 
 fn main() {
     let root = PathBuf::from(std::env::args().nth(1).expect("a folder"));
+    let wide: usize = std::env::args().nth(2).map_or(1400, |w| w.parse().expect("a width"));
+    let root = root.join(wide.to_string());
     let dir = root.join("MANGA/downloads/Demo/Frames/Chapter 1");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::create_dir_all(root.join("MANGA/local")).unwrap();
     for i in 0..24usize {
         // Noise and lines, as hard to decode as scans are.
-        let px = (0..1400 * 2000usize).map(|k| {
-            let v = ((k * 7919 + i * 31) >> 3 & 63) as u8 + if k / 1400 / 40 % 2 == 0 { 180 } else { 20 };
+        let px = (0..wide * (wide * 10 / 7)).map(|k| {
+            let v = ((k * 7919 + i * 31) >> 3 & 63) as u8 + if k / wide / 40 % 2 == 0 { 180 } else { 20 };
             rgb(v, v, v)
         });
         let file = dir.join(format!("{i:02}.jpg"));
         if !file.exists() {
-            std::fs::write(file, Bitmap { w: 1400, h: 2000, px: px.collect() }.to_jpeg().unwrap()).unwrap();
+            std::fs::write(file, Bitmap { w: wide, h: wide * 10 / 7, px: px.collect() }.to_jpeg().unwrap()).unwrap();
         }
     }
     let loader = Loader::new(Places::new(Some(&root.join("app")), None), Internet::new(), || {});

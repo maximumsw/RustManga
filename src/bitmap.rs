@@ -1,6 +1,8 @@
 //! Decoded images. Pixels are R | G<<8 | B<<16 | 255<<24, which is the byte
 //! order of Android's RGBX window buffers.
 
+use crate::paint::{Fonts, Painter, Rect};
+
 pub struct Bitmap {
     pub w: usize,
     pub h: usize,
@@ -88,6 +90,14 @@ impl Bitmap {
         Bitmap { w, h, px }
     }
 
+    /// Smoothly made larger.
+    pub fn enlarge(&self, w: usize, h: usize) -> Bitmap {
+        let mut px = vec![0; w * h];
+        let mut p = Painter { px: &mut px, w, h, fonts: &mut Fonts::default() };
+        p.image(self, Rect::new(0.0, 0.0, w as f32, h as f32));
+        Bitmap { w, h, px }
+    }
+
     /// Box blur, run twice for something close to a Gaussian.
     pub fn blur(&self, radius: usize) -> Bitmap {
         let mut b = Bitmap { w: self.w, h: self.h, px: self.px.clone() };
@@ -168,6 +178,20 @@ mod tests {
         assert_eq!((s.w, s.h, s.px), (2, 1, vec![rgb(100, 100, 100); 2]));
         assert_eq!(b.shrink(3, 2).px.len(), 6);
         assert_eq!((b.shrink(9, 9).w, b.shrink(9, 9).h), (4, 2));
+    }
+
+    #[test]
+    fn enlarging_is_smooth() {
+        let b = Bitmap { w: 2, h: 2, px: [0, 200, 100, 0].map(|v| rgb(v, v, v)).to_vec() };
+        let e = b.enlarge(8, 8);
+        let at = |x: usize, y: usize| (e.px[y * 8 + x] & 255) as i32;
+        assert_eq!((e.w, e.h, at(0, 0), at(7, 0), at(0, 7), at(7, 7)), (8, 8, 0, 200, 100, 0));
+        // Both ways, no step is larger than a quarter of the difference.
+        for i in 1..8 {
+            assert!((at(i, 0) - at(i - 1, 0)).abs() <= 51 && (at(0, i) - at(0, i - 1)).abs() <= 26);
+        }
+        // The middle is a bit of all four.
+        assert!((60..=90).contains(&at(3, 3)), "{}", at(3, 3));
     }
 
     #[test]

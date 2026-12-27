@@ -3,8 +3,9 @@
 ## 0.13.3
 
 - Android: turning pages is smooth on 90 and 120 Hz screens: every frame is
-  now drawn in step with the display, and unpacking the next pages no longer
-  gets in the way
+  now drawn in step with the display, pages narrower than the screen are
+  enlarged ahead of time, and unpacking the next ones no longer gets in the way
+- Zooming with two fingers and going from screen to screen take less work
 - Turned pages start and stop gently, go on at the speed of the finger after a
   swipe, and quick taps leave no empty space between pages
 - Linux: an `.rpm` package for Fedora, openSUSE and the like, just as the
