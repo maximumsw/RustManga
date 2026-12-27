@@ -349,7 +349,7 @@ const UKRAINIAN: &[(&str, &str)] = &[
     ("Downloaded. Tap the notification, or Install.", "Завантажено. Торкніться сповіщення або «Встановити»."),
     ("The installation was not allowed", "Встановлення не дозволено"),
     ("The package could not be installed", "Не вдалося встановити пакунок"),
-    ("Get the .deb file from GitHub to update", "Щоб оновити, завантажте файл .deb з GitHub"),
+    ("Get the package from GitHub to update", "Щоб оновити, завантажте пакунок з GitHub"),
     ("Downloaded.", "Завантажено."),
     ("Installed. Restart to use the new version.", "Встановлено. Перезапустіть, щоб користуватися новою версією."),
     ("The download failed: {}", "Не вдалося завантажити: {}"),

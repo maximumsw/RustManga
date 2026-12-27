@@ -33,10 +33,13 @@ jobs:
           if [ "${{ matrix.name }}" = linux ]; then
             tar czf "dist/RustManga-$v-linux-x64.tar.gz" "$d"
             tools/deb.sh target/release/rustmanga "dist/RustManga-$v-linux-amd64.deb"
+            sudo apt-get update -q
+            sudo apt-get install -y rpm
+            tools/rpm.sh target/release/rustmanga "dist/RustManga-$v-linux-x86_64.rpm"
           else
             (cd "$d" && 7z a -tzip "../dist/RustManga-$v-windows-x64.zip" .)
           fi
-      - name: Try the package
+      - name: Try the .deb package
         if: matrix.name == 'linux'
         run: |
           sudo apt-get update -q
@@ -48,6 +51,21 @@ jobs:
           test "$code" = 124
           sudo apt-get remove -y rustmanga
           test ! -e /usr/bin/rustmanga
+      - name: Try the .rpm package
+        if: matrix.name == 'linux'
+        run: |
+          docker run --rm -v "$PWD/dist:/dist:ro" fedora:latest sh -exc '
+            dnf install -y /dist/*.rpm xorg-x11-server-Xvfb
+            Xvfb :9 & sleep 3
+            code=0; DISPLAY=:9 timeout 10 rustmanga || code=$?
+            test "$code" = 124
+            rpm -qf /usr/bin/rustmanga
+            dnf remove -y rustmanga
+            test ! -e /usr/bin/rustmanga'
+          docker run --rm -v "$PWD/dist:/dist:ro" opensuse/tumbleweed sh -exc '
+            zypper --non-interactive install --allow-unsigned-rpm /dist/*.rpm
+            test -x /usr/bin/rustmanga
+            zypper --non-interactive remove rustmanga'
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}

@@ -31,31 +31,80 @@ pub fn program() -> std::io::Result<PathBuf> {
     }
 }
 
-/// Whether the program came as a Debian package, which then brings the new
+/// The kind of Linux package the program came in, which then brings the new
 /// versions as well.
-pub fn packaged() -> bool {
-    let ours = || program().is_ok_and(|exe| exe == Path::new("/usr/bin/rustmanga"));
-    cfg!(target_os = "linux") && ours() && Path::new("/var/lib/dpkg/info/rustmanga.list").exists()
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Package {
+    Deb,
+    Rpm,
+}
+
+impl Package {
+    /// How a file of this kind begins.
+    pub fn magic(self) -> &'static [u8] {
+        match self {
+            Package::Deb => b"!<arch>",
+            Package::Rpm => b"\xed\xab\xee\xdb",
+        }
+    }
+
+    pub fn file_name(self) -> &'static str {
+        match self {
+            Package::Deb => "rustmanga.deb",
+            Package::Rpm => "rustmanga.rpm",
+        }
+    }
+
+    /// The system's own command that installs a file.
+    fn installer(self) -> &'static [&'static str] {
+        match self {
+            Package::Deb => &["/usr/bin/apt-get", "install", "-y", "-o", "DPkg::Lock::Timeout=60"],
+            Package::Rpm if Path::new("/usr/bin/zypper").exists() => {
+                &["/usr/bin/zypper", "--non-interactive", "install", "--allow-unsigned-rpm"]
+            }
+            Package::Rpm => &["/usr/bin/dnf", "install", "-y"],
+        }
+    }
+}
+
+/// The package this program was installed from, if any.
+pub fn package() -> Option<Package> {
+    static PACKAGE: OnceLock<Option<Package>> = OnceLock::new();
+    *PACKAGE.get_or_init(|| {
+        let exe = Path::new("/usr/bin/rustmanga");
+        if !cfg!(target_os = "linux") || !program().is_ok_and(|p| p == exe) {
+            return None;
+        }
+        if Path::new("/var/lib/dpkg/info/rustmanga.list").exists() {
+            return Some(Package::Deb);
+        }
+        let owned = std::process::Command::new("rpm").arg("-qf").arg(exe).output();
+        owned.is_ok_and(|o| o.status.success()).then_some(Package::Rpm)
+    })
 }
 
 /// Has the system install a package, which asks for the password.
-pub fn install_package(file: &Path) -> Result<(), String> {
+pub fn install_package(kind: Package, file: &Path) -> Result<(), String> {
     let mut command = std::process::Command::new("pkexec");
-    command.args(["/usr/bin/apt-get", "install", "-y", "-o", "DPkg::Lock::Timeout=60"]).arg(file);
+    command.args(kind.installer()).arg(file);
     let done = command.stdin(std::process::Stdio::null()).output();
     match done.map(|o| o.status.code()) {
         Ok(Some(0)) => Ok(()),
         // The password was not given.
         Ok(Some(126 | 127)) => Err("The installation was not allowed".into()),
         Ok(_) => Err("The package could not be installed".into()),
-        Err(_) => Err("Get the .deb file from GitHub to update".into()),
+        Err(_) => Err("Get the package from GitHub to update".into()),
     }
 }
 
 /// End of the name of the release file this system needs.
 pub fn wanted() -> Option<&'static str> {
-    if packaged() {
-        cfg!(target_arch = "x86_64").then_some("linux-amd64.deb")
+    if let Some(kind) = package() {
+        let end = match kind {
+            Package::Deb => "linux-amd64.deb",
+            Package::Rpm => "linux-x86_64.rpm",
+        };
+        cfg!(target_arch = "x86_64").then_some(end)
     } else if cfg!(target_os = "android") {
         Some(".apk")
     } else if cfg!(all(windows, target_arch = "x86_64")) {

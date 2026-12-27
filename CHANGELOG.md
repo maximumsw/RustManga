@@ -12,9 +12,10 @@
 - Browse and the page of sites have a field to find a site, and a filter by
   language at the top right
 - Every list has a bar at its right that can be dragged
-- Linux: a `.deb` package for Debian, Ubuntu, Linux Mint and the like. It
-  puts RustManga into the menu of programs with its icon, brings the
-  libraries it needs, and is updated from within the app
+- Linux: packages to install: `.deb` for Debian, Ubuntu, Linux Mint and the
+  like, `.rpm` for Fedora, openSUSE and the like. They put RustManga into the
+  menu of programs with its icon, bring the libraries it needs, and are
+  updated from within the app
 - Linux: "Restart" after an update starts the new version, not the old one
 
 ## 0.13.1

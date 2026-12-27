@@ -198,6 +198,19 @@ the software centre, or install it in a terminal:
 
     tools/deb.sh target/release/rustmanga RustManga.deb
 
+### Fedora, openSUSE
+
+The package is `RustManga-<version>-linux-x86_64.rpm`. On Fedora:
+
+    sudo dnf install ./RustManga-*-linux-x86_64.rpm
+
+On openSUSE (the package is not signed, hence the option):
+
+    sudo zypper install --allow-unsigned-rpm ./RustManga-*-linux-x86_64.rpm
+
+`sudo dnf remove rustmanga` or `sudo zypper remove rustmanga` takes it away.
+`tools/rpm.sh` makes it from a built program, as `tools/deb.sh` does.
+
 ## macOS
 
 The release has `RustManga.app` for Macs with Apple chips (M1 and later),

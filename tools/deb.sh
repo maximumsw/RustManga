@@ -12,18 +12,8 @@ umask 022
 D=$(mktemp -d)
 trap 'rm -rf "$D"' EXIT
 chmod 755 "$D"
-install -Dm755 "$PROGRAM" "$D/usr/bin/rustmanga"
-install -Dm644 packaging/rustmanga.desktop "$D/usr/share/applications/rustmanga.desktop"
-META=usr/share/metainfo/io.github.maximumsw.RustManga.metainfo.xml
-install -Dm644 packaging/metainfo.xml "$D/$META"
-sed -i "s/@VERSION@/$V/; s/@DATE@/$(date -u +%F)/" "$D/$META"
-for n in 48 64 128 256 512; do
-  mkdir -p "$D/usr/share/icons/hicolor/${n}x$n/apps"
-  python3 -I tools/icon.py "$D/usr/share/icons/hicolor/${n}x$n/apps/rustmanga.png" "$n"
-done
+tools/stage.sh "$PROGRAM" "$D"
 DOC="$D/usr/share/doc/rustmanga"
-install -Dm644 README.md "$DOC/README.md"
-install -Dm644 NOTICE "$DOC/NOTICE"
 gzip -9nc CHANGELOG.md > "$DOC/changelog.gz"
 cat > "$DOC/copyright" <<'EOF'
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/

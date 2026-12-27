@@ -363,15 +363,15 @@ fn get_update(shared: &Shared, url: &str) -> Result<Option<PathBuf>, String> {
         let file = dir.join("RustManga.apk");
         std::fs::write(&file, data).map_err(|e| e.to_string())?;
         Ok(Some(file))
-    } else if update::packaged() {
-        if !data.starts_with(b"!<arch>") {
+    } else if let Some(kind) = update::package() {
+        if !data.starts_with(kind.magic()) {
             return Err("The download is damaged".into());
         }
         let dir = shared.places.updates.as_ref().ok_or("Nowhere to keep the download")?;
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        let file = dir.join("rustmanga.deb");
+        let file = dir.join(kind.file_name());
         std::fs::write(&file, data).map_err(|e| e.to_string())?;
-        let done = update::install_package(&file);
+        let done = update::install_package(kind, &file);
         let _ = std::fs::remove_file(&file);
         done.map(|_| None)
     } else {
