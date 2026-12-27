@@ -13,7 +13,8 @@ use jni::{JNIEnv, JavaVM};
 use ndk::configuration::UiModeNight;
 use ndk::hardware_buffer_format::HardwareBufferFormat;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::Duration;
 
 const PACKAGE: &str = "com.example.rustmanga";
 
@@ -80,6 +81,40 @@ fn ask_fast_frames(android: &AndroidApp) {
         if !plain.is_null() {
             let f: SetRate = std::mem::transmute(plain);
             f(window, rate, 0);
+        }
+    }
+}
+
+/// The system's monotonic clock, in which the display tells its times as well.
+fn clock() -> f64 {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: only writes to `t`.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) };
+    t.tv_sec as f64 + t.tv_nsec as f64 * 1e-9
+}
+
+/// When the display began the frame that is to be drawn, in nanoseconds, or 0.
+static BEAT: AtomicI64 = AtomicI64::new(0);
+
+/// Asks to be woken, once, as the display begins its next frame. Frames drawn
+/// in step with it move evenly; drawn whenever the last one was ready, some
+/// would come too late and others twice in one go.
+fn ask_beat() {
+    use std::ffi::c_void;
+    #[link(name = "android")]
+    extern "C" {
+        fn AChoreographer_getInstance() -> *mut c_void;
+        fn AChoreographer_postFrameCallback64(from: *mut c_void, call: extern "C" fn(i64, *mut c_void), data: *mut c_void);
+    }
+    extern "C" fn beat(nanos: i64, _: *mut c_void) {
+        BEAT.store(nanos, Ordering::Relaxed);
+    }
+    // SAFETY: runs on the app's own thread, which has a looper; the callback
+    // is called by that looper and uses nothing but the static above.
+    unsafe {
+        let from = AChoreographer_getInstance();
+        if !from.is_null() {
+            AChoreographer_postFrameCallback64(from, beat, std::ptr::null_mut());
         }
     }
 }
@@ -427,26 +462,40 @@ fn android_main(android: AndroidApp) {
     let loader = Loader::new(places, Internet::new(), move || waker.wake());
     let mut app = App::new(Some(Root::Storage(storage)), store, loader, has_permission(&android));
     dress(&android, &mut app);
-    let clock = Instant::now();
+    // SAFETY: only changes how this thread is scheduled: as one that draws.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, -8);
+    }
+    // Something changed since the last frame.
+    let mut redraw = true;
+    // When a beat of the display was asked for that has not come yet.
+    let mut asked: Option<f64> = None;
 
     loop {
-        let mut redraw = false;
         let mut quit = false;
         let mut resumed = false;
         let mut new_window = false;
         let mut came_back = false;
-        android.poll_events(app.next_frame(), |event| {
+        let mut dressed = true;
+        // Without a beat for long, as with the screen off, time goes on anyway.
+        let wait = if asked.is_some() { Some(Duration::from_millis(100)) } else { app.next_frame() };
+        android.poll_events(wait, |event| {
+            redraw |= matches!(event, PollEvent::Timeout);
             if let PollEvent::Main(e) = event {
                 match e {
                     MainEvent::Pause | MainEvent::Stop => app.pause(),
                     MainEvent::InitWindow { .. } => {
                         new_window = true;
+                        dressed = false;
                         redraw = true;
                     }
                     MainEvent::WindowResized { .. }
                     | MainEvent::RedrawNeeded { .. }
                     | MainEvent::ContentRectChanged { .. }
-                    | MainEvent::ConfigChanged { .. } => redraw = true,
+                    | MainEvent::ConfigChanged { .. } => {
+                        dressed = false;
+                        redraw = true;
+                    }
                     MainEvent::Resume { .. } => {
                         resumed = true;
                         came_back = true;
@@ -464,7 +513,7 @@ fn android_main(android: AndroidApp) {
             app.save();
             return;
         }
-        if redraw {
+        if !dressed {
             dress(&android, &mut app);
         }
         if came_back {
@@ -478,9 +527,10 @@ fn android_main(android: AndroidApp) {
             }
         }
 
-        let now = clock.elapsed().as_secs_f64();
-        redraw |= app.next_frame().is_some();
-        app.tick(now);
+        let now = clock();
+        if asked.is_none() {
+            app.tick(now);
+        }
         redraw |= app.receive();
 
         let mut close = false;
@@ -524,13 +574,30 @@ fn android_main(android: AndroidApp) {
                 _ => InputStatus::Unhandled,
             }) {}
         }
+        let beat = match (BEAT.swap(0, Ordering::Relaxed), asked) {
+            (0, Some(since)) if now - since > 0.09 => Some(now),
+            (0, _) => None,
+            (nanos, _) => Some(nanos as f64 * 1e-9),
+        };
+        if let Some(time) = beat {
+            asked = None;
+            redraw |= app.next_frame().is_some();
+            app.tick(time);
+        }
         perform(&android, &mut app);
         if close {
             app.save();
             let _ = java(&android, |env, activity| env.call_method(activity, "finish", "()V", &[]).map(|_| ()));
         }
-        if redraw {
+        // A new window or shape is drawn at once, all else on the beat.
+        if redraw && (beat.is_some() || !dressed) {
             draw(&android, &mut app);
+            redraw = false;
+        }
+        let moving = app.next_frame().is_some_and(|d| d < Duration::from_millis(10));
+        if asked.is_none() && (redraw || moving) {
+            ask_beat();
+            asked = Some(now);
         }
     }
 }

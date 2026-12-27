@@ -10,6 +10,8 @@ use std::collections::{HashMap, HashSet};
 const MAX_ZOOM: f32 = 5.0;
 /// Windows at least this much wider than high have room for two pages.
 const WIDE: f32 = 1.2;
+/// How hard a turned page is pulled into its place: 95% there in 0.2 s.
+const PULL: f32 = 24.0;
 
 enum Slot {
     Loading,
@@ -37,6 +39,7 @@ pub struct Reader {
     pan: (f32, f32),
     /// Pager: distance from rest. Strip: how far into the page the top is.
     offset: f32,
+    /// Pixels per second: of the page being turned, or of the strip.
     velocity: f32,
     /// Strip: distance still to scroll after a tap.
     glide: f32,
@@ -193,7 +196,11 @@ impl Reader {
             self.slots.retain(|_, s| !matches!(s, Slot::Failed(_)));
         }
         let (behind, ahead) = if double { (3, 5) } else { (2, 4) };
-        self.slots.retain(|i, _| *i + behind >= p && *i <= p + ahead);
+        let gone: Vec<_> = self.slots.extract_if(|i, _| *i + behind < p || *i > p + ahead).collect();
+        if gone.iter().any(|(_, s)| matches!(s, Slot::Ready(_))) {
+            // Giving back that much memory would hold up this frame.
+            std::thread::spawn(move || drop(gone));
+        }
         let fit = (if self.strip() { column * detail } else { w } as usize, (!self.strip()).then_some(h as usize));
         let near = [p, p + 1, p.wrapping_sub(1), p + 2, p + 3, p.wrapping_sub(2)];
         for i in near.into_iter().take(if double { 6 } else { 5 }) {
@@ -323,7 +330,10 @@ impl Reader {
     }
 
     pub fn grab(&mut self) {
-        self.velocity = 0.0;
+        // A page being turned goes on, as the next tap turns another.
+        if self.strip() {
+            self.velocity = 0.0;
+        }
         self.glide = 0.0;
     }
 
@@ -334,6 +344,7 @@ impl Reader {
             self.scroll(-dy);
             return;
         }
+        self.velocity = 0.0;
         if self.offset != 0.0 {
             // Undo a started page turn before panning again.
             let next = self.offset + dx;
@@ -364,11 +375,15 @@ impl Reader {
         }
         let w = self.view.0;
         let flung = vx.abs() > w * 0.6 && vx * self.offset > 0.0 && self.offset.abs() > w * 0.02;
-        if self.offset.abs() > w * 0.25 || flung {
+        let step = if self.offset.abs() > w * 0.25 || flung {
             self.turn(self.offset * self.dir() < 0.0)
         } else {
             Step::Moved
-        }
+        };
+        // On at the finger's speed, but not so fast as to pass the place.
+        let most = PULL * self.offset.abs();
+        self.velocity = vx.clamp(-most, most);
+        step
     }
 
     /// Goes one page (or most of a screen, in the strip) on or back.
@@ -436,9 +451,14 @@ impl Reader {
             return;
         }
         if !self.strip() {
-            self.offset *= (-dt * 14.0).exp();
-            if self.offset.abs() < 1.0 {
-                self.offset = 0.0;
+            // A spring that never swings over: it starts and ends gently, and
+            // where it is depends on the time only, not on the frames.
+            let k = self.velocity + PULL * self.offset;
+            let left = (-PULL * dt).exp();
+            self.offset = (self.offset + k * dt) * left;
+            self.velocity = (self.velocity - PULL * k * dt) * left;
+            if self.offset.abs() < 0.5 && self.velocity.abs() < 30.0 {
+                (self.offset, self.velocity) = (0.0, 0.0);
             }
             return;
         }
@@ -498,7 +518,11 @@ impl Reader {
         }
         let mut end = None;
         let (first, last) = self.together(self.page);
-        for (i, side) in [(first.wrapping_sub(1), -1.0), (self.page, 0.0), (last + 1, 1.0)] {
+        // Two pages each way, as quick taps leave more than one on the move.
+        let (before, after) = (first.wrapping_sub(1), last + 1);
+        let before2 = if first > 0 { self.together(before).0.wrapping_sub(1) } else { usize::MAX };
+        let after2 = if after < n { self.together(after).1 + 1 } else { usize::MAX };
+        for (i, side) in [(before2, -2.0), (before, -1.0), (self.page, 0.0), (after, 1.0), (after2, 2.0)] {
             if i > n {
                 continue;
             }
@@ -567,6 +591,32 @@ mod tests {
             r.release(0.0, 0.0);
             assert_eq!(r.page, 0, "a short drag must not turn the page");
         }
+    }
+
+    #[test]
+    fn turning_does_not_depend_on_the_frames() {
+        let at = |frames: &[f32]| {
+            let mut r = reader(Mode::LeftToRight, 3);
+            r.turn(true);
+            let mut before = r.offset;
+            for dt in frames {
+                r.tick(*dt, false);
+                assert!(r.offset <= before && r.offset >= 0.0, "back or over: {before} {}", r.offset);
+                before = r.offset;
+            }
+            r.offset
+        };
+        let (even, uneven) = (at(&[0.01; 10]), at(&[0.003, 0.03, 0.007, 0.04, 0.02]));
+        assert!((even - uneven).abs() < 0.1, "{even} {uneven}");
+        // The fastest finger does not throw a page past its place.
+        let mut r = reader(Mode::LeftToRight, 3);
+        r.drag(-40.0, 0.0);
+        r.release(-1e6, 0.0);
+        for _ in 0..100 {
+            r.tick(0.008, false);
+            assert!(r.offset >= 0.0);
+        }
+        assert_eq!((r.page, r.moving()), (1, false));
     }
 
     #[test]

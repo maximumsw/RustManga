@@ -1,6 +1,6 @@
 [package]
 name = "rustmanga"
-version = "0.13.2"
+version = "0.13.3"
 description = "A fast native manga reader for Linux, Windows and Android"
 edition = "2021"
 license = "Apache-2.0"
@@ -44,6 +44,7 @@ wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "0.6", features = ["native-activity"] }
 ndk = "0.9"
+libc = "0.2"
 jni = "0.21"
 
 [dev-dependencies]

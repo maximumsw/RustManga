@@ -273,6 +273,12 @@ fn work(kind: Kind, shared: &Shared, tx: &Sender<Done>, wake: &dyn Fn()) {
     if let (Kind::Download, Some(dir)) = (kind, &shared.places.library) {
         remove_parts(&dir.join("downloads"));
     }
+    // Unpacking the next pages must not hold up the turning of this one.
+    #[cfg(target_os = "android")]
+    // SAFETY: only changes how this thread is scheduled.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+    }
     loop {
         let job = {
             let mut jobs = shared.jobs.lock().unwrap();

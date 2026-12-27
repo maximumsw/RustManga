@@ -1,5 +1,15 @@
 # Changes
 
+## 0.13.3
+
+- Android: turning pages is smooth on 90 and 120 Hz screens: every frame is
+  now drawn in step with the display, and unpacking the next pages no longer
+  gets in the way
+- Turned pages start and stop gently, go on at the speed of the finger after a
+  swipe, and quick taps leave no empty space between pages
+- Linux: an `.rpm` package for Fedora, openSUSE and the like, just as the
+  `.deb` one
+
 ## 0.13.2
 
 - Statistics, in More: time spent reading, chapters and pages, streaks,
@@ -12,10 +22,9 @@
 - Browse and the page of sites have a field to find a site, and a filter by
   language at the top right
 - Every list has a bar at its right that can be dragged
-- Linux: packages to install: `.deb` for Debian, Ubuntu, Linux Mint and the
-  like, `.rpm` for Fedora, openSUSE and the like. They put RustManga into the
-  menu of programs with its icon, bring the libraries it needs, and are
-  updated from within the app
+- Linux: a `.deb` package for Debian, Ubuntu, Linux Mint and the like. It
+  puts RustManga into the menu of programs with its icon, brings the
+  libraries it needs, and is updated from within the app
 - Linux: "Restart" after an update starts the new version, not the old one
 
 ## 0.13.1
