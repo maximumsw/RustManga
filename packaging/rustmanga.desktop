@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=RustManga
+GenericName=Manga Reader
+GenericName[uk]=Читалка манґи
+Comment=Read manga from files and online sites
+Comment[uk]=Читання манґи з файлів та онлайн-сайтів
+Exec=rustmanga
+Icon=rustmanga
+Terminal=false
+Categories=Graphics;Viewer;
+Keywords=manga;comics;manhwa;webtoon;cbz;cbr;манга;манґа;комікси;
+StartupNotify=true
+StartupWMClass=rustmanga

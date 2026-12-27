@@ -114,6 +114,8 @@ struct Desktop {
 }
 
 pub fn run() {
+    // Before an update can move it.
+    let _ = crate::update::program();
     let events = match event_loop() {
         Ok(events) => events,
         Err(e) => {
@@ -133,7 +135,7 @@ pub fn run() {
     // A folder given on the command line is used once, without saving it.
     let folder = std::env::args_os().nth(1).map(PathBuf::from).or_else(|| store.folder.clone());
     // What an update replaced; Windows lets it go once it has stopped.
-    if let Ok(exe) = std::env::current_exe() {
+    if let Ok(exe) = crate::update::program() {
         std::thread::spawn(move || {
             crate::update::tidy(&exe);
             std::thread::sleep(Duration::from_secs(10));
@@ -163,7 +165,7 @@ pub fn run() {
 
 /// Starts the program anew, as an update replaced it, and ends this one.
 fn restart() {
-    let Ok(exe) = std::env::current_exe() else { return };
+    let Ok(exe) = crate::update::program() else { return };
     if std::process::Command::new(exe).args(std::env::args_os().skip(1)).spawn().is_ok() {
         std::process::exit(0);
     }
@@ -398,6 +400,10 @@ impl ApplicationHandler<Wake> for Desktop {
             .with_window_icon(icon())
             .with_inner_size(LogicalSize::new(1000.0, 760.0))
             .with_min_inner_size(LogicalSize::new(360.0, 420.0));
+        // The name that ties the window to the program's entry and icon in the
+        // system's menu; it is the same setting for X11.
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let attributes = winit::platform::wayland::WindowAttributesExtWayland::with_name(attributes, "rustmanga", "rustmanga");
         let window = Rc::new(events.create_window(attributes).expect("cannot open a window"));
         let context = softbuffer::Context::new(window.clone()).expect("cannot draw to the window");
         let surface = softbuffer::Surface::new(&context, window.clone()).expect("cannot draw to the window");

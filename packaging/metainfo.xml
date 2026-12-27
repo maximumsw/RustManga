@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.maximumsw.RustManga</id>
+  <name>RustManga</name>
+  <summary>Fast native manga reader</summary>
+  <summary xml:lang="uk">Швидка читалка манґи</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <developer id="io.github.maximumsw"><name>maximumsw</name></developer>
+  <description>
+    <p>Reads manga from folders, CBZ, CBR, CB7, CBT and EPUB files, from the folders of Mihon, and from online sites that are added as lists.</p>
+    <p xml:lang="uk">Читає манґу з папок, файлів CBZ, CBR, CB7, CBT та EPUB, з папок Mihon і з онлайн-сайтів, які додаються списками.</p>
+  </description>
+  <launchable type="desktop-id">rustmanga.desktop</launchable>
+  <url type="homepage">https://github.com/maximumsw/RustManga</url>
+  <url type="bugtracker">https://github.com/maximumsw/RustManga/issues</url>
+  <provides><binary>rustmanga</binary></provides>
+  <content_rating type="oars-1.1"/>
+  <releases><release version="@VERSION@" date="@DATE@"/></releases>
+</component>

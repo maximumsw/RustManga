@@ -186,6 +186,18 @@ On a Mac, Cmd works wherever Ctrl is written.
 The program is `target/release/rustmanga` (`rustmanga.exe` on Windows). It needs
 no installation. On Linux, the folder dialog uses the XDG desktop portal.
 
+### Debian, Ubuntu, Linux Mint
+
+The release has a package, `RustManga-<version>-linux-amd64.deb`. Open it with
+the software centre, or install it in a terminal:
+
+    sudo apt install ./RustManga-*-linux-amd64.deb
+
+`sudo apt remove rustmanga` takes it away again; progress and settings stay in
+`~/.local/share/rustmanga`. To make the package from a built program:
+
+    tools/deb.sh target/release/rustmanga RustManga.deb
+
 ## macOS
 
 The release has `RustManga.app` for Macs with Apple chips (M1 and later),

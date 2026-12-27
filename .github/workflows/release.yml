@@ -32,9 +32,22 @@ jobs:
           cp LICENSE NOTICE README.md CHANGELOG.md "target/release/${{ matrix.file }}" "$d/"
           if [ "${{ matrix.name }}" = linux ]; then
             tar czf "dist/RustManga-$v-linux-x64.tar.gz" "$d"
+            tools/deb.sh target/release/rustmanga "dist/RustManga-$v-linux-amd64.deb"
           else
             (cd "$d" && 7z a -tzip "../dist/RustManga-$v-windows-x64.zip" .)
           fi
+      - name: Try the package
+        if: matrix.name == 'linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y ./dist/*.deb xvfb desktop-file-utils
+          desktop-file-validate /usr/share/applications/rustmanga.desktop
+          # It has to still be running after a while.
+          code=0
+          timeout 10 xvfb-run -a rustmanga || code=$?
+          test "$code" = 124
+          sudo apt-get remove -y rustmanga
+          test ! -e /usr/bin/rustmanga
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}

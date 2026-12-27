@@ -3,6 +3,7 @@
 use serde_json::Value;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// The newest release, as GitHub describes it.
 pub const RELEASES: &str = "https://api.github.com/repos/maximumsw/RustManga/releases/latest";
@@ -20,9 +21,42 @@ pub struct Release {
     pub page: String,
 }
 
+/// The running program's file. Asked for first as the app starts: on Linux the
+/// answer follows the file, which an update moves aside or deletes.
+pub fn program() -> std::io::Result<PathBuf> {
+    static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
+    match PROGRAM.get() {
+        Some(exe) => Ok(exe.clone()),
+        None => std::env::current_exe().map(|exe| PROGRAM.get_or_init(|| exe).clone()),
+    }
+}
+
+/// Whether the program came as a Debian package, which then brings the new
+/// versions as well.
+pub fn packaged() -> bool {
+    let ours = || program().is_ok_and(|exe| exe == Path::new("/usr/bin/rustmanga"));
+    cfg!(target_os = "linux") && ours() && Path::new("/var/lib/dpkg/info/rustmanga.list").exists()
+}
+
+/// Has the system install a package, which asks for the password.
+pub fn install_package(file: &Path) -> Result<(), String> {
+    let mut command = std::process::Command::new("pkexec");
+    command.args(["/usr/bin/apt-get", "install", "-y", "-o", "DPkg::Lock::Timeout=60"]).arg(file);
+    let done = command.stdin(std::process::Stdio::null()).output();
+    match done.map(|o| o.status.code()) {
+        Ok(Some(0)) => Ok(()),
+        // The password was not given.
+        Ok(Some(126 | 127)) => Err("The installation was not allowed".into()),
+        Ok(_) => Err("The package could not be installed".into()),
+        Err(_) => Err("Get the .deb file from GitHub to update".into()),
+    }
+}
+
 /// End of the name of the release file this system needs.
 pub fn wanted() -> Option<&'static str> {
-    if cfg!(target_os = "android") {
+    if packaged() {
+        cfg!(target_arch = "x86_64").then_some("linux-amd64.deb")
+    } else if cfg!(target_os = "android") {
         Some(".apk")
     } else if cfg!(all(windows, target_arch = "x86_64")) {
         Some("windows-x64.zip")
