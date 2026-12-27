@@ -782,6 +782,8 @@ fn lived_in(t: &Temp) -> Driver {
         num(17, 1),
         one("/titles/7/20", "Том 1 Розділ 2", 0, 0),
         one("/titles/7/10", "Том 1 Розділ 1", 1, 1),
+        // Two hours of reading, as Mihon counts them.
+        bytes(104, &[text(1, "/titles/7/10"), num(2, 1_700_000_000_000), num(3, 7_200_000)].concat()),
     ];
     let data = [bytes(1, &title.concat()), bytes(2, &[text(1, "Улюблене"), num(2, 1)].concat()), bytes(101, &[text(1, "Zenko"), num(2, zenko.mihon_id())].concat())];
     fs::write(&web, data.concat()).unwrap();
@@ -793,7 +795,7 @@ fn lived_in(t: &Temp) -> Driver {
 }
 
 fn progress_lines(state: &str) -> Vec<String> {
-    let kept = |l: &&str| ["ch\t", "in\t", "bm\t", "category\t", "mode\t"].iter().any(|k| l.starts_with(k));
+    let kept = |l: &&str| ["ch\t", "in\t", "bm\t", "category\t", "mode\t", "spent\t", "day\t"].iter().any(|k| l.starts_with(k));
     let mut lines: Vec<String> = state.lines().filter(kept).map(str::to_string).collect();
     lines.sort();
     lines
@@ -871,7 +873,7 @@ fn backup_for_mihon_reads_back() {
     d.settle();
     let new = d.state(&t);
     let online = |s: &str| progress_lines(s).into_iter().filter(|l| l.contains("online:")).collect::<Vec<_>>();
-    assert!(!online(&old).is_empty());
+    assert!(online(&old).iter().any(|l| l.starts_with("spent\t0\t7200\t")), "{old}");
     assert_eq!(online(&new), online(&old));
     assert!(new.contains("category\tУлюблене"));
 }
@@ -1341,4 +1343,157 @@ fn ukrainian_and_animations() {
     let still = steps(&mut d);
     assert_eq!(still.len(), 1);
     assert!(still[0] == *moving.last().unwrap(), "the same settings page");
+}
+
+/// Every site that Browse or the page of sites shows.
+fn listed(d: &mut Driver, cmd: &str) -> Vec<String> {
+    d.app.render();
+    let names = d.app.targets().into_iter().filter_map(|t| t.0.strip_prefix(cmd).map(|s| s.trim_matches(['(', ')']).to_string()));
+    let mut names: Vec<String> = names.collect();
+    names.dedup();
+    names
+}
+
+#[test]
+fn sites_are_searched_and_filtered() {
+    let t = fixture("findsite");
+    let mut d = Driver::new(&t);
+    d.press("Tab(Browse)");
+    d.press("Extensions");
+    d.press("AddRepo");
+    d.app.text("example.org/sites.json");
+    d.press("Enter");
+    d.settle();
+    // The page of sites has only those of the user's lists.
+    let shown = |d: &mut Driver| listed(d, "Install");
+    assert_eq!(shown(&mut d), ["Тест"]);
+    d.press("Install(Тест)");
+
+    // By name, in any case, and by address.
+    d.press("FindSite");
+    d.app.text("тЕС");
+    assert_eq!(shown(&mut d), ["Тест"]);
+    d.press("ClearFind");
+    d.app.text("madara.ex");
+    assert_eq!(shown(&mut d), ["Тест"]);
+    d.app.text("nothing");
+    assert!(shown(&mut d).is_empty());
+    // Back only ends the search.
+    assert!(d.app.back());
+    d.settle();
+    assert_eq!(shown(&mut d), ["Тест"]);
+    assert!(d.app.back());
+    d.settle();
+
+    // The marks stay open for more than one language, and are kept.
+    let both = listed(&mut d, "Site(");
+    assert!(both.contains(&"Zenko".to_string()) && both.contains(&"Тест".to_string()), "{both:?}");
+    d.press("SiteLanguages");
+    d.press("SiteLanguage(Some(\"Ukrainian\"))");
+    assert!(d.state(&t).contains("sitelang\tUkrainian\n"));
+    d.press("SiteLanguage(Some(\"Ukrainian\"))");
+    assert!(!d.state(&t).contains("sitelang"), "taken away again");
+    d.press("SiteLanguage(None)");
+    d.press("ClosePopup");
+    assert_eq!(listed(&mut d, "Site("), both);
+
+    // Browse has the same field; Enter opens what it found.
+    d.app.key(Key::Search);
+    assert!(d.app.typing());
+    d.app.text("zenk");
+    assert_eq!(listed(&mut d, "Site("), ["Zenko"]);
+    d.app.key(Key::Enter);
+    if !d.app.typing() {
+        // A phone: Enter has put the keyboard away.
+        d.settle();
+        d.press("Site(Zenko)");
+    }
+    d.settle();
+    d.app.render();
+    assert!(d.app.targets().iter().any(|t| t.0 == "Result(0)"));
+}
+
+#[test]
+fn lists_have_a_bar() {
+    let t = fixture("bar");
+    let mut d = Driver::new(&t);
+    d.press("Tab(More)");
+    d.press("Section(About)");
+    d.press("Changes");
+    d.settle();
+    let top = d.app.render().to_vec();
+    let (w, h) = (W, H);
+    // From the top of the thumb to the end of the page and back.
+    let drag = |d: &mut Driver, from: f32, to: f32| {
+        d.app.touch(Touch::Down, 0, w - 5.0, from, d.t);
+        for i in 1..=10 {
+            d.t += 0.016;
+            d.app.touch(Touch::Move, 0, w - 60.0, from + (to - from) * i as f32 / 10.0, d.t);
+        }
+        d.t += 0.016;
+        d.app.touch(Touch::Up, 0, w - 60.0, to, d.t);
+        d.settle();
+        d.app.render().to_vec()
+    };
+    let end = drag(&mut d, h * 0.12, h * 2.0);
+    assert!(end != top, "the bar moves the list");
+    d.app.key(Key::End);
+    d.settle();
+    assert!(d.app.render().to_vec() == end, "to its very end");
+    assert!(drag(&mut d, h * 0.95, -h) == top, "and back");
+}
+
+#[test]
+fn reading_is_counted() {
+    let t = fixture("stats");
+    let mut d = Driver::new(&t);
+    d.press("Tab(More)");
+    d.press("Statistics");
+    assert!(!d.app.targets().iter().any(|t| t.0.starts_with("Period(")), "nothing to show yet");
+    assert!(d.app.back());
+    d.settle();
+    d.press("Tab(Library)");
+    d.press("Open(0)");
+    d.press("Resume(0)");
+    // A minute on a page, then away for hours, of which only a little counts.
+    d.t += 60.0;
+    d.app.key(Key::PageDown);
+    d.settle();
+    d.t += 20_000.0;
+    d.app.key(Key::PageDown);
+    d.settle();
+    assert!(d.app.back());
+    d.settle();
+    let state = d.state(&t);
+    let line = |name: &str| {
+        let l = state.lines().find(|l| l.starts_with(name)).unwrap_or_else(|| panic!("no {name}: {state}"));
+        l.split('\t').skip(1).map(str::to_string).collect::<Vec<_>>()
+    };
+    let secs: u64 = line("spent\t")[0].parse().unwrap();
+    assert!((235..=250).contains(&secs), "{secs}");
+    let day = line("day\t");
+    assert_eq!((day[1].as_str(), day[2].as_str()), (secs.to_string().as_str(), "3"), "three pages");
+    // Being elsewhere in the app is not reading.
+    d.t += 100.0;
+    d.settle();
+    d.app.save();
+    assert!(d.state(&t).contains(&format!("spent\t{secs}\t0\t")));
+
+    assert!(d.app.back());
+    d.press("Tab(More)");
+    d.press("Statistics");
+    for period in ["Period(1)", "Period(2)", "Period(0)"] {
+        d.press(period);
+    }
+    // The list of titles is further down.
+    for _ in 0..40 {
+        d.app.render();
+        if d.app.targets().iter().any(|t| t.0 == "Open(0)" && (200.0..H - 100.0).contains(&t.2)) {
+            break;
+        }
+        d.app.key(Key::Down);
+    }
+    d.press("Open(0)");
+    d.app.render();
+    assert!(d.app.targets().iter().any(|t| t.0 == "Resume(0)"), "a title opens from there");
 }

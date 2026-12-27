@@ -10,9 +10,12 @@ pub mod library;
 pub mod loader;
 pub mod names;
 pub mod paint;
+#[cfg(not(target_os = "android"))]
+pub mod pinch;
 pub mod reader;
 pub mod shelf;
 pub mod source;
+pub mod stats;
 pub mod store;
 pub mod update;
 pub mod web;

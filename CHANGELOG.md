@@ -1,5 +1,18 @@
 # Changes
 
+## 0.13.2
+
+- Statistics, in More: time spent reading, chapters and pages, streaks,
+  charts of a week, a month and a year, a calendar, hours of the day, most
+  read titles, levels and awards. They stay on the device and are part of
+  backups; time read in Mihon comes with its backups
+- Pinching on a touchpad zooms the page on Linux (Wayland) and Windows too
+- Long strips can be zoomed: with a touchpad, two fingers or Ctrl and the
+  wheel
+- Browse and the page of sites have a field to find a site, and a filter by
+  language at the top right
+- Every list has a bar at its right that can be dragged
+
 ## 0.13.1
 
 - Backups: Settings, Data and storage, "Create backup" makes the app's own

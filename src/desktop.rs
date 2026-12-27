@@ -21,6 +21,9 @@ use winit::window::{Fullscreen, Icon, Theme, Window, WindowId};
 /// Sent to the window's thread from background threads.
 enum Wake {
     Loaded,
+    /// A step of a pinch on a touchpad, times larger.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    Pinch(f32),
     Cancelled,
     Folder(PathBuf),
     Backup(PathBuf),
@@ -52,9 +55,53 @@ fn wayland_clipboard(_: &Window) -> Option<WaylandClipboard> {
     None
 }
 
+/// Pinches on a touchpad, when the window is on Wayland.
+#[cfg(all(unix, not(target_os = "macos")))]
+type Pinches = crate::pinch::wayland::Pinches;
+#[cfg(not(all(unix, not(target_os = "macos"))))]
+type Pinches = std::convert::Infallible;
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn pinches(window: &Window, proxy: EventLoopProxy<Wake>) -> Option<Pinches> {
+    use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+    let RawDisplayHandle::Wayland(d) = window.display_handle().ok()?.as_raw() else { return None };
+    let found = move |scale| drop(proxy.send_event(Wake::Pinch(scale)));
+    // SAFETY: as for the clipboard.
+    unsafe { Pinches::listen(d.display.as_ptr(), found) }
+}
+
+#[cfg(not(all(unix, not(target_os = "macos"))))]
+fn pinches(_: &Window, _: EventLoopProxy<Wake>) -> Option<Pinches> {
+    None
+}
+
+/// The window's events, with what winit misses on Windows.
+fn event_loop() -> Result<EventLoop<Wake>, winit::error::EventLoopError> {
+    let mut builder = EventLoop::with_user_event();
+    #[cfg(windows)]
+    {
+        use winit::platform::windows::EventLoopBuilderExtWindows;
+        let waker = std::rc::Rc::new(std::cell::OnceCell::<EventLoopProxy<Wake>>::new());
+        let hook = waker.clone();
+        builder.with_msg_hook(move |message| {
+            // SAFETY: winit passes the message it is about to hand on.
+            let scale = unsafe { crate::pinch::windows::read(message) };
+            let (Some(scale), Some(waker)) = (scale, hook.get()) else { return false };
+            let _ = waker.send_event(Wake::Pinch(scale));
+            true
+        });
+        let events = builder.build()?;
+        let _ = waker.set(events.create_proxy());
+        return Ok(events);
+    }
+    #[cfg(not(windows))]
+    builder.build()
+}
+
 struct Desktop {
     /// Before the window, so that it goes first.
     wayland: Option<WaylandClipboard>,
+    pinches: Option<Pinches>,
     app: App,
     proxy: EventLoopProxy<Wake>,
     screen: Option<Screen>,
@@ -67,7 +114,7 @@ struct Desktop {
 }
 
 pub fn run() {
-    let events = match EventLoop::with_user_event().build() {
+    let events = match event_loop() {
         Ok(events) => events,
         Err(e) => {
             eprintln!("RustManga cannot open a window: {e}");
@@ -98,6 +145,7 @@ pub fn run() {
     let loader = Loader::new(Places::new(data.as_deref(), data.clone()), Internet::new(), wake);
     let mut desktop = Desktop {
         wayland: None,
+        pinches: None,
         app: App::new(folder.map(Root::Folder), store, loader, true),
         proxy: events.create_proxy(),
         screen: None,
@@ -356,12 +404,14 @@ impl ApplicationHandler<Wake> for Desktop {
         self.dress(window.theme());
         // Made at once, as it must see the keyboard come to the window.
         self.wayland = wayland_clipboard(&window);
+        self.pinches = pinches(&window, self.proxy.clone());
         self.screen = Some(Screen { window, surface });
         self.redraw();
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
         self.wayland = None;
+        self.pinches = None;
     }
 
     fn new_events(&mut self, _: &ActiveEventLoop, cause: StartCause) {
@@ -373,6 +423,7 @@ impl ApplicationHandler<Wake> for Desktop {
     fn user_event(&mut self, _: &ActiveEventLoop, wake: Wake) {
         match wake {
             Wake::Loaded => {}
+            Wake::Pinch(scale) => self.app.magnify(scale - 1.0, self.cursor.0, self.cursor.1),
             Wake::Cancelled => self.choosing = false,
             Wake::Folder(f) => {
                 self.choosing = false;

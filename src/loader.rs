@@ -409,7 +409,7 @@ fn load_page(shared: &Shared, j: &PageJob, stale: &dyn Fn() -> bool) -> Result<P
     }
     let fit = (scale < 1.0)
         .then(|| full.shrink((w as f32 * scale).round() as usize, (h as f32 * scale).round() as usize));
-    // Long strips do not zoom, and their originals can be very large.
+    // Strips ask again when zoomed, as their originals can be very large.
     let keep = fit.is_none() || j.fit.1.is_some();
     Ok(PageImage { w, h, fit, full: keep.then_some(full) })
 }

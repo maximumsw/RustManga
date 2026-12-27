@@ -12,7 +12,8 @@ and is being extended in stages; it is not a full port.
 - Finds existing Mihon storage folders (`local/` and `downloads/<source>/`)
 - Chapters as image folders, CBZ/ZIP, CBR/RAR, CB7/7Z, CBT/TAR or EPUB;
   JPEG, PNG, WebP, GIF and BMP pages
-- Right-to-left, left-to-right and long strip reading; zoom in the paged modes
+- Right-to-left, left-to-right and long strip reading; zoom by
+  pinching on the screen or a touchpad, or with Ctrl and the wheel
 - Light, dark and black (AMOLED) themes, or as the system; English and
   Ukrainian; smooth changes of screen, which can be turned off
 - Reader settings, in the reader's menu and in Settings: crop white or black
@@ -21,6 +22,8 @@ and is being extended in stages; it is not a full port.
   keeping the screen on, and on Android the volume keys
 - Two pages side by side in wide windows, with wide pages and covers alone
 - Search by title and source, and categories with a fixed order
+- Statistics: time spent reading, streaks, charts, most read titles and awards,
+  kept only on the device
 - Backups: its own (`.rsmanga`), with everything, and ones for Mihon
   (`.tachibk`); both kinds can be restored
 - Progress, history and read marks, stored only in the app's private folder
@@ -68,7 +71,8 @@ because Android offers no read-only permission that covers CBZ files.
 ## Online titles
 
 Browse lists the sites that are added; "Add sites" shows all the sites of the
-lists added, by language, with a button to add or remove each. A title opened there can be read at once, added to the
+lists added, by language, with a button to add or remove each. Both have a
+field to find a site, and a filter by language at the top right. A title opened there can be read at once, added to the
 library, or downloaded by chapter (the arrow in a circle) or several at once
 (the download button: next chapter, next 5, 10 or 25, unread or all). Tapping a chapter that is loading stops it; tapping the
 check mark twice deletes the file.

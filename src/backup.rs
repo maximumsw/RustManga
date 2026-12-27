@@ -36,6 +36,8 @@ pub struct Entry {
     viewer: u64,
     chapters: Vec<Chapter>,
     categories: Vec<u64>,
+    /// Time spent reading it.
+    secs: u64,
 }
 
 #[derive(Default, Clone)]
@@ -217,6 +219,7 @@ impl Entry {
     fn parse(data: &[u8]) -> Option<Entry> {
         let mut e = Entry::default();
         let mut history = HashMap::new();
+        let mut millis = 0;
         let (mut viewer, mut viewer_flags) = (0, None);
         fields(data, |id, v| {
             match id {
@@ -242,6 +245,7 @@ impl Entry {
                         match id {
                             1 => url = v.text(),
                             2 => time = v.number() / 1000,
+                            3 => millis += v.number(),
                             _ => {}
                         }
                         Some(())
@@ -253,6 +257,7 @@ impl Entry {
             Some(())
         })?;
         e.viewer = viewer_flags.unwrap_or(viewer);
+        e.secs = millis / 1000;
         for c in &mut e.chapters {
             c.time = history.get(&c.url).copied().unwrap_or(0);
         }
@@ -458,6 +463,12 @@ pub fn import(backup: &Backup, library: &[Manga], store: &mut Store) -> Report {
         }
         if let (Some(mode), false) = (entry.mode(), store.modes.contains_key(&k)) {
             store.set_mode(&k, mode);
+        }
+        if entry.secs > 0 {
+            // Time counted here may have gone to Mihon and come back.
+            let t = store.spent.entry(k.clone()).or_default();
+            t.brought = t.brought.max(entry.secs.saturating_sub(t.secs));
+            store.touch();
         }
         let index = Index::new(entry, backup.site(entry));
         for chapter in &manga.chapters {
@@ -729,6 +740,9 @@ fn mihon(library: &[Manga], store: &Store, now: u64) -> (Vec<u8>, Written) {
         }
         e.number(13, now * 1000);
         let mut history = Message::default();
+        // Mihon keeps the time by chapter; here it all goes to the last one read.
+        let last = m.chapters.iter().map(|c| store.progress(&key(&c.path)).time).max().unwrap_or(0);
+        let mut spent = store.spent.get(&k).map_or(0, |t| t.secs + t.brought);
         for (i, c) in m.chapters.iter().enumerate() {
             let address = match (&m.online, &c.url) {
                 (Some(o), Some(u)) => o.site.mihon_urls(&o.url, u).1,
@@ -754,6 +768,9 @@ fn mihon(library: &[Manga], store: &Store, now: u64) -> (Vec<u8>, Written) {
                 let mut visit = Message::default();
                 visit.bytes(1, address.as_bytes());
                 visit.number(2, p.time * 1000);
+                if p.time == last {
+                    visit.number(3, std::mem::take(&mut spent) * 1000);
+                }
                 history.bytes(104, &visit.0);
             }
             written.chapters += usize::from(p.read || p.page > 0 || p.time > 0);

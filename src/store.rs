@@ -4,7 +4,8 @@
 use crate::loader::Download;
 use crate::shelf::Shelf;
 use crate::source::{self, Site};
-use std::collections::{BTreeSet, HashMap};
+use crate::stats::local;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -213,6 +214,21 @@ pub struct Progress {
     pub time: u64,
 }
 
+/// What was read on one day.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Day {
+    pub secs: u64,
+    pub pages: u64,
+    pub chapters: u64,
+}
+
+/// Seconds spent on a title, here and before that in Mihon.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Spent {
+    pub secs: u64,
+    pub brought: u64,
+}
+
 /// Bits of `Store::chapter_view`.
 pub const UNREAD: u8 = 1;
 pub const SAVED: u8 = 2;
@@ -279,6 +295,13 @@ pub struct Store {
     pub language: u8,
     /// Whether screens and switches move.
     pub motion: bool,
+    /// Languages whose sites are listed, by English name; none means all.
+    pub site_languages: BTreeSet<String>,
+    /// For the statistics: by day (see `stats::local`), pages by the hour, and
+    /// by title.
+    pub days: BTreeMap<i64, Day>,
+    pub hours: [u64; 24],
+    pub spent: HashMap<String, Spent>,
     dirty: bool,
 }
 
@@ -336,6 +359,10 @@ impl Store {
             theme: 0,
             language: 0,
             motion: true,
+            site_languages: BTreeSet::new(),
+            days: BTreeMap::new(),
+            hours: [0; 24],
+            spent: HashMap::new(),
             dirty: false,
         }
     }
@@ -363,6 +390,7 @@ impl Store {
                 ["theme", v] => s.theme = v.parse().unwrap_or(0),
                 ["language", v] => s.language = v.parse().unwrap_or(0),
                 ["motion", v] => s.motion = v == "1",
+                ["sitelang", name] => drop(s.site_languages.insert(name.into())),
                 ["autoupdate", v] => s.auto_update = v == "1",
                 ["updatechecked", v] => s.update_checked = v.parse().unwrap_or(0),
                 ["sites", picked] => {
@@ -393,6 +421,19 @@ impl Store {
                     if let Some(v) = Spread::parse(v) {
                         s.spreads.insert(key.into(), v);
                     }
+                }
+                ["day", day, secs, pages, chapters] => {
+                    let n = |v: &str| v.parse::<u64>().unwrap_or(0);
+                    if let Ok(day) = day.parse() {
+                        s.days.insert(day, Day { secs: n(secs), pages: n(pages), chapters: n(chapters) });
+                    }
+                }
+                ["hours", list] => {
+                    s.hours.iter_mut().zip(list.split(' ')).for_each(|(h, v)| *h = v.parse().unwrap_or(0));
+                }
+                ["spent", secs, brought, key] => {
+                    let n = |v: &str| v.parse::<u64>().unwrap_or(0);
+                    s.spent.insert(key.into(), Spent { secs: n(secs), brought: n(brought) });
                 }
                 ["mode", m, key] => {
                     if let Some(m) = Mode::parse(m) {
@@ -488,6 +529,26 @@ impl Store {
             self.chapters.insert(key.into(), p);
             self.dirty = true;
         }
+    }
+
+    /// Counts time spent reading a title, up to `now` in Unix seconds.
+    pub fn spend(&mut self, manga: &str, secs: u64, now: u64) {
+        self.spent.entry(manga.into()).or_default().secs += secs;
+        self.today(now).secs += secs;
+    }
+
+    pub fn count_pages(&mut self, pages: u64, now: u64) {
+        self.hours[local(now).1] += pages;
+        self.today(now).pages += pages;
+    }
+
+    pub fn count_chapter(&mut self, now: u64) {
+        self.today(now).chapters += 1;
+    }
+
+    fn today(&mut self, now: u64) -> &mut Day {
+        self.dirty = true;
+        self.days.entry(local(now).0).or_default()
     }
 
     pub fn mode(&self, manga: &str) -> Mode {
@@ -603,6 +664,9 @@ impl Store {
         }
         out += &format!("autoupdate\t{}\nupdatechecked\t{}\n", self.auto_update as u8, self.update_checked);
         out += &format!("theme\t{}\nlanguage\t{}\nmotion\t{}\n", self.theme, self.language, self.motion as u8);
+        for name in &self.site_languages {
+            out += &format!("sitelang\t{name}\n");
+        }
         out += &format!("look\t{}\n", self.look.code());
         out += &format!("delafter\t{}\nahead\t{}\nchview\t{}\n", self.delete_after, self.ahead, self.chapter_view);
         for k in self.bookmarks.iter().filter(|k| plain(k)) {
@@ -632,6 +696,15 @@ impl Store {
         }
         for (k, s) in self.spreads.iter().filter(|(k, _)| plain(k)) {
             out += &format!("spread\t{}\t{k}\n", s.code());
+        }
+        for (day, d) in &self.days {
+            out += &format!("day\t{day}\t{}\t{}\t{}\n", d.secs, d.pages, d.chapters);
+        }
+        if self.hours != [0; 24] {
+            out += &format!("hours\t{}\n", self.hours.map(|n| n.to_string()).join(" "));
+        }
+        for (k, t) in self.spent.iter().filter(|(k, _)| plain(k)) {
+            out += &format!("spent\t{}\t{}\t{k}\n", t.secs, t.brought);
         }
         for (k, p) in self.chapters.iter().filter(|(k, _)| plain(k)) {
             out += &format!("ch\t{}\t{}\t{}\t{}\t{k}\n", p.page, p.total, p.read as u8, p.time);
@@ -683,6 +756,16 @@ impl Store {
         for (key, spread) in other.spreads {
             self.spreads.entry(manga(&key)).or_insert(spread);
         }
+        // The larger, so that a second restore adds nothing.
+        for (day, d) in other.days {
+            let here = self.days.entry(day).or_default();
+            *here = Day { secs: here.secs.max(d.secs), pages: here.pages.max(d.pages), chapters: here.chapters.max(d.chapters) };
+        }
+        self.hours.iter_mut().zip(other.hours).for_each(|(h, o)| *h = (*h).max(o));
+        for (key, t) in other.spent {
+            let here = self.spent.entry(manga(&key)).or_default();
+            *here = Spent { secs: here.secs.max(t.secs), brought: here.brought.max(t.brought) };
+        }
         if let Some(sites) = other.installed {
             self.installed.get_or_insert_with(old_choice).extend(sites);
         }
@@ -692,6 +775,7 @@ impl Store {
         (self.check_hours, self.fetch_new, self.auto_update) = (other.check_hours, other.fetch_new, other.auto_update);
         (self.delete_after, self.ahead) = (other.delete_after, other.ahead);
         (self.theme, self.language, self.motion) = (other.theme, other.language, other.motion);
+        self.site_languages = other.site_languages;
         self.dirty = true;
         m
     }

@@ -1,5 +1,7 @@
 //! Screens, touch handling and everything that happens on a tap.
 
+mod stats_page;
+
 use crate::archive;
 use crate::backup::{self, Backup};
 use crate::bitmap::Bitmap;
@@ -10,6 +12,7 @@ use crate::lang::{self, count, fill, message, tr, CHAPTERS, OF_CHAPTERS, OF_TITL
 use crate::paint::*;
 use crate::reader::{Reader, Step};
 use crate::source::{Found, Site, Title};
+use crate::stats::Stats;
 use crate::store::{Mode, Progress, Store, BADGE_DOWNLOADED, BADGE_LANGUAGE, BADGE_LOCAL, BADGE_UNREAD, CONTINUE_BUTTON, FILTERS, SORTS, TAB_COUNTS};
 use crate::update;
 use std::collections::{HashMap, HashSet};
@@ -91,6 +94,12 @@ enum Cmd {
     Unqueue(usize),
     /// Shows the sites that can be added to Browse.
     Extensions,
+    /// Puts the cursor into the field that looks for a site.
+    FindSite,
+    ClearFind,
+    /// The languages whose sites are listed, and one of them; `None` is all.
+    SiteLanguages,
+    SiteLanguage(Option<&'static str>),
     /// Adds a site to Browse, or takes it away.
     Install(Site),
     AddRepo,
@@ -136,6 +145,9 @@ enum Cmd {
     Ahead,
     /// Closes the menu that is open.
     ClosePopup,
+    Statistics,
+    /// Whether the statistics chart is of a week, a month or a year.
+    Period(u8),
     /// Shows every version's changes.
     Changes,
     /// Closes the news.
@@ -202,6 +214,9 @@ fn switch(p: &mut Painter, right: f32, cy: f32, on: f32, dp: f32) {
     p.round_rect(track.inset(2.0 * dp), 14.0 * dp, mix(ink::high(), ink::primary(), f));
     p.circle(track.x + (16.0 + 20.0 * on) * dp, cy, (8.0 + 4.0 * on) * dp, mix(ink::faint(), ink::on_primary(), f));
 }
+
+/// Height of the field that looks for a site, with the space below.
+const FIND: f32 = 50.0;
 
 /// How long a cover takes to appear.
 const COVER_TIME: f64 = 0.18;
@@ -277,6 +292,7 @@ enum Panel {
     /// Name being typed for a new category, or a new name for an old one.
     Name(Option<String>, String),
     Downloads,
+    Statistics,
     Extensions,
     /// Address of a list of sites being typed.
     Repo(String),
@@ -484,6 +500,8 @@ enum Gesture {
     Drag,
     Pinch,
     Slider,
+    /// The bar of a list, held this far below the top of its thumb.
+    Bar(f32),
 }
 
 /// Part of a touchpad gesture.
@@ -549,6 +567,9 @@ pub struct App {
     /// An online title that is open without being in the library.
     look: Option<Title>,
     browse: Option<Browse>,
+    /// What the lists of sites are searched for, and whether keys go there.
+    find: String,
+    finding: bool,
     opening: Option<Opening>,
     requests: u64,
     /// Titles being looked up, and how many of them by "Refresh library".
@@ -614,8 +635,10 @@ pub struct App {
     hits: Vec<(Rect, Cmd, Option<Cmd>)>,
     /// Library, history, more, the manga page, panels, browsing, updates
     /// and the library's sheet.
-    scroll: [Scroll; 9],
+    scroll: [Scroll; 10],
     slider: Option<Rect>,
+    /// Which list has a bar at its right, and the room the bar moves in.
+    lane: Option<(usize, Rect)>,
     /// The text, when it came and when it goes.
     message: Option<(String, f64, f64)>,
     view: Option<View>,
@@ -629,6 +652,16 @@ pub struct App {
     /// What a finger is on: its place, and when it came down and left.
     pressed: Option<(Rect, f64, Option<f64>)>,
     pub actions: Vec<Action>,
+    /// The statistics as they were when opened, and since when they show.
+    stats: Option<(Stats, f64)>,
+    period: u8,
+    /// When reading was last counted, seconds still to be written down, and
+    /// whether the reader was touched since.
+    counted: Option<f64>,
+    owed: f64,
+    stirred: bool,
+    /// Pages of the open chapter that were on the screen.
+    seen: HashSet<usize>,
     // Touch state
     gesture: Gesture,
     pointers: Vec<(i32, f32, f32)>,
@@ -664,6 +697,8 @@ impl App {
             local: Vec::new(),
             look: None,
             browse: None,
+            find: String::new(),
+            finding: false,
             opening: None,
             requests: 0,
             looking: HashSet::new(),
@@ -706,6 +741,13 @@ impl App {
             hits: Vec::new(),
             scroll: Default::default(),
             slider: None,
+            lane: None,
+            stats: None,
+            period: 0,
+            counted: None,
+            owed: 0.0,
+            stirred: false,
+            seen: HashSet::new(),
             message: None,
             view: None,
             motion: None,
@@ -802,6 +844,29 @@ impl App {
         self.store.save();
     }
 
+    /// The app goes out of sight.
+    pub fn pause(&mut self) {
+        self.count_time();
+        self.counted = None;
+        self.store.save();
+    }
+
+    /// Counts the time since the reader was last touched. Only so much of it,
+    /// as the reader may have gone away.
+    fn count_time(&mut self) {
+        let Some(r) = &self.reader else { return };
+        if let Some(from) = self.counted.replace(self.now) {
+            self.owed += (self.now - from).clamp(0.0, 180.0);
+        }
+        // In larger steps, as each is written to the disk.
+        if self.owed >= 5.0 {
+            if let Some(m) = self.library.get(r.manga) {
+                self.store.spend(&key(&m.path), self.owed as u64, unix_now());
+            }
+            self.owed = self.owed.fract();
+        }
+    }
+
     pub fn is_reading(&self) -> bool {
         self.reader.is_some()
     }
@@ -850,7 +915,8 @@ impl App {
         let lively = self.motion.is_some()
             || !self.arrived.is_empty()
             || self.pressed.is_some()
-            || self.knobs.iter().any(|k| k.1 != k.2);
+            || self.knobs.iter().any(|k| k.1 != k.2)
+            || self.stats_grow() < 1.0;
         if moving || self.store.motion && (lively || fading) {
             Some(Duration::from_millis(4))
         } else if self.gesture == Gesture::Tap || self.waiting_tap.is_some() || self.message.is_some() {
@@ -860,7 +926,25 @@ impl App {
         }
     }
 
+    /// Whether a list of sites is on the screen, to search and to filter.
+    fn site_list(&self) -> bool {
+        match &self.panel {
+            Some(panel) => matches!(panel, Panel::Extensions),
+            None => self.manga.is_none() && self.tab == Tab::Browse && self.browse.is_none(),
+        }
+    }
+
+    /// Whether the search and the filter let a site through.
+    fn looked_for(&self, site: Site) -> bool {
+        let (find, picked) = (self.find.trim().to_lowercase(), &self.store.site_languages);
+        let named = || site.name().to_lowercase().contains(&find) || crate::web::host(&site.info().home).contains(&find);
+        (picked.is_empty() || picked.contains(site.language())) && (find.is_empty() || named())
+    }
+
     fn view_index(&self) -> usize {
+        if self.popup.is_some() {
+            return 9;
+        }
         if self.update_dialog {
             return 8;
         }
@@ -1192,6 +1276,12 @@ impl App {
         if self.reader.is_none() && self.store.look.awake {
             self.actions.push(Action::KeepScreenOn(true));
         }
+        self.count_time();
+        self.counted = Some(self.now);
+        // Later ones count as they come onto the screen.
+        self.seen = HashSet::from([page]);
+        self.store.count_pages(1, unix_now());
+        let manga = &self.library[m];
         let mut reader = Reader::new(m, c, mode, pages, page, epoch);
         reader.spread = self.store.spread(&key(&manga.path));
         reader.crop = self.store.look.crop;
@@ -1241,6 +1331,8 @@ impl App {
     fn close_reader(&mut self) {
         self.sheet = false;
         self.note_progress();
+        self.count_time();
+        (self.counted, self.owed) = (None, 0.0);
         self.reader = None;
         self.loader.next_epoch();
         archive::keep_only(None);
@@ -1259,6 +1351,14 @@ impl App {
         let page = r.shown().min(r.pages.len() - 1);
         let read = old.read || r.finished();
         let (m, at) = (r.manga, r.chapter);
+        let (a, b) = r.together(page);
+        let new = (a..=b).filter(|i| self.seen.insert(*i)).count();
+        if new > 0 {
+            self.store.count_pages(new as u64, unix_now());
+        }
+        if read && !old.read {
+            self.store.count_chapter(unix_now());
+        }
         if (old.page, old.total, old.read) != (page, r.pages.len(), read) {
             self.store.set_progress(&k, Progress { page, total: r.pages.len(), read, time: unix_now() });
         }
@@ -1293,6 +1393,9 @@ impl App {
             // Only the wait ends.
         } else if self.reader.is_some() && self.sheet {
             self.sheet = false;
+        } else if self.site_list() && std::mem::take(&mut self.finding) {
+            self.keyboard = false;
+            self.find.clear();
         } else if self.view_index() == 7 && self.library_sheet.take().is_some() {
             // Only the sheet closes.
         } else if self.reader.is_some() {
@@ -1316,6 +1419,8 @@ impl App {
         } else if self.tab == Tab::Browse && self.browse.take().is_some() {
             self.keyboard = false;
             self.scroll[5] = Scroll::default();
+        } else if self.site_list() && !self.find.is_empty() {
+            self.find.clear();
         } else if self.search.take().is_some() {
             self.keyboard = false;
             self.scroll[0] = Scroll::default();
@@ -1329,8 +1434,9 @@ impl App {
     }
 
     fn run(&mut self, cmd: Cmd) {
-        if cmd != Cmd::Nothing {
-            self.popup = None;
+        if cmd != Cmd::Nothing && self.popup.take().is_none() {
+            // A menu that opens anew starts at its top.
+            self.scroll[9] = Scroll::default();
         }
         match cmd {
             Cmd::Nothing => {}
@@ -1342,6 +1448,8 @@ impl App {
                 self.tab = t;
                 self.library_sheet = None;
                 self.keyboard = false;
+                self.finding = false;
+                self.find.clear();
                 if self.search.take().is_some() {
                     self.keyboard = false;
                     self.sort();
@@ -1349,6 +1457,9 @@ impl App {
                 self.scroll[t as usize].v = 0.0;
             }
             Cmd::Open(m) => {
+                if let Some(Panel::Statistics) = self.panel {
+                    self.panel = None;
+                }
                 self.manga = Some(m);
                 self.keyboard = false;
                 self.expanded = false;
@@ -1356,6 +1467,8 @@ impl App {
                 self.look_again(m);
             }
             Cmd::Site(site) => {
+                self.finding = false;
+                self.keyboard = false;
                 self.browse = Some(Browse {
                     site,
                     query: String::new(),
@@ -1585,7 +1698,55 @@ impl App {
                 }
             }
             Cmd::Downloads => self.open_panel(Panel::Downloads),
-            Cmd::Extensions => self.open_panel(Panel::Extensions),
+            Cmd::Statistics => {
+                let stats = Stats::new(&self.store, &self.library, unix_now());
+                self.stats = Some((stats, self.now));
+                self.open_panel(Panel::Statistics);
+            }
+            Cmd::Period(period) => {
+                self.period = period;
+                if let Some(s) = &mut self.stats {
+                    s.1 = self.now;
+                }
+            }
+            Cmd::Extensions => {
+                self.finding = false;
+                self.keyboard = false;
+                self.open_panel(Panel::Extensions);
+            }
+            Cmd::FindSite => {
+                self.finding = true;
+                self.keyboard = !self.desktop;
+            }
+            Cmd::ClearFind => {
+                self.find.clear();
+                self.site_list_changed();
+            }
+            Cmd::SiteLanguages => {
+                let picked = &self.store.site_languages;
+                let mut items = vec![(tr("All languages").to_string(), Some(picked.is_empty()), Cmd::SiteLanguage(None))];
+                let mut last = "";
+                for site in by_language(Site::all().into_iter()) {
+                    let name = site.language();
+                    if std::mem::replace(&mut last, name) != name {
+                        items.push((tr(name).to_string(), Some(picked.contains(name)), Cmd::SiteLanguage(Some(name))));
+                    }
+                }
+                self.popup = Some(Popup { items, at: (self.w - 8.0 * self.dp, self.top + 8.0 * self.dp) });
+            }
+            Cmd::SiteLanguage(which) => {
+                let picked = &mut self.store.site_languages;
+                match which {
+                    None => picked.clear(),
+                    Some(name) if !picked.remove(name) => drop(picked.insert(name.to_string())),
+                    _ => {}
+                }
+                self.store.touch();
+                self.store.save();
+                self.site_list_changed();
+                // The menu stays, for more than one.
+                self.run(Cmd::SiteLanguages);
+            }
             Cmd::Install(site) => {
                 let yes = !self.store.installed(site);
                 self.store.install(site, yes);
@@ -1733,6 +1894,7 @@ impl App {
             Cmd::Folder => self.actions.push(Action::ChooseFolder),
             Cmd::Grant => self.actions.push(Action::AskPermission),
             Cmd::Chapter(forward) => self.step_chapter(forward, false),
+            Cmd::Search if self.site_list() => self.run(Cmd::FindSite),
             Cmd::Search => {
                 self.tab = Tab::Library;
                 (self.manga, self.panel) = (None, None);
@@ -2208,6 +2370,9 @@ impl App {
 
     /// The text field in use, if there is one on the screen.
     fn field(&mut self) -> Option<&mut String> {
+        if self.reader.is_none() && self.finding && self.site_list() {
+            return Some(&mut self.find);
+        }
         match (&self.reader, &mut self.panel, self.manga, self.tab) {
             (None, Some(Panel::Name(_, text) | Panel::Repo(text)), ..) => Some(text),
             (None, None, None, Tab::Library) => self.search.as_mut(),
@@ -2235,7 +2400,14 @@ impl App {
         if self.panel.is_none() && self.tab == Tab::Library {
             self.scroll[0] = Scroll::default();
             self.sort();
+        } else if self.site_list() {
+            self.site_list_changed();
         }
+    }
+
+    /// Other sites are listed now, so from the top.
+    fn site_list_changed(&mut self) {
+        self.scroll[if self.panel.is_some() { 4 } else { 5 }] = Scroll::default();
     }
 
     fn change_look(&mut self, cmd: Cmd) {
@@ -2365,6 +2537,14 @@ impl App {
             self.sort();
             self.keyboard = false;
             self.open_panel(Panel::Categories(None));
+        } else if self.site_list() && self.finding {
+            // The first site found; phones only put the keyboard away.
+            let first = by_language(Site::all().into_iter().filter(|s| self.store.installed(*s) && self.looked_for(*s)));
+            if std::mem::take(&mut self.keyboard) {
+                self.finding = false;
+            } else if let (None, false, Some(site)) = (&self.panel, self.find.trim().is_empty(), first.first()) {
+                self.run(Cmd::Site(*site));
+            }
         } else if self.tab == Tab::Browse && self.typing() {
             self.keyboard = false;
             self.ask(true);
@@ -2382,6 +2562,7 @@ impl App {
 
     pub fn touch(&mut self, kind: Touch, id: i32, x: f32, y: f32, now: f64) {
         self.now = now;
+        self.stirred = true;
         match kind {
             Touch::Down => {
                 self.last_down = (x, y);
@@ -2407,8 +2588,8 @@ impl App {
         self.pressed = None;
         self.pointers.retain(|p| p.0 != id);
         self.pointers.push((id, x, y));
-        let paged = self.reader.as_ref().is_some_and(|r| !r.strip() && !r.menu);
-        if self.pointers.len() == 2 && paged {
+        let pages = self.reader.as_ref().is_some_and(|r| !r.menu);
+        if self.pointers.len() == 2 && pages {
             self.gesture = Gesture::Pinch;
             return;
         }
@@ -2432,6 +2613,10 @@ impl App {
         if self.slider.is_some_and(|s| s.contains(x, y)) {
             self.gesture = Gesture::Slider;
             self.slide(x);
+        }
+        if let Some(held) = self.hold_bar(x, y) {
+            self.gesture = Gesture::Bar(held);
+            self.drag_bar(held, y);
         }
         if self.gesture == Gesture::Tap && self.store.motion && self.reader.is_none() {
             let under = self.hits.iter().rev().find(|h| h.0.contains(x, y));
@@ -2474,6 +2659,9 @@ impl App {
         if self.gesture == Gesture::Slider {
             self.slide(x);
         }
+        if let Gesture::Bar(held) = self.gesture {
+            self.drag_bar(held, y);
+        }
         if self.gesture != Gesture::Drag {
             return;
         }
@@ -2513,6 +2701,10 @@ impl App {
         }
         match std::mem::replace(&mut self.gesture, Gesture::None) {
             Gesture::Tap => self.tap(x, y),
+            // A finger that only touched the bar meant what is under it.
+            Gesture::Bar(_) if !self.desktop && (y - self.start.1).abs() < 8.0 * self.dp && self.now - self.start.2 < 0.3 => {
+                self.tap(x, y);
+            }
             Gesture::Drag => {
                 let still = self.now - self.last.2 > 0.08;
                 self.end_drag(if still { (0.0, 0.0) } else { self.speed });
@@ -2603,16 +2795,17 @@ impl App {
 
     /// Mouse wheel or touchpad; `dy` is positive towards the top.
     pub fn wheel(&mut self, dy: f32, x: f32, y: f32, zoom: bool, now: f64) {
+        self.stirred = true;
         let i = self.view_index();
         let notch = 50.0 * self.dp;
         let Some(r) = &mut self.reader else {
             self.scroll[i].v = 0.0;
             return self.scroll[i].by(-dy);
         };
-        if r.strip() {
-            r.glide(-dy);
-        } else if zoom {
+        if zoom {
             r.zoom_at(1.15f32.powf(dy / notch), x, y);
+        } else if r.strip() {
+            r.glide(-dy);
         } else if r.zoom > 1.0 {
             r.drag(0.0, dy);
         } else {
@@ -2637,6 +2830,7 @@ impl App {
     /// page, or one swipe would turn several.
     pub fn swipe(&mut self, dx: f32, dy: f32, phase: Phase, x: f32, y: f32, now: f64) {
         let gap = now - self.pad.last;
+        self.stirred = true;
         match phase {
             Phase::Start => {
                 // Momentum starts right as the fingers leave.
@@ -2664,7 +2858,7 @@ impl App {
         };
         if r.strip() {
             r.grab();
-            r.drag(0.0, dy);
+            r.drag(dx, dy);
             return self.note_progress();
         }
         if r.zoom > 1.0 {
@@ -2709,12 +2903,110 @@ impl App {
 
     /// Two fingers moving apart or together on a touchpad.
     pub fn magnify(&mut self, by: f32, x: f32, y: f32) {
+        self.stirred = true;
         if let Some(r) = self.reader.as_mut().filter(|_| by.is_finite()) {
             r.zoom_at((1.0 + by).clamp(0.5, 2.0), x, y);
+            self.note_progress();
         }
     }
 
+    /// The part of its lane that a list's bar takes up.
+    fn thumb(&self) -> Option<Rect> {
+        let (i, lane) = self.lane?;
+        let s = &self.scroll[i];
+        let h = (lane.h * lane.h / (lane.h + s.max)).max(44.0 * self.dp).min(lane.h);
+        Some(Rect { y: lane.y + (lane.h - h) * (s.y / s.max).clamp(0.0, 1.0), h, ..lane })
+    }
+
+    /// Whether the bar of the list is taken hold of here, and how far below its
+    /// top. A mouse may also press beside it, to go there; fingers need more
+    /// room, but should not hit it by chance.
+    fn hold_bar(&self, x: f32, y: f32) -> Option<f32> {
+        let (dp, (i, lane)) = (self.dp, self.lane?);
+        if self.reader.is_some() || i != self.view_index() {
+            return None;
+        }
+        let (thumb, wide) = (self.thumb()?, if self.desktop { 14.0 } else { 24.0 } * dp);
+        if x < lane.x + lane.w - wide || x > lane.x + lane.w || y < lane.y || y > lane.y + lane.h {
+            return None;
+        }
+        let around = if self.desktop { 0.0 } else { 8.0 * dp };
+        if y >= thumb.y - around && y <= thumb.y + thumb.h + around {
+            Some(y - thumb.y)
+        } else {
+            self.desktop.then_some(thumb.h / 2.0)
+        }
+    }
+
+    fn drag_bar(&mut self, held: f32, y: f32) {
+        let (Some((i, lane)), Some(thumb)) = (self.lane, self.thumb()) else { return };
+        let s = &mut self.scroll[i];
+        s.v = 0.0;
+        s.y = ((y - held - lane.y) / (lane.h - thumb.h).max(1.0) * s.max).clamp(0.0, s.max);
+    }
+
+    /// The bar at the right of a list that is longer than its place, `lane`.
+    /// Each list on the screen calls this, so that the topmost one counts.
+    fn scroll_bar(&mut self, p: &mut Painter, i: usize, lane: Rect) {
+        let dp = self.dp;
+        let end = if self.keyboard && self.typing() { self.keyboard_top() } else { self.h };
+        let lane = Rect { y: lane.y + 4.0 * dp, h: (lane.y + lane.h).min(end) - lane.y - 8.0 * dp, ..lane };
+        self.lane = (self.scroll[i].max > 8.0 * dp && lane.h > 88.0 * dp).then_some((i, lane));
+        let Some(t) = self.thumb() else { return };
+        let held = matches!(self.gesture, Gesture::Bar(_)) && i == self.view_index();
+        let w = if held { 7.0 } else { 4.0 } * dp;
+        let r = Rect { x: lane.x + lane.w - w - 3.0 * dp, w, ..t };
+        p.faded(r, if held { 1.0 } else { 0.55 }, |p| p.round_rect(r, w / 2.0, if held { ink::primary() } else { ink::dim() }));
+    }
+
+    /// The small field that looks for a site, below the title.
+    fn find_bar(&mut self, p: &mut Painter, top: f32) {
+        let (dp, l) = (self.dp, self.left);
+        let strip = Rect::new(l, top, self.w - l, FIND * dp);
+        p.fill(strip, ink::bg());
+        self.hits.push((strip, Cmd::Nothing, None));
+        let r = Rect::new(l + 16.0 * dp, top + 2.0 * dp, (self.w - l - 32.0 * dp).min(440.0 * dp), 40.0 * dp);
+        let cy = r.y + r.h / 2.0;
+        if self.finding {
+            p.round_rect(r, r.h / 2.0, ink::primary());
+            p.round_rect(r.inset(1.5 * dp), r.h / 2.0, ink::high());
+        } else {
+            p.round_rect(r, r.h / 2.0, ink::high());
+        }
+        self.hits.push((r, Cmd::FindSite, self.finding.then_some(Cmd::PasteMenu)));
+        p.icon(Icon::Search, r.x + 22.0 * dp, cy, 20.0 * dp, ink::dim());
+        let (size, x, y) = (15.0 * dp, r.x + 42.0 * dp, cy + 5.0 * dp);
+        let room = r.w - 84.0 * dp;
+        let find = self.find.clone();
+        let mut shown = find.as_str();
+        while p.fonts.width(shown, size) > room {
+            shown = &shown[shown.chars().next().map_or(0, char::len_utf8)..];
+        }
+        let end = x + p.fonts.width(shown, size);
+        if find.is_empty() {
+            let hint = p.fonts.fit(tr("Find a site"), size, room);
+            p.text(&hint, size, x + if self.finding { 4.0 * dp } else { 0.0 }, y, ink::faint());
+        } else {
+            p.text(shown, size, x, y, ink::text());
+            self.icon_button(p, r.x + r.w - 22.0 * dp, cy, Icon::Close, ink::dim(), Cmd::ClearFind);
+        }
+        if self.finding {
+            p.fill(Rect::new(end + 1.0 * dp, r.y + 10.0 * dp, (2.0 * dp).max(1.0), 20.0 * dp), ink::primary());
+        }
+    }
+
+    /// The button that picks languages, lit while some sites are hidden.
+    fn language_button(&mut self, p: &mut Painter) {
+        let ink = if self.store.site_languages.is_empty() { ink::dim() } else { ink::primary() };
+        self.icon_button(p, self.w - 28.0 * self.dp, self.top + 32.0 * self.dp, Icon::Filter, ink, Cmd::SiteLanguages);
+    }
+
+    fn keyboard_top(&self) -> f32 {
+        self.h - self.bottom - (5.0 * 46.0 + 8.0) * self.dp
+    }
+
     pub fn key(&mut self, key: Key) {
+        self.stirred = true;
         match key {
             Key::Enter if self.reader.is_none() => return self.enter(),
             Key::Erase => return self.run(Cmd::Erase),
@@ -2780,6 +3072,9 @@ impl App {
     pub fn tick(&mut self, now: f64) {
         let dt = (now - self.now).clamp(0.0, 0.05) as f32;
         self.now = now;
+        if std::mem::take(&mut self.stirred) {
+            self.count_time();
+        }
         for k in &mut self.knobs {
             k.1 += (k.2 - k.1).clamp(-dt * 7.5, dt * 7.5);
         }
@@ -2836,6 +3131,7 @@ impl App {
                     Panel::Categories(_) => (0, 3),
                     Panel::Name(..) => (1, 4),
                     Panel::Downloads => (0, 5),
+                    Panel::Statistics => (0, 40),
                     Panel::Extensions => (0, 6),
                     Panel::Repo(_) => (1, 7),
                     Panel::Settings => (0, 8),
@@ -2947,6 +3243,7 @@ impl App {
         frame.fill(if self.reader.is_some() { paper } else { ink::bg() });
         self.hits.clear();
         self.slider = None;
+        self.lane = None;
         self.left = 0.0;
         let mut p = Painter { px: &mut frame, w, h, fonts: &mut fonts };
         if self.reader.is_some() {
@@ -3042,7 +3339,12 @@ impl App {
         let checks = popup.items.iter().any(|i| i.1.is_some());
         let text = popup.items.iter().map(|i| p.fonts.width(&i.0, size)).fold(0.0, f32::max);
         let width = (text + if checks { 76.0 } else { 40.0 } * dp).clamp(160.0 * dp, self.w - 16.0 * dp);
-        let height = popup.items.len() as f32 * row + 16.0 * dp;
+        let all = popup.items.len() as f32 * row + 16.0 * dp;
+        let height = all.min(self.h - self.top - self.bottom - 16.0 * dp);
+        let s = &mut self.scroll[9];
+        s.max = all - height;
+        s.by(0.0);
+        let scroll = s.y;
         let x = (popup.at.0 - width).max(8.0 * dp);
         let y = popup.at.1.min(self.h - self.bottom - height - 8.0 * dp).max(self.top + 8.0 * dp);
         let r = Rect::new(x, y, width, height);
@@ -3050,7 +3352,11 @@ impl App {
         p.round_rect(r, 8.0 * dp, ink::high());
         self.hits.push((r, Cmd::Nothing, None));
         for (i, (name, check, cmd)) in popup.items.iter().enumerate() {
-            let line = Rect::new(x, y + 8.0 * dp + i as f32 * row, width, row);
+            let line = Rect::new(x, y + 8.0 * dp + i as f32 * row - scroll, width, row);
+            // Rows at the edges show while enough of them is inside.
+            if line.y + row * 0.7 > y + height || line.y + row * 0.3 < y {
+                continue;
+            }
             let mut tx = x + 20.0 * dp;
             if let Some(on) = check {
                 let (cx, cy) = (tx + 9.0 * dp, line.y + row / 2.0);
@@ -3066,6 +3372,7 @@ impl App {
             p.text(name, size, tx, line.y + row / 2.0 + 5.0 * dp, ink::text());
             self.hits.push((line, *cmd, None));
         }
+        self.scroll_bar(p, 9, r);
     }
 
     /// What a tap runs and where, named as `Debug` writes it, for tests.
@@ -3154,7 +3461,7 @@ impl App {
     fn draw_keyboard(&mut self, p: &mut Painter) {
         let dp = self.dp;
         let row = 46.0 * dp;
-        let top = self.h - self.bottom - 5.0 * row - 8.0 * dp;
+        let top = self.keyboard_top();
         let back = Rect::new(0.0, top, self.w, self.h - top);
         p.fill(back, ink::bar());
         self.hits.push((back, Cmd::Nothing, None));
@@ -3242,6 +3549,7 @@ impl App {
         let mut switches: Vec<Option<bool>> = Vec::new();
         let title = match panel {
             Panel::Downloads => return self.draw_downloads(p),
+            Panel::Statistics => return self.draw_stats(p),
             Panel::Extensions => return self.draw_extensions(p),
             Panel::News(kind, items) => return self.draw_news(p, *kind, items),
             Panel::Settings => {
@@ -3355,6 +3663,7 @@ impl App {
             let ink = if matches!(cmd, Cmd::NewCategory | Cmd::PickBackup) { ink::primary() } else { ink::text() };
             self.row(p, y, row, lead, &name, &detail, ink, right);
         }
+        self.scroll_bar(p, 4, Rect::new(0.0, top, self.w, self.h - self.bottom - top));
         self.bar(p, title, true);
     }
 
@@ -3463,6 +3772,7 @@ impl App {
             }
             ly += line;
         }
+        self.scroll_bar(p, 8, Rect::new(card.x, y, card.w, notes_end - y));
         if let Some(state) = state {
             let sy = notes_end + 8.0 * dp;
             if matches!(self.updating, Updating::Getting) {
@@ -3541,6 +3851,7 @@ impl App {
             }
             y += h;
         }
+        self.scroll_bar(p, 4, Rect::new(0.0, top, self.w, bottom - top));
         if button {
             p.fill(Rect::new(0.0, bottom, self.w, self.h - bottom), ink::bg());
             let (bw, space) = (160.0 * dp, 12.0 * dp);
@@ -3979,6 +4290,7 @@ impl App {
             }
             self.hits.push((r, Cmd::Open(m), None));
         }
+        self.scroll_bar(p, 0, Rect::new(l, top, self.w - l, end - top));
         // Covers scrolled under the tabs are hidden again.
         if tabs > 0.0 {
             self.draw_category_tabs(p, bar);
@@ -4134,6 +4446,7 @@ impl App {
             }
             y += h;
         }
+        self.scroll_bar(p, 7, Rect::new(card.x, top_edge, card.w, end_edge - top_edge));
         // Page tabs over the rows scrolled under them.
         p.round_rect(Rect { h: tabs, ..card }, 24.0 * dp, ink::card());
         p.fill(Rect { y: card.y + tabs / 2.0, h: tabs / 2.0, ..card }, ink::card());
@@ -4334,6 +4647,7 @@ impl App {
             self.hits.push((r, Cmd::Resume(m), None));
         }
 
+        self.scroll_bar(p, 3, Rect::new(0.0, top, w, self.h - self.bottom - top));
         // The bar fills in once the header has scrolled away.
         let fill = ((scroll - 100.0 * dp) / (60.0 * dp)).clamp(0.0, 1.0);
         let bar = Rect::new(0.0, 0.0, w, top);
@@ -4505,6 +4819,7 @@ impl App {
             self.hits.push((cover, Cmd::Open(m), None));
             self.download_state(p, m, c, Rect::new(self.w - 64.0 * dp, y, 56.0 * dp, row), detail);
         }
+        self.scroll_bar(p, 6, Rect::new(l, top, self.w - l, end - top));
         self.bar(p, tr("Updates"), false);
         self.actions(p, &[(Icon::Refresh, Cmd::Rescan)]);
     }
@@ -4548,6 +4863,7 @@ impl App {
             }
             self.icon_button(p, self.w - 36.0 * dp, y + row / 2.0, Icon::Close, ink::dim(), Cmd::Unqueue(i));
         }
+        self.scroll_bar(p, 4, Rect::new(0.0, top, self.w, self.h - self.bottom - top));
         if !queue.is_empty() {
             // A floating button to pause and go on, as in Mihon.
             let (icon, label) = if self.store.paused { (Icon::Play, tr("Resume")) } else { (Icon::Pause, tr("Pause")) };
@@ -4573,16 +4889,20 @@ impl App {
 
     fn draw_extensions(&mut self, p: &mut Painter) {
         let dp = self.dp;
-        let (l, top) = (self.left, self.top + 64.0 * dp);
+        let (l, top) = (self.left, self.top + (64.0 + FIND) * dp);
         let (row, head) = (64.0 * dp, 44.0 * dp);
         // Sites of lists the user took away stay known until the app closes.
         let shown = Site::all().into_iter().filter(|s| s.info().repo.is_empty() || self.store.repos.contains(&s.info().repo));
         let mut lines: Vec<(Option<&str>, Option<Site>)> = Vec::new();
-        for site in by_language(shown) {
+        let shown: Vec<Site> = shown.filter(|s| self.looked_for(*s)).collect();
+        for site in by_language(shown.into_iter()) {
             if lines.iter().rev().find_map(|l| l.1).is_none_or(|s| s.language() != site.language()) {
                 lines.push((Some(site.language()), None));
             }
             lines.push((None, Some(site)));
+        }
+        if lines.is_empty() && !Site::all().is_empty() {
+            lines.push((Some(tr("No such site in your lists.")), None));
         }
         lines.push((Some(tr("Lists of sites")), None));
         let repos = self.store.repos.clone();
@@ -4593,8 +4913,9 @@ impl App {
             }
         }
         let height: f32 = lines.iter().map(|l| if l.0.is_some() { head } else { row }).sum::<f32>() + (repos.len() + 1) as f32 * row;
+        let covered = if self.keyboard { self.h - self.bottom - self.keyboard_top() } else { 0.0 };
         let s = &mut self.scroll[4];
-        s.max = (height + 16.0 * dp - (self.h - self.bottom - top)).max(0.0);
+        s.max = (height + 16.0 * dp + covered - (self.h - self.bottom - top)).max(0.0);
         s.by(0.0);
         let mut y = top - s.y;
         for line in lines {
@@ -4649,9 +4970,12 @@ impl App {
         }
         self.row(p, y, row, Lead::Icon(Icon::Add), tr("Add a list"), tr("By its address"), ink::primary(), self.w - 16.0 * dp);
         self.hits.push((Rect::new(l, y, self.w - l, row), Cmd::AddRepo, None));
+        self.scroll_bar(p, 4, Rect::new(l, top, self.w - l, self.h - self.bottom - top));
         self.bar(p, tr("Sites"), true);
+        self.find_bar(p, top - FIND * dp);
+        self.language_button(p);
         if !repos.is_empty() {
-            self.actions(p, &[(Icon::Refresh, Cmd::RefreshRepos)]);
+            self.icon_button(p, self.w - 76.0 * dp, self.top + 32.0 * dp, Icon::Refresh, ink::dim(), Cmd::RefreshRepos);
         }
     }
 
@@ -4732,6 +5056,7 @@ impl App {
             self.hits.push((Rect::new(l, y, self.w - l, row), Cmd::Open(m), Some(Cmd::Read(m, c))));
             self.icon_button(p, self.w - 36.0 * dp, y + row / 2.0, Icon::Play, ink::dim(), Cmd::Read(m, c));
         }
+        self.scroll_bar(p, 1, Rect::new(l, top, self.w - l, end - top));
         self.bar(p, tr("History"), false);
     }
 
@@ -4739,17 +5064,24 @@ impl App {
         let dp = self.dp;
         let (l, top, end) = (self.left, self.top + 64.0 * dp, self.tabs_top());
         let Some(b) = self.browse.take() else {
+            let top = top + FIND * dp;
             let (row, head) = (64.0 * dp, 44.0 * dp);
             let mut lines: Vec<(Option<&str>, Option<Site>)> = vec![(None, None)];
-            for site in by_language(Site::all().into_iter().filter(|s| self.store.installed(*s))) {
+            let (mut found, mut others) = (0, 0);
+            for site in Site::all().into_iter().filter(|s| self.looked_for(*s)) {
+                *if self.store.installed(site) { &mut found } else { &mut others } += 1;
+            }
+            let some = Site::all().into_iter().any(|s| self.store.installed(s));
+            for site in by_language(Site::all().into_iter().filter(|s| self.store.installed(*s) && self.looked_for(*s))) {
                 if lines.iter().rev().find_map(|l| l.1).is_none_or(|s| s.language() != site.language()) {
                     lines.push((Some(site.language()), None));
                 }
                 lines.push((None, Some(site)));
             }
             let height: f32 = lines.iter().map(|l| if l.0.is_some() { head } else { row }).sum();
+            let covered = if self.keyboard { end - self.keyboard_top() } else { 0.0 };
             let s = &mut self.scroll[5];
-            s.max = (height + 8.0 * dp - (end - top)).max(0.0);
+            s.max = (height + 8.0 * dp + covered - (end - top)).max(0.0);
             s.by(0.0);
             let mut y = top - s.y;
             for line in lines {
@@ -4772,6 +5104,7 @@ impl App {
                     (None, None) => {
                         let detail = match Site::all().len() {
                             0 => tr("Add a list of sites first").to_string(),
+                            _ if others > 0 && !self.find.trim().is_empty() => fill("Found in your lists, not added yet: {}", &[&others]),
                             known => fill("To choose from: {}, or more lists", &[&count(known, SITES)]),
                         };
                         self.row(p, y, row, Lead::Icon(Icon::Add), tr("Add sites"), &detail, ink::primary(), self.w - 16.0 * dp);
@@ -4780,7 +5113,13 @@ impl App {
                     }
                 }
             }
+            if found == 0 && some {
+                p.text(tr("None of the added sites match."), 14.0 * dp, l + 16.0 * dp, y + 28.0 * dp, ink::dim());
+            }
+            self.scroll_bar(p, 5, Rect::new(l, top, self.w - l, end - top));
             self.bar(p, tr("Browse"), false);
+            self.find_bar(p, top - FIND * dp);
+            self.language_button(p);
             return;
         };
         let (cols, gap, cw, ch) = self.grid();
@@ -4824,6 +5163,7 @@ impl App {
             p.centered(tr("Loading…"), 15.0 * dp, r, ink::dim());
             self.wants_more = true;
         }
+        self.scroll_bar(p, 5, Rect::new(l, top, self.w - l, end - top));
         self.text_bar(p, &b.query, &fill("Search {}", &[&b.site.name()]), Icon::Search);
         self.browse = Some(b);
     }
@@ -4851,6 +5191,7 @@ impl App {
         };
         let mut rows = vec![
             (Icon::Download, tr("Download queue").to_string(), downloads, Cmd::Downloads),
+            (Icon::Chart, tr("Statistics").into(), tr("Time, streaks, charts and awards").into(), Cmd::Statistics),
             (Icon::Label, tr("Categories").into(), categories, Cmd::Categories),
             (Icon::Refresh, tr("Refresh library").into(), state, Cmd::Rescan),
             (Icon::Settings, tr("Settings").into(), tr("Theme, language, reader, downloads and more").into(), Cmd::Settings),
@@ -4885,6 +5226,7 @@ impl App {
             self.row(p, y, row, Lead::Icon(icon), &title, &detail, ink::text(), self.w - 16.0 * dp);
             self.hits.push((Rect::new(l, y, self.w - l, row), cmd, None));
         }
+        self.scroll_bar(p, 2, Rect::new(l, top, self.w - l, end - top));
         // Only the space of the system's status bar stays clear.
         p.fill(Rect::new(l, 0.0, self.w - l, self.top), ink::bg());
     }

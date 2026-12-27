@@ -66,6 +66,23 @@ icons! {
     Palette = "palette",
     Translate = "translate",
     Paste = "content_paste",
+    Chart = "insert_chart",
+    Fire = "local_fire_department",
+    Trophy = "emoji_events",
+    Medal = "military_tech",
+    Star = "star",
+    Moon = "nights_stay",
+    Sun = "wb_sunny",
+    Twilight = "wb_twilight",
+    Timer = "timer",
+    Speed = "speed",
+    Flag = "flag",
+    Bolt = "bolt",
+    Mountain = "terrain",
+    Movie = "movie",
+    Calendar = "today",
+    Lock = "lock",
+    Shelf = "local_library",
 }
 
 static DATA: &[u8] = include_bytes!("../assets/icons.bin");

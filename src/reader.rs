@@ -43,8 +43,10 @@ pub struct Reader {
     slots: HashMap<usize, Slot>,
     epoch: u64,
     view: (f32, f32),
-    /// Width of the long strip.
+    /// Width of the long strip, before zooming.
     column: f32,
+    /// How many times wider than the strip its pages are decoded.
+    detail: f32,
     /// Pages decoded for a previous window size.
     stale: HashSet<usize>,
     /// Pages found to be wider than high. They are shown alone.
@@ -78,6 +80,7 @@ impl Reader {
             epoch,
             view: (1.0, 1.0),
             column: 1.0,
+            detail: 1.0,
             stale: HashSet::new(),
             landscape: HashSet::new(),
             was_double: false,
@@ -158,6 +161,7 @@ impl Reader {
     pub fn update(&mut self, loader: &Loader, w: f32, h: f32, column: f32) {
         let column = column.min(w);
         let double = self.spread != Spread::Single && !self.strip() && w >= h * WIDE;
+        let detail = self.wanted_detail();
         if (self.view, self.column, self.was_double) != ((w, h), column, double) {
             let first = self.view == (1.0, 1.0);
             let before = self.height(self.page);
@@ -169,13 +173,19 @@ impl Reader {
                 self.epoch = loader.next_epoch();
                 self.slots.retain(|_, s| !matches!(s, Slot::Loading));
                 self.stale = self.slots.keys().copied().collect();
-                let offset = self.offset * self.height(self.page) / before;
+                let offset = self.offset;
                 self.rest();
                 if self.strip() {
-                    self.offset = offset;
+                    self.offset = offset * self.height(self.page) / before;
                 }
             }
+        } else if detail != self.detail {
+            // Sharper pages for a closer look; the old ones stay until then.
+            self.epoch = loader.next_epoch();
+            self.slots.retain(|_, s| !matches!(s, Slot::Loading));
+            self.stale = self.slots.keys().copied().collect();
         }
+        self.detail = detail;
         let p = self.page;
         loader.look_at(p);
         if std::mem::replace(&mut self.was_at, p) != p {
@@ -184,7 +194,7 @@ impl Reader {
         }
         let (behind, ahead) = if double { (3, 5) } else { (2, 4) };
         self.slots.retain(|i, _| *i + behind >= p && *i <= p + ahead);
-        let fit = (if self.strip() { column } else { w } as usize, (!self.strip()).then_some(h as usize));
+        let fit = (if self.strip() { column * detail } else { w } as usize, (!self.strip()).then_some(h as usize));
         let near = [p, p + 1, p.wrapping_sub(1), p + 2, p + 3, p.wrapping_sub(2)];
         for i in near.into_iter().take(if double { 6 } else { 5 }) {
             let stale = self.stale.remove(&i);
@@ -220,8 +230,17 @@ impl Reader {
     /// Height of a page in the strip.
     fn height(&self, i: usize) -> f32 {
         match self.slots.get(&i) {
-            Some(Slot::Ready(img)) => (self.column * img.h as f32 / img.w as f32).max(1.0) + self.gap,
-            _ => self.view.1 + self.gap,
+            Some(Slot::Ready(img)) => ((self.column * img.h as f32 / img.w as f32).max(1.0) + self.gap) * self.zoom,
+            _ => (self.view.1 + self.gap) * self.zoom,
+        }
+    }
+
+    /// See `detail`. In few steps, as each decodes the pages again.
+    fn wanted_detail(&self) -> f32 {
+        match self.zoom {
+            z if !self.strip() || z <= 1.05 => 1.0,
+            z if z <= 2.0 => 2.0,
+            _ => MAX_ZOOM,
         }
     }
 
@@ -270,6 +289,11 @@ impl Reader {
     }
 
     fn clamp_pan(&mut self) {
+        if self.strip() {
+            let most = ((self.column * self.zoom - self.view.0) / 2.0).max(0.0);
+            self.pan = (self.pan.0.clamp(-most, most), 0.0);
+            return;
+        }
         let (w, h) = self.spread_size(self.page);
         let mx = ((w * self.zoom - self.view.0) / 2.0).max(0.0);
         let my = ((h * self.zoom - self.view.1) / 2.0).max(0.0);
@@ -278,11 +302,20 @@ impl Reader {
 
     /// Multiplies the zoom, keeping the point under the fingers still.
     pub fn zoom_at(&mut self, factor: f32, x: f32, y: f32) {
-        if self.strip() || self.page >= self.pages.len() {
+        if !self.strip() && self.page >= self.pages.len() {
             return;
         }
         let z = (self.zoom * factor).clamp(1.0, MAX_ZOOM);
         let k = z / self.zoom;
+        if self.strip() {
+            // Everything grows from the top of the first page on the screen.
+            let cx = x - self.view.0 / 2.0;
+            self.pan.0 = cx - (cx - self.pan.0) * k;
+            self.zoom = z;
+            self.clamp_pan();
+            let to = (self.offset + y) * k - y;
+            return self.scroll(to - self.offset);
+        }
         let (cx, cy) = (x - self.view.0 / 2.0, y - self.view.1 / 2.0);
         self.pan = (cx - (cx - self.pan.0) * k, cy - (cy - self.pan.1) * k);
         self.zoom = z;
@@ -296,6 +329,8 @@ impl Reader {
 
     pub fn drag(&mut self, mut dx: f32, dy: f32) {
         if self.strip() {
+            self.pan.0 += dx;
+            self.clamp_pan();
             self.scroll(-dy);
             return;
         }
@@ -449,12 +484,13 @@ impl Reader {
         let n = self.pages.len();
         if self.strip() {
             let (mut y, mut i) = (-self.offset, self.page);
+            let width = self.column * self.zoom;
             while y < h {
                 if i >= n {
                     return Some(Rect::new(0.0, y, w, h));
                 }
                 let ph = self.height(i);
-                self.draw_page(p, i, Rect::new((w - self.column) / 2.0, y, self.column, ph - self.gap), text, ink);
+                self.draw_page(p, i, Rect::new((w - width) / 2.0 + self.pan.0, y, width, ph - self.gap * self.zoom), text, ink);
                 y += ph;
                 i += 1;
             }
@@ -562,6 +598,27 @@ mod tests {
         r.turn(false);
         settle(&mut r);
         assert_eq!(r.page, 2);
+    }
+
+    #[test]
+    fn strips_zoom_around_the_fingers() {
+        let mut r = reader(Mode::Strip, 3);
+        r.drag(0.0, -350.0);
+        // The point 100 px down the window is 150 px into the second page.
+        r.zoom_at(2.0, 100.0, 100.0);
+        assert_eq!((r.page, r.offset, r.zoom, r.pan.0), (1, 200.0, 2.0, -50.0));
+        assert_eq!((r.height(0), r.wanted_detail()), (600.0, 2.0));
+        r.drag(30.0, -10.0);
+        assert_eq!((r.offset, r.pan.0), (210.0, -20.0));
+        r.drag(500.0, 0.0);
+        assert_eq!(r.pan.0, 50.0, "not past the edge");
+        r.zoom_at(0.1, 0.0, 0.0);
+        assert_eq!((r.page, r.offset, r.zoom, r.pan.0), (1, 105.0, 1.0, 0.0));
+        // Out at the very end stays at a page.
+        r.drag(0.0, -9999.0);
+        r.zoom_at(3.0, 50.0, 100.0);
+        r.zoom_at(0.1, 50.0, 100.0);
+        assert!(r.page <= 3 && r.offset >= 0.0);
     }
 
     #[test]

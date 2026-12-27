@@ -1,6 +1,6 @@
 [package]
 name = "rustmanga"
-version = "0.13.1"
+version = "0.13.2"
 description = "A fast native manga reader for Linux, Windows and Android"
 edition = "2021"
 license = "Apache-2.0"
@@ -31,9 +31,15 @@ softbuffer = "0.4"
 sys-locale = "0.3"
 winit = "0.30"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # The clipboard of Wayland; arboard only knows that of X11 there.
 [target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))'.dependencies]
 smithay-clipboard = { version = "=0.7.2", default-features = false, features = ["dlopen"] }
+# Pinching on a touchpad, which winit does not tell of there.
+wayland-client = { version = "0.31", features = ["dlopen", "system"] }
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "0.6", features = ["native-activity"] }
@@ -44,6 +50,11 @@ jni = "0.21"
 # The tests make their own archives.
 rars = { version = "0.13", default-features = false, features = ["write"] }
 sevenz-rust2 = { version = "0.28", default-features = false, features = ["compress"] }
+
+# A compositor of the tests' own.
+[target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))'.dev-dependencies]
+wayland-protocols = { version = "0.32", features = ["server", "unstable"] }
+wayland-server = "0.31"
 
 # Image decoding dominates debug runs, so dependencies are always optimised.
 [profile.dev.package."*"]

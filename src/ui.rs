@@ -438,7 +438,7 @@ fn android_main(android: AndroidApp) {
         android.poll_events(app.next_frame(), |event| {
             if let PollEvent::Main(e) = event {
                 match e {
-                    MainEvent::Pause | MainEvent::Stop => app.save(),
+                    MainEvent::Pause | MainEvent::Stop => app.pause(),
                     MainEvent::InitWindow { .. } => {
                         new_window = true;
                         redraw = true;
