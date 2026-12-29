@@ -9,6 +9,16 @@ src/source/) was taken from the
 extensions of the Keiyoushi project, https://github.com/keiyoushi/extensions-source,
 licensed under the Apache License, Version 2.0.
 
+AVIF images are decoded by rav1d, a port of dav1d
+(https://github.com/memorysafety/rav1d). Copyright 2018-2024, VideoLAN, dav1d
+authors, and Internet Security Research Group; under the BSD 2-Clause License.
+Their files are read by avif-parse (https://github.com/kornelski/avif-parse),
+under the Mozilla Public License 2.0.
+
+PDF files are drawn by hayro (https://github.com/LaurenzV/hayro), licensed under
+the Apache License, Version 2.0. The fonts in it for files that bring none are
+from PDFium, Copyright 2014 The PDFium Authors, under the BSD 3-Clause License.
+
 The icons (assets/icons.bin, made by examples/make_icons.rs) are outlines
 from Google's Material Icons, licensed under the Apache License, Version 2.0.
 The colours follow Mihon's default theme.

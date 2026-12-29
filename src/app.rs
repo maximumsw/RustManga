@@ -7,11 +7,11 @@ use crate::backup::{self, Backup};
 use crate::bitmap::Bitmap;
 use crate::icon::Icon;
 use crate::library::{self, key, Manga, Page, Root};
-use crate::loader::{Done, Download, Job, Loader, THUMB};
+use crate::loader::{Done, Download, Job, Keep, Loader, THUMB};
 use crate::lang::{self, count, fill, message, tr, CHAPTERS, OF_CHAPTERS, OF_SITES, OF_TITLES, SITES, TITLES};
 use crate::paint::*;
 use crate::reader::{Reader, Step};
-use crate::source::{Found, Site, Title};
+use crate::source::{servers::SERVER, Found, Site, Title};
 use crate::stats::Stats;
 use crate::store::{Mode, Progress, Store, BADGE_DOWNLOADED, BADGE_LANGUAGE, BADGE_LOCAL, BADGE_UNREAD, CONTINUE_BUTTON, FILTERS, SORTS, TAB_COUNTS};
 use crate::update;
@@ -102,6 +102,8 @@ enum Cmd {
     CheckEvery,
     /// Downloads new chapters as they are found, or not.
     FetchNew,
+    /// Lists sites for adults, or hides them.
+    Adult,
     Downloads,
     PauseDownloads,
     ClearDownloads,
@@ -118,6 +120,15 @@ enum Cmd {
     /// Adds a site to Browse, or takes it away.
     Install(Site),
     AddRepo,
+    AddServer,
+    /// What can be done with a page of the open chapter.
+    PageMenu(usize),
+    SavePage(usize),
+    SharePage(usize),
+    /// Makes the page the cover of its title.
+    CoverPage(usize),
+    /// Goes back to the title's own cover.
+    OwnCover,
     RemoveRepo(usize),
     /// Fetches the lists of sites again.
     RefreshRepos,
@@ -140,6 +151,12 @@ enum Cmd {
     /// Shows what can be done with one chapter.
     ChapterMenu(usize, usize),
     Bookmark(usize, usize),
+    /// Asks what to take out of the history: something of this chapter's
+    /// title, or all of it.
+    ForgetMenu(Option<(usize, usize)>),
+    ForgetChapter(usize, usize),
+    ForgetTitle(usize),
+    ForgetAll,
     /// Marks every chapter before this one as read.
     ReadBefore(usize, usize),
     /// Deletes a download of this app without asking.
@@ -311,6 +328,8 @@ enum Panel {
     Extensions,
     /// Address of a list of sites being typed.
     Repo(String),
+    /// Asks for the address of a server, and after that for the key to it.
+    Server(Option<String>, String),
     /// The list of settings, and the settings of one kind.
     Settings,
     Section(Section),
@@ -503,6 +522,16 @@ pub enum Action {
     Restart,
     /// Opens a web page in the browser.
     Open(String),
+    /// Hands a picture to another app.
+    Share(PathBuf),
+}
+
+/// What the text of a field is, for the system's keyboard.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Field {
+    Search,
+    Name,
+    Address,
 }
 
 /// Keyboard commands, named after what they usually do.
@@ -600,6 +629,8 @@ pub struct App {
     /// Whether the on-screen keyboard is up, and in which alphabet.
     keyboard: bool,
     cyrillic: bool,
+    /// How much the system's keyboard covers, if that is the one in use.
+    keys: Option<f32>,
     /// What `local` and the store's online titles amount to.
     library: Vec<Manga>,
     local: Vec<Manga>,
@@ -654,6 +685,10 @@ pub struct App {
     /// look under way was started by the app rather than the user.
     next_check: u64,
     quiet: bool,
+    /// The list of sites being read: its address, how much of it, and of how
+    /// much. And whether the user asked for lists.
+    reading_list: Option<(String, usize, usize)>,
+    lists_asked: bool,
     /// The reader's settings are shown over its menu.
     sheet: bool,
     popup: Option<Popup>,
@@ -734,6 +769,7 @@ impl App {
             system: (false, 1),
             search: None,
             keyboard: false,
+            keys: None,
             cyrillic: false,
             library: Vec::new(),
             local: Vec::new(),
@@ -768,6 +804,8 @@ impl App {
             left: 0.0,
             started: false,
             next_check: 0,
+            reading_list: None,
+            lists_asked: false,
             quiet: false,
             sheet: false,
             popup: None,
@@ -822,6 +860,8 @@ impl App {
         if app.store.version != now {
             let kind = if app.store.fresh { News::Welcome } else { News::Update };
             let items = changes(&app.store.version);
+            // This version may read more of the sites in them.
+            app.store.lists_read = 0;
             if !items.is_empty() {
                 app.panel = Some(Panel::News(kind, items));
             }
@@ -830,8 +870,8 @@ impl App {
             app.store.save();
         }
         // Lists of sites not read yet, such as one added by itself.
-        for url in app.store.unread_lists.clone() {
-            app.loader.push(Job::Repo(url));
+        for url in &app.store.unread_lists {
+            app.ask_list(url);
         }
         app
     }
@@ -1025,6 +1065,8 @@ impl App {
                     }
                 }
                 Done::Download(id, file) => self.downloaded(id, file),
+                Done::Reading(url, done, all) => self.reading_list = Some((url, done, all)),
+                Done::Kept(keep, result) => self.page_kept(keep, result),
                 Done::Repo(url, text) => self.list_found(&url, text),
                 Done::Update(asked, found) => self.update_found(asked, found),
                 Done::Updated(result) => self.update_got(result),
@@ -1144,6 +1186,10 @@ impl App {
     /// Looks for new chapters of titles not looked at for long enough.
     fn check_due(&mut self) {
         self.backup_due();
+        if !self.store.repos.is_empty() && unix_now().saturating_sub(self.store.lists_read) > 7 * 86400 {
+            self.lists_asked = false;
+            self.ask_lists();
+        }
         let now = unix_now();
         self.next_check = now + 1800;
         let hours = self.store.check_hours;
@@ -1270,7 +1316,7 @@ impl App {
             let has = [
                 m.online.is_none() || m.chapters.iter().any(|c| c.file.is_some()),
                 self.unread(*i) > 0,
-                m.chapters.iter().any(|c| self.store.progress(&key(&c.path)).time > 0),
+                m.chapters.iter().any(|c| self.store.progress(&key(&c.path)).started()),
                 m.chapters.iter().any(|c| self.store.bookmarked(&key(&c.path))),
                 m.online.is_some(),
             ];
@@ -1482,7 +1528,7 @@ impl App {
                 self.keyboard = false;
                 self.panel = Some(Panel::Categories(None));
             }
-            if let Panel::Repo(_) = panel {
+            if let Panel::Repo(_) | Panel::Server(..) = panel {
                 self.keyboard = false;
                 self.panel = Some(Panel::Extensions);
             }
@@ -1680,6 +1726,40 @@ impl App {
                 let items = vec![(tr("Paste").to_string(), None, Cmd::Paste)];
                 self.popup = Some(Popup { items, at: (x + 80.0 * self.dp, y + 16.0 * self.dp) });
             }
+            Cmd::PageMenu(i) => {
+                let Some(r) = &self.reader else { return };
+                let mut items = vec![(tr("Save the page"), Cmd::SavePage(i))];
+                if !self.desktop {
+                    items.push((tr("Share the page"), Cmd::SharePage(i)));
+                }
+                items.push((tr("Set as cover"), Cmd::CoverPage(i)));
+                if self.loader.chosen_cover(&self.library[r.manga].path).is_some() {
+                    items.push((tr("Bring back the old cover"), Cmd::OwnCover));
+                }
+                let items = items.into_iter().map(|(t, c)| (t.to_string(), None, c)).collect();
+                let (x, y) = self.last_down;
+                self.popup = Some(Popup { items, at: ((x + 120.0 * self.dp).min(self.w - 8.0 * self.dp), y) });
+            }
+            Cmd::SavePage(i) | Cmd::SharePage(i) | Cmd::CoverPage(i) => {
+                let Some(r) = &self.reader else { return };
+                let (manga, Some(page)) = (&self.library[r.manga], r.pages.get(i)) else { return };
+                let name = format!("{} - {} - {:03}", manga.title, manga.chapters[r.chapter].name, i + 1);
+                let keep = match cmd {
+                    Cmd::SavePage(_) => Keep::Save(name),
+                    Cmd::SharePage(_) => Keep::Share(name),
+                    _ => Keep::Cover(manga.path.clone()),
+                };
+                self.loader.push(Job::Keep(page.clone(), keep));
+            }
+            Cmd::OwnCover => {
+                let Some(r) = &self.reader else { return };
+                let path = self.library[r.manga].path.clone();
+                if let Some(file) = self.loader.chosen_cover(&path) {
+                    let _ = std::fs::remove_file(file);
+                    self.renew_cover(&path);
+                    self.say(tr("The old cover is back"));
+                }
+            }
             Cmd::DownloadMenu(m) => {
                 let items = [
                     (tr("Next chapter"), Cmd::DownloadNext(m, 1)),
@@ -1691,6 +1771,21 @@ impl App {
                 ];
                 let items = items.into_iter().map(|(t, c)| (t.to_string(), None, c)).collect();
                 self.popup = Some(Popup { items, at: (self.w - 8.0 * self.dp, self.top + 8.0 * self.dp) });
+            }
+            // Choosing from the menu is the second tap that deleting takes.
+            Cmd::ForgetMenu(None) => self.choice(vec![(tr("Clear the whole history").into(), None, Cmd::ForgetAll)]),
+            Cmd::ForgetMenu(Some((m, c))) => self.choice(vec![
+                (tr("Remove this chapter from the history").into(), None, Cmd::ForgetChapter(m, c)),
+                (tr("Remove the whole title from the history").into(), None, Cmd::ForgetTitle(m)),
+            ]),
+            Cmd::ForgetChapter(..) | Cmd::ForgetTitle(_) | Cmd::ForgetAll => {
+                match cmd {
+                    Cmd::ForgetChapter(m, c) => self.store.forget(Some(&key(&self.library[m].chapters[c].path))),
+                    Cmd::ForgetTitle(m) => self.library[m].chapters.iter().for_each(|c| self.store.forget(Some(&key(&c.path)))),
+                    _ => self.store.forget(None),
+                }
+                self.store.save();
+                self.sort();
             }
             Cmd::DownloadNext(m, n) => {
                 let wanted: Vec<usize> = (0..self.library[m].chapters.len())
@@ -1881,9 +1976,20 @@ impl App {
                 self.open_panel(Panel::Repo(String::new()));
                 self.keyboard = !self.desktop;
             }
+            Cmd::AddServer => {
+                self.open_panel(Panel::Server(None, String::new()));
+                self.keyboard = !self.desktop;
+            }
             Cmd::RemoveRepo(i) => {
                 if i < self.store.repos.len() {
                     let url = self.store.repos.remove(i);
+                    if let Some(home) = url.strip_prefix(SERVER) {
+                        self.store.keep_key(home, None);
+                    }
+                    // Sites that are in another list too stay.
+                    for (repo, text) in self.store.lists().iter().filter(|l| self.store.repos.contains(l.0)) {
+                        crate::source::parse_list(text, repo).unwrap_or_default().into_iter().for_each(|info| { Site::add(info); });
+                    }
                     for site in Site::all().into_iter().filter(|s| s.info().repo == url) {
                         self.store.install(site, false);
                     }
@@ -1893,9 +1999,8 @@ impl App {
                 }
             }
             Cmd::RefreshRepos => {
-                for url in self.store.repos.clone() {
-                    self.loader.push(Job::Repo(url));
-                }
+                self.lists_asked = true;
+                self.ask_lists();
                 self.say(tr("Looking for new sites…"));
             }
             Cmd::PauseDownloads => {
@@ -1925,6 +2030,15 @@ impl App {
                 self.store.check_hours = STEPS[(at + 1) % STEPS.len()];
                 self.store.touch();
                 self.store.save();
+            }
+            Cmd::Adult => {
+                self.store.adult = !self.store.adult;
+                self.store.touch();
+                self.store.save();
+                // Indexes are read without them otherwise.
+                if self.store.adult && !self.store.repos.is_empty() {
+                    self.run(Cmd::RefreshRepos);
+                }
             }
             Cmd::FetchNew => {
                 self.store.fetch_new = !self.store.fetch_new;
@@ -2171,6 +2285,13 @@ impl App {
             self.requests += 1;
             h.running.push((self.requests, site));
             self.loader.push(Job::Search(self.requests, site, h.asked.clone(), false, 1));
+        }
+    }
+
+    /// Reads a title's cover again; the old one is shown until then.
+    fn renew_cover(&mut self, path: &std::path::Path) {
+        if let Some(m) = self.library.iter().find(|m| m.path == path) {
+            self.loader.push(Job::Cover(Box::new(m.clone())));
         }
     }
 
@@ -2460,6 +2581,21 @@ impl App {
         self.store.save();
     }
 
+    fn page_kept(&mut self, keep: Keep, result: Result<PathBuf, String>) {
+        match (keep, result) {
+            (_, Err(e)) => self.say(format!("{}: {}", tr("The page was not saved"), message(&e))),
+            (Keep::Save(_), Ok(file)) => {
+                let dir = file.parent().unwrap_or(&file).display();
+                self.say(fill("Saved to {}", &[&dir]));
+            }
+            (Keep::Share(_), Ok(file)) => self.actions.push(Action::Share(file)),
+            (Keep::Cover(path), Ok(_)) => {
+                self.renew_cover(&path);
+                self.say(tr("This is the cover now"));
+            }
+        }
+    }
+
     fn open_panel(&mut self, panel: Panel) {
         if matches!(self.panel, Some(Panel::Settings | Panel::Section(_))) {
             self.under.extend(self.panel.take().map(|p| (p, self.scroll[4].y)));
@@ -2537,7 +2673,7 @@ impl App {
                     self.store.keep_list(&url, Some(text));
                     self.store.unread_lists.retain(|r| *r != url);
                 }
-                None => self.loader.push(Job::Repo(url)),
+                None => self.ask_list(&url),
             }
         }
         self.store.shelf.revive();
@@ -2602,7 +2738,7 @@ impl App {
             return Some(&mut self.find);
         }
         match (&self.reader, &mut self.panel, self.manga, self.tab) {
-            (None, Some(Panel::Name(_, text) | Panel::Repo(text)), ..) => Some(text),
+            (None, Some(Panel::Name(_, text) | Panel::Repo(text) | Panel::Server(_, text)), ..) => Some(text),
             (None, None, None, Tab::Library) => self.search.as_mut(),
             (None, None, None, Tab::Browse) => match &mut self.browse {
                 Some(b) => Some(&mut b.query),
@@ -2617,12 +2753,41 @@ impl App {
         self.field().is_some()
     }
 
+    /// What the field in use is for and holds, while a keyboard is up.
+    pub fn field_text(&mut self) -> Option<(Field, String)> {
+        let kind = match self.panel {
+            Some(Panel::Name(..)) => Field::Name,
+            Some(Panel::Repo(_) | Panel::Server(..)) => Field::Address,
+            _ => Field::Search,
+        };
+        if !self.keyboard {
+            return None;
+        }
+        self.field().map(|text| (kind, text.clone()))
+    }
+
+    /// The system's keyboard has changed the whole text of the field.
+    pub fn set_field(&mut self, typed: &str) {
+        self.edit(|text| *text = typed.chars().filter(|c| !c.is_control()).collect());
+    }
+
+    /// How much the system's keyboard covers; `None` for the one drawn here.
+    /// Says whether that is new.
+    pub fn set_keys(&mut self, keys: Option<f32>) -> bool {
+        std::mem::replace(&mut self.keys, keys) != keys
+    }
+
+    /// The system's keyboard was put away.
+    pub fn keyboard_gone(&mut self) {
+        self.keyboard = false;
+    }
+
     pub fn text(&mut self, typed: &str) {
         self.edit(|text| text.extend(typed.chars().filter(|c| !c.is_control())));
     }
 
     fn edit(&mut self, change: impl FnOnce(&mut String)) {
-        let most = if matches!(self.panel, Some(Panel::Repo(_))) { 500 } else { 100 };
+        let most = if matches!(self.panel, Some(Panel::Repo(_) | Panel::Server(..))) { 500 } else { 100 };
         let Some(text) = self.field() else { return };
         change(text);
         if text.chars().count() > most {
@@ -2707,14 +2872,47 @@ impl App {
         self.store.repos.push(url.clone());
         self.store.touch();
         self.store.save();
-        self.loader.push(Job::Repo(url));
+        self.lists_asked = true;
+        self.ask_list(&url);
         self.keyboard = false;
         self.open_panel(Panel::Extensions);
         self.say(tr("Looking for new sites…"));
     }
 
+    /// First the address of a server is typed, then the key.
+    fn add_server(&mut self, home: Option<String>, text: String) {
+        let Some(home) = home else {
+            // At home few have a certificate.
+            let home = if text.contains("://") { text } else { format!("http://{text}") };
+            let home = home.trim_end_matches('/').to_string();
+            if crate::web::host(&home).is_empty() || !home.starts_with("http") || home.contains(char::is_whitespace) {
+                return self.say(tr("Type the address of your server"));
+            }
+            self.panel = Some(Panel::Server(Some(home), String::new()));
+            return;
+        };
+        if text.is_empty() {
+            return self.say(tr("Type the key first"));
+        }
+        self.store.keep_key(&home, Some(&text));
+        let url = format!("{SERVER}{home}");
+        if !self.store.repos.contains(&url) {
+            self.store.repos.push(url.clone());
+        }
+        self.store.touch();
+        self.store.save();
+        self.lists_asked = true;
+        self.ask_list(&url);
+        self.keyboard = false;
+        self.open_panel(Panel::Extensions);
+        self.say(tr("Asking the server…"));
+    }
+
     /// A list of sites has arrived.
     fn list_found(&mut self, url: &str, text: Result<String, String>) {
+        self.reading_list.take_if(|r| r.0 == url);
+        // The app looks at them by itself too, and says nothing then.
+        let asked = self.lists_asked || self.store.unread_lists.iter().any(|r| r == url);
         if !self.store.repos.iter().any(|r| r == url) {
             return;
         }
@@ -2722,19 +2920,41 @@ impl App {
             Ok((text, list)) => {
                 let n = list.len();
                 for info in list {
-                    Site::add(info);
+                    let site = Site::add(info);
+                    if asked && url.starts_with(SERVER) {
+                        self.store.install(site, true);
+                        self.store.save();
+                    }
                 }
                 self.store.keep_list(url, Some(&text));
                 self.store.unread_lists.retain(|r| r != url);
                 if self.store.shelf.revive() {
                     self.rebuild();
                 }
-                self.say(fill("In the list: {}", &[&count(n, SITES)]));
+                if asked && url.starts_with(SERVER) {
+                    self.say(tr("The server is added"));
+                } else if asked {
+                    self.say(fill("In the list: {}", &[&count(n, SITES)]));
+                }
             }
+            Err(_) if !asked => {}
             // Most often a mistyped address.
             Err(e) if e == crate::web::GONE => self.say(fill("There is no list at {}", &[&url])),
             Err(e) => self.say(format!("{}: {}", message(&e), crate::web::host(url))),
         }
+    }
+
+    /// Asks for a list of sites.
+    fn ask_list(&self, url: &str) {
+        self.loader.push(Job::Repo(url.to_string(), self.store.lists().remove(url), self.store.adult));
+    }
+
+    fn ask_lists(&mut self) {
+        for url in &self.store.repos {
+            self.ask_list(url);
+        }
+        self.store.lists_read = unix_now();
+        self.store.touch();
     }
 
     fn name_category(&mut self, old: Option<String>) {
@@ -2748,6 +2968,10 @@ impl App {
         if let Some(Panel::Repo(text)) = &self.panel {
             let text = text.trim().to_string();
             return self.add_repo(text);
+        }
+        if let Some(Panel::Server(home, text)) = &self.panel {
+            let (home, text) = (home.clone(), text.trim().to_string());
+            return self.add_server(home, text);
         }
         let naming = match &self.panel {
             Some(Panel::Name(old, text)) => Some((old.clone(), text.clone())),
@@ -3030,7 +3254,18 @@ impl App {
         self.last_down = (x, y);
         if let Some((_, Some(long))) = self.hit(x, y) {
             self.run(long);
+        } else {
+            self.press_page(x, y);
         }
+    }
+
+    /// Offers what can be done with the page at a point, if there is one.
+    fn press_page(&mut self, x: f32, y: f32) -> bool {
+        let page = self.reader.as_ref().filter(|r| !r.menu && self.popup.is_none()).and_then(|r| r.page_at(x, y));
+        if let Some(i) = page {
+            self.run(Cmd::PageMenu(i));
+        }
+        page.is_some()
     }
 
     /// Mouse wheel or touchpad; `dy` is positive towards the top.
@@ -3242,7 +3477,12 @@ impl App {
     }
 
     fn keyboard_top(&self) -> f32 {
-        self.h - self.bottom - (5.0 * 46.0 + 8.0) * self.dp
+        self.h - self.keys.unwrap_or(self.bottom + (5.0 * 46.0 + 8.0) * self.dp)
+    }
+
+    /// How much of a list that ends at `end` is under the keyboard.
+    fn covered(&self, end: f32) -> f32 {
+        if self.keyboard { (end - self.keyboard_top()).max(0.0) } else { 0.0 }
     }
 
     pub fn key(&mut self, key: Key) {
@@ -3336,6 +3576,8 @@ impl App {
             if let Some((_, Some(long))) = self.hit(self.start.0, self.start.1) {
                 self.gesture = Gesture::None;
                 self.run(long);
+            } else if self.press_page(self.start.0, self.start.1) {
+                self.gesture = Gesture::None;
             }
         }
         if self.pad.state == PadState::Fingers && now - self.pad.last > 1.0 {
@@ -3405,6 +3647,7 @@ impl App {
                     Panel::Statistics => (0, 40),
                     Panel::Extensions => (0, 6),
                     Panel::Repo(_) => (1, 7),
+                    Panel::Server(home, _) => (1, 41 + home.is_some() as usize),
                     Panel::Settings => (0, 8),
                     Panel::News(..) => (0, 9),
                     Panel::Section(section) => (0, 10 + *section as usize),
@@ -3544,7 +3787,7 @@ impl App {
                 self.draw_library_sheet(&mut p, page);
             }
         }
-        if self.keyboard && self.typing() {
+        if self.keyboard && self.keys.is_none() && self.typing() {
             self.draw_keyboard(&mut p);
         }
         if let Some(popup) = self.popup.take() {
@@ -3576,7 +3819,11 @@ impl App {
             let width = (widest + 40.0 * dp).min(self.w * 0.9);
             let line = 20.0 * dp;
             let height = 44.0 * dp + (lines.len().max(1) - 1) as f32 * line;
-            let y = self.h - self.bottom - 106.0 * dp - height;
+            let mut y = self.h - self.bottom - 106.0 * dp - height;
+            if self.keyboard && self.keys.is_some() {
+                // Nothing can be drawn over the system's keyboard.
+                y = y.min(self.keyboard_top() - 16.0 * dp - height);
+            }
             let r = Rect::new(self.left + (self.w - self.left - width) / 2.0, y, width, height);
             let alpha = match &self.message {
                 Some(m) if self.store.motion && self.opening.is_none() => {
@@ -3728,8 +3975,7 @@ impl App {
         p.fill(Rect::new(end + 1.0 * dp, r.y + 11.0 * dp, (2.0 * dp).max(1.0), 22.0 * dp), ink::primary());
     }
 
-    /// Android gives native apps no way to receive text from its keyboards
-    /// except plain Latin, so phones get a small one drawn here.
+    /// For phones whose own keyboard does not come up.
     fn draw_keyboard(&mut self, p: &mut Painter) {
         let dp = self.dp;
         let row = 46.0 * dp;
@@ -3737,7 +3983,7 @@ impl App {
         let back = Rect::new(0.0, top, self.w, self.h - top);
         p.fill(back, ink::bar());
         self.hits.push((back, Cmd::Nothing, None));
-        let letters = if matches!(self.panel, Some(Panel::Repo(_))) {
+        let letters = if matches!(self.panel, Some(Panel::Repo(_) | Panel::Server(..))) {
             ["1234567890", "qwertyuiop", "asdfghjkl:", "zxcvbnm-./"]
         } else if self.cyrillic {
             ["1234567890", "йцукенгшщзхї", "фівапролджє'", "ґячсмитьбю-"]
@@ -3839,13 +4085,29 @@ impl App {
             }
             Panel::Repo(text) => {
                 self.text_bar(p, text, tr("Address of a list of sites"), Icon::Public);
-                let lines = [tr("A list of sites is a JSON file, for example"), tr("on GitHub. The sites in it are read by this"), tr("app itself: no code is downloaded.")];
+                let lines = [tr("A list of sites, or an index of extensions"), tr("for Mihon. The sites in it are read by this"), tr("app itself: no code is downloaded.")];
                 for (i, line) in lines.iter().enumerate() {
                     p.text(line, 14.0 * dp, self.left + 24.0 * dp, top + 36.0 * dp + i as f32 * 22.0 * dp, ink::dim());
                 }
                 if !self.keyboard {
                     let r = Rect::new(self.w / 2.0 - 70.0 * dp, top + 108.0 * dp, 140.0 * dp, 44.0 * dp);
                     self.button(p, r, tr("Add"), ink::primary(), ink::on_primary(), Cmd::Enter);
+                }
+                return;
+            }
+            Panel::Server(home, text) => {
+                let (hint, lines) = match home {
+                    None => (tr("Address of the server"), [tr("Your own Komga or Kavita, for example"), "http://192.168.1.10:25600", ""]),
+                    Some(_) => (tr("Key"), [tr("Make a key in the settings of your account"), tr("on the server. For an older Komga, type"), tr("your e-mail and password as name:password")]),
+                };
+                self.text_bar(p, text, hint, Icon::Public);
+                for (i, line) in lines.iter().enumerate() {
+                    p.text(line, 14.0 * dp, self.left + 24.0 * dp, top + 36.0 * dp + i as f32 * 22.0 * dp, ink::dim());
+                }
+                if !self.keyboard {
+                    let r = Rect::new(self.w / 2.0 - 70.0 * dp, top + 108.0 * dp, 140.0 * dp, 44.0 * dp);
+                    let label = if home.is_some() { tr("Add") } else { tr("Next") };
+                    self.button(p, r, label, ink::primary(), ink::on_primary(), Cmd::Enter);
                 }
                 return;
             }
@@ -4336,7 +4598,7 @@ impl App {
                     (Icon::Folder, tr("Folders").into(), folders, None, folder),
                     (Icon::Label, tr("Categories").into(), categories, None, Cmd::Categories),
                     (Icon::Update, tr("Look for new chapters").into(), every, None, Cmd::CheckEvery),
-                    (Icon::Storage, tr("Unsupported files").into(), fill("{} skipped (PDF, MOBI, AVIF)", &[&self.skipped]), None, Cmd::Nothing),
+                    (Icon::Storage, tr("Unsupported files").into(), fill("{} skipped (MOBI, AZW3, DJVU)", &[&self.skipped]), None, Cmd::Nothing),
                 ]
             }
             Section::Reader => {
@@ -4368,7 +4630,10 @@ impl App {
                 let known = Site::all();
                 let added = known.iter().filter(|site| s.installed(**site)).count();
                 let count = fill("{} of {} added to Browse", &[&added, &known.len()]);
-                vec![(Icon::Public, tr("Sites and lists of sites").into(), count, None, Cmd::Extensions)]
+                vec![
+                    (Icon::Public, tr("Sites and lists of sites").into(), count, None, Cmd::Extensions),
+                    (Icon::Hidden, tr("Sites for adults (18+)").into(), tr("Listed with the others").into(), Some(s.adult), Cmd::Adult),
+                ]
             }
             Section::Backup => {
                 let every = match s.backup_hours {
@@ -4496,9 +4761,9 @@ impl App {
         let ch = cover_h + if shelving.display == 1 { 42.0 * dp } else { 0.0 };
         let row = ch + gap;
         let rows = self.order.len().div_ceil(cols) as f32;
-        let s = &mut self.scroll[0];
         // The keyboard covers the end of the list, so it may scroll further.
-        let covered = if self.keyboard { 180.0 * dp } else { 0.0 };
+        let covered = self.covered(end);
+        let s = &mut self.scroll[0];
         s.max = (rows * row + gap + covered - (end - top)).max(0.0);
         s.by(0.0);
         let scroll = s.y;
@@ -4520,7 +4785,7 @@ impl App {
             }
             let r = Rect::new(x, y, cw, ch);
             let manga = &self.library[m];
-            let started = manga.chapters.iter().any(|c| self.store.progress(&key(&c.path)).time > 0);
+            let started = manga.chapters.iter().any(|c| self.store.progress(&key(&c.path)).started());
             let mut badges = Vec::new();
             if let Some(o) = &manga.online {
                 let saved = manga.chapters.iter().filter(|c| c.file.is_some()).count();
@@ -4921,7 +5186,7 @@ impl App {
 
         // Mihon's floating button.
         if !manga.chapters.is_empty() {
-            let started = manga.chapters.iter().any(|c| self.store.progress(&key(&c.path)).time > 0);
+            let started = manga.chapters.iter().any(|c| self.store.progress(&key(&c.path)).started());
             let label = match (unread, started) {
                 (0, _) => tr("Read again"),
                 (_, true) => tr("Resume"),
@@ -5184,6 +5449,7 @@ impl App {
         let (row, head) = (64.0 * dp, 44.0 * dp);
         // Sites of lists the user took away stay known until the app closes.
         let shown = Site::all().into_iter().filter(|s| s.info().repo.is_empty() || self.store.repos.contains(&s.info().repo));
+        let shown = shown.filter(|s| !s.info().adult || self.store.adult || self.store.installed(*s));
         let mut lines: Vec<(Option<&str>, Option<Site>)> = Vec::new();
         let shown: Vec<Site> = shown.filter(|s| self.looked_for(*s)).collect();
         for site in by_language(shown.into_iter()) {
@@ -5203,8 +5469,8 @@ impl App {
                 p.text(line, 14.0 * dp, l + 16.0 * dp, self.h - self.bottom - 60.0 * dp + i as f32 * 22.0 * dp, ink::dim());
             }
         }
-        let height: f32 = lines.iter().map(|l| if l.0.is_some() { head } else { row }).sum::<f32>() + (repos.len() + 1) as f32 * row;
-        let covered = if self.keyboard { self.h - self.bottom - self.keyboard_top() } else { 0.0 };
+        let height: f32 = lines.iter().map(|l| if l.0.is_some() { head } else { row }).sum::<f32>() + (repos.len() + 2) as f32 * row;
+        let covered = self.covered(self.h - self.bottom);
         let s = &mut self.scroll[4];
         s.max = (height + 16.0 * dp + covered - (self.h - self.bottom - top)).max(0.0);
         s.by(0.0);
@@ -5234,7 +5500,8 @@ impl App {
                     "" => fill("from {}", &[&from]),
                     engine => fill("{} site, from {}", &[&engine, &from]),
                 };
-                let detail = p.fonts.fit(&format!("{}  ·  {kind}", crate::web::host(&site.info().home)), 13.0 * dp, room);
+                let adult = if site.info().adult { "18+  ·  " } else { "" };
+                let detail = p.fonts.fit(&format!("{adult}{}  ·  {kind}", crate::web::host(&site.info().home)), 13.0 * dp, room);
                 p.text(&detail, 13.0 * dp, x, y + 48.0 * dp, ink::dim());
                 self.hits.push((Rect::new(l, y, self.w - l, row), Cmd::Install(site), None));
                 let r = Rect::new(self.w - 16.0 * dp - bw, y + 14.0 * dp, bw, 36.0 * dp);
@@ -5253,7 +5520,11 @@ impl App {
         }
         for (i, url) in repos.iter().enumerate() {
             let known = Site::all().iter().filter(|s| s.info().repo == *url).count();
-            let detail = format!("{}  ·  {}", crate::web::host(url), count(known, SITES));
+            let detail = match &self.reading_list {
+                Some((r, done, all)) if r == url => fill("Reading: {} of {}", &[done, all]),
+                _ => format!("{}  ·  {}", crate::web::host(url), count(known, SITES)),
+            };
+            let url = url.strip_prefix(SERVER).unwrap_or(url);
             self.row(p, y, row, Lead::Icon(Icon::Public), url, &detail, ink::text(), self.w - 56.0 * dp);
             self.hits.push((Rect::new(l, y, self.w - l, row), Cmd::Nothing, None));
             self.icon_button(p, self.w - 32.0 * dp, y + row / 2.0, Icon::Delete, ink::dim(), Cmd::RemoveRepo(i));
@@ -5261,6 +5532,9 @@ impl App {
         }
         self.row(p, y, row, Lead::Icon(Icon::Add), tr("Add a list"), tr("By its address"), ink::primary(), self.w - 16.0 * dp);
         self.hits.push((Rect::new(l, y, self.w - l, row), Cmd::AddRepo, None));
+        y += row;
+        self.row(p, y, row, Lead::Icon(Icon::Add), tr("Add a server"), tr("Your own Komga or Kavita"), ink::primary(), self.w - 16.0 * dp);
+        self.hits.push((Rect::new(l, y, self.w - l, row), Cmd::AddServer, None));
         self.scroll_bar(p, 4, Rect::new(l, top, self.w - l, self.h - self.bottom - top));
         self.bar(p, tr("Sites"), true);
         self.find_bar(p, top - FIND * dp);
@@ -5285,8 +5559,9 @@ impl App {
         }
         items.sort_by(|a, b| b.cmp(a));
         items.truncate(100);
-        if items.is_empty() {
-            self.empty(p, &[tr("Nothing read yet.")]);
+        let some = !items.is_empty();
+        if !some {
+            self.empty(p, &[tr("The history is empty.")]);
         }
         // Rows grouped under the time they were read.
         let now = unix_now();
@@ -5324,7 +5599,7 @@ impl App {
             }
             let manga = &self.library[m];
             self.cover(p, &manga.path, Rect::new(l + 16.0 * dp, y + 8.0 * dp, 54.0 * dp, 80.0 * dp), 6.0 * dp);
-            let (x, width) = (l + 86.0 * dp, self.w - l - 150.0 * dp);
+            let (x, width) = (l + 86.0 * dp, self.w - l - 190.0 * dp);
             p.fonts.bold = true;
             let lines = p.fonts.wrap(&manga.title, 15.0 * dp, width, 2);
             p.fonts.bold = false;
@@ -5345,10 +5620,14 @@ impl App {
             let detail = p.fonts.fit(&detail, 13.0 * dp, width);
             p.text(&detail, 13.0 * dp, x, ty + 2.0 * dp, ink::dim());
             self.hits.push((Rect::new(l, y, self.w - l, row), Cmd::Open(m), Some(Cmd::Read(m, c))));
-            self.icon_button(p, self.w - 36.0 * dp, y + row / 2.0, Icon::Play, ink::dim(), Cmd::Read(m, c));
+            self.icon_button(p, self.w - 76.0 * dp, y + row / 2.0, Icon::Play, ink::dim(), Cmd::Read(m, c));
+            self.icon_button(p, self.w - 32.0 * dp, y + row / 2.0, Icon::Delete, ink::dim(), Cmd::ForgetMenu(Some((m, c))));
         }
         self.scroll_bar(p, 1, Rect::new(l, top, self.w - l, end - top));
         self.bar(p, tr("History"), false);
+        if some {
+            self.icon_button(p, self.w - 32.0 * dp, self.top + 32.0 * dp, Icon::Delete, ink::text(), Cmd::ForgetMenu(None));
+        }
     }
 
     /// What every site has found: for each its name and a row of covers.
@@ -5358,7 +5637,7 @@ impl App {
         let (cols, gap, cw, ch) = self.grid();
         let (state, head) = (40.0 * dp, 52.0 * dp);
         let row = head + ch + gap;
-        let covered = if self.keyboard { 180.0 * dp } else { 0.0 };
+        let covered = self.covered(end);
         let s = &mut self.scroll[10];
         s.max = (state + h.found.len() as f32 * row + 8.0 * dp + covered - (end - top)).max(0.0);
         s.by(0.0);
@@ -5437,7 +5716,7 @@ impl App {
                 lines.push((None, Some(site)));
             }
             let height: f32 = lines.iter().map(|l| if l.0.is_some() { head } else { row }).sum::<f32>() + if some { row } else { 0.0 };
-            let covered = if self.keyboard { end - self.keyboard_top() } else { 0.0 };
+            let covered = self.covered(end);
             let s = &mut self.scroll[5];
             s.max = (height + 8.0 * dp + covered - (end - top)).max(0.0);
             s.by(0.0);
@@ -5492,7 +5771,7 @@ impl App {
         let bar = top;
         let top = top + if chips { 48.0 * dp } else { 0.0 };
         let list = b.titles.len().div_ceil(cols) as f32 * row + gap;
-        let covered = if self.keyboard { 180.0 * dp } else { 0.0 };
+        let covered = self.covered(end);
         let s = &mut self.scroll[5];
         s.max = (list + 70.0 * dp + covered - (end - top)).max(0.0);
         s.by(0.0);

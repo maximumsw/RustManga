@@ -1,6 +1,6 @@
 //! Runs the real app logic, without Android, on a generated library.
 
-use rustmanga::app::{Action, App, Key, Phase, Tab, Touch};
+use rustmanga::app::{Action, App, Field, Key, Phase, Tab, Touch};
 use rustmanga::backup::{self, Backup};
 use rustmanga::bitmap::{rgb, Bitmap};
 use rustmanga::library::{self, Root};
@@ -53,7 +53,7 @@ fn fixture(tag: &str) -> Temp {
     fs::create_dir_all(&ch).unwrap();
     fs::write(ch.join("001.jpg"), jpeg(300, 2000, 40)).unwrap();
     fs::write(ch.join("002.jpg"), b"not an image").unwrap();
-    fs::write(base.join("local/Бета/old.pdf"), b"x").unwrap();
+    fs::write(base.join("local/Бета/old.mobi"), b"x").unwrap();
     // Must be ignored: video folders, unfinished downloads, unrelated folders.
     fs::create_dir_all(base.join("downloads/Anime/Show/Episode 1")).unwrap();
     fs::write(base.join("downloads/Anime/Show/Episode 1/a.mkv"), b"x").unwrap();
@@ -117,6 +117,10 @@ impl Web for FakeWeb {
             "https://lists.example/old.json" => {
                 r#"{"sites":[{"name":"Старий","lang":"en","url":"https://old.example","engine":"madara"}]}"#.into()
             }
+            // A Komga with one series.
+            p if p.starts_with("http://nas:25600/api/v1/series?") => {
+                r#"{"content":[{"id":"S1","name":"Ґамма","metadata":{"title":"Ґамма"}}],"last":true}"#.into()
+            }
             "https://madara.example/wp-admin/admin-ajax.php" => {
                 r#"<div class="page-item-detail"><div class="post-title"><a href="https://madara.example/manga/a/">Альфа</a></div><img data-src="https://madara.example/a-175x238.jpg"></div>"#.into()
             }
@@ -166,7 +170,8 @@ impl Driver {
         let zenko = zenko();
         let mut store = Store::load(Some(private.join("state.tsv")));
         store.install(zenko, true);
-        let loader = Loader::new(Places::new(Some(&private), Some(t.0.join("own"))), web, || ());
+        let places = Places { pictures: Some(t.0.join("Pictures/RustManga")), ..Places::new(Some(&private), Some(t.0.join("own"))) };
+        let loader = Loader::new(places, web, || ());
         let mut app = App::new(Some(Root::Storage(t.0.clone())), store, loader, true);
         app.set_view(W, H, 1.5, 36.0, 18.0);
         let mut d = Driver { app, t: 1.0 };
@@ -1605,4 +1610,209 @@ fn reading_is_counted() {
     d.press("Open(0)");
     d.app.render();
     assert!(d.app.targets().iter().any(|t| t.0 == "Resume(0)"), "a title opens from there");
+}
+
+/// Two pages, the second twice as wide as high, with a red square on each.
+fn pdf() -> Vec<u8> {
+    let page = |w: u32| format!("<</Type/Page/Parent 2 0 R/MediaBox[0 0 {w} 300]/Contents 5 0 R/Resources<<>>>>");
+    let draw = "1 0 0 rg 0 0 100 100 re f";
+    let objects = [
+        "<</Type/Catalog/Pages 2 0 R>>".to_string(),
+        "<</Type/Pages/Count 2/Kids[3 0 R 4 0 R]>>".into(),
+        page(200),
+        page(600),
+        format!("<</Length {}>>stream\n{draw}\nendstream", draw.len()),
+    ];
+    let mut out = "%PDF-1.4\n".to_string();
+    let mut places = String::new();
+    for (i, o) in objects.iter().enumerate() {
+        places += &format!("{:010} 00000 n \n", out.len());
+        out += &format!("{} 0 obj{o}endobj\n", i + 1);
+    }
+    let start = out.len();
+    out += &format!("xref\n0 6\n0000000000 65535 f \n{places}trailer<</Root 1 0 R/Size 6>>startxref\n{start}\n%%EOF");
+    out.into_bytes()
+}
+
+#[test]
+fn pdf_and_avif() {
+    let t = fixture("formats");
+    let title = t.0.join("MANGA/local/Дельта");
+    fs::create_dir_all(title.join("Chapter 2")).unwrap();
+    fs::write(title.join("Chapter 1.pdf"), pdf()).unwrap();
+    fs::write(title.join("Chapter 2/1.avif"), include_bytes!("page.avif")).unwrap();
+    let scan = library::scan(&Root::Storage(t.0.clone()));
+    let delta = scan.manga.iter().find(|m| m.title == "Дельта").unwrap();
+    assert_eq!(delta.chapters.len(), 2);
+    let pages = library::pages(&delta.chapters[0].path).unwrap();
+    let draw = |i: usize| pages[i].decode(&|| false).unwrap();
+    assert_eq!((pages.len(), draw(0).w, draw(0).h, draw(1).w, draw(1).h), (2, 1800, 2700, 1800, 900));
+    let first = draw(0);
+    assert_eq!((first.px[0], first.px[2699 * 1800]), (rgb(255, 255, 255), rgb(255, 0, 0)));
+    // As a file of its own, to be saved or shared.
+    let png = Bitmap::decode(&pages[0].read(&|| false).unwrap()).unwrap();
+    assert_eq!((png.w, png.px == first.px), (1800, true));
+    let pages = library::pages(&delta.chapters[1].path).unwrap();
+    assert_eq!(pages[0].decode(&|| false).unwrap().w, 16);
+    // A damaged file only says so.
+    fs::write(title.join("Chapter 3.pdf"), b"%PDF-1.4 nothing").unwrap();
+    assert!(library::pages(&title.join("Chapter 3.pdf")).map_or(true, |p| p.is_empty()));
+}
+
+#[test]
+fn pages_are_saved_shared_and_made_covers() {
+    let t = fixture("page");
+    let mut d = Driver::new(&t);
+    d.press("Open(0)");
+    d.press("Resume(0)");
+    d.app.actions.clear();
+    // Holding a finger on the page asks what to do with it.
+    d.app.touch(Touch::Down, 0, 270.0, 600.0, d.t);
+    for _ in 0..60 {
+        d.t += 0.016;
+        d.app.tick(d.t);
+    }
+    d.app.touch(Touch::Up, 0, 270.0, 600.0, d.t);
+    d.settle();
+    // The picture is written in the background, which the app does not wait for.
+    let choose = |d: &mut Driver, cmd: &str, done: &dyn Fn(&App) -> bool| {
+        d.app.render();
+        let (_, x, y) = d.app.targets().into_iter().find(|t| t.0 == cmd).expect(cmd);
+        d.app.touch(Touch::Down, 0, x, y, d.t);
+        d.app.touch(Touch::Up, 0, x, y, d.t);
+        let until = Instant::now() + Duration::from_secs(20);
+        while !done(&d.app) {
+            assert!(Instant::now() < until, "{cmd} took too long");
+            std::thread::sleep(Duration::from_millis(5));
+            d.app.receive();
+        }
+    };
+    let saved = t.0.join("Pictures/RustManga/Alpha - Group_Chapter 1 - 001.jpg");
+    choose(&mut d, "SavePage(0)", &|_| fs::metadata(&saved).is_ok_and(|m| m.len() == jpeg(300, 450, 0).len() as u64));
+    assert_eq!(fs::read(&saved).unwrap(), jpeg(300, 450, 0));
+    // So does the right mouse button.
+    let menu = |d: &mut Driver| {
+        d.app.secondary(270.0, 600.0);
+        d.app.render();
+    };
+    menu(&mut d);
+    choose(&mut d, "SharePage(0)", &|a| a.actions.iter().any(|a| matches!(a, Action::Share(f) if f.exists())));
+    let chosen = || fs::read_dir(t.0.join("private/chosen-covers")).map_or(0, |d| d.count());
+    menu(&mut d);
+    assert!(!d.app.targets().iter().any(|t| t.0 == "OwnCover"), "nothing to bring back yet");
+    choose(&mut d, "CoverPage(0)", &|_| chosen() == 1);
+    menu(&mut d);
+    choose(&mut d, "OwnCover", &|_| chosen() == 0);
+    assert!(d.app.back() && d.app.back());
+    d.settle();
+}
+
+#[test]
+fn a_server_of_the_readers_own() {
+    let t = fixture("server");
+    let mut d = Driver::new(&t);
+    d.press("Tab(Browse)");
+    d.press("Extensions");
+    d.press("AddServer");
+    d.app.text("nas:25600/");
+    d.press("Enter");
+    d.press("Enter");
+    assert!(!d.state(&t).contains("nas"), "a key is needed");
+    d.app.text("SeCret");
+    d.press("Enter");
+    d.settle();
+    assert!(d.state(&t).contains("repo\tserver+http://nas:25600\n"));
+    assert!(!d.state(&t).contains("SeCret") && fs::read_to_string(t.0.join("private/keys.json")).unwrap().contains("SeCret"));
+    assert!(d.app.back());
+    d.settle();
+    // It is in use at once.
+    d.press("Site(Komga)");
+    d.settle();
+    d.app.render();
+    assert!(d.app.targets().iter().any(|t| t.0 == "Result(0)"));
+    assert!(d.app.back());
+    d.settle();
+    d.press("Extensions");
+    d.app.key(Key::End);
+    d.press("RemoveRepo(0)");
+    assert!(!fs::read_to_string(t.0.join("private/keys.json")).unwrap_or_default().contains("SeCret"));
+}
+
+#[test]
+fn the_keyboard_of_the_system() {
+    let t = fixture("keys");
+    let mut d = Driver::new(&t);
+    d.app.key(Key::Search);
+    assert_eq!(d.app.field_text(), Some((Field::Search, String::new())));
+    let drawn = |d: &mut Driver| {
+        d.app.render();
+        d.app.targets().iter().any(|t| t.0.starts_with("Type("))
+    };
+    assert!(drawn(&mut d), "without one, the app has its own");
+    assert!(d.app.set_keys(Some(500.0)) && !drawn(&mut d));
+    d.app.set_field("Бета\n");
+    assert_eq!(d.app.field_text(), Some((Field::Search, "Бета".into())));
+    d.app.render();
+    assert_eq!(d.app.targets().iter().filter(|t| t.0.starts_with("Open(")).count(), 1);
+    // Put away, the text stays.
+    d.app.keyboard_gone();
+    assert!(d.app.field_text().is_none() && d.app.typing());
+}
+
+#[test]
+fn history_can_be_cleared() {
+    let t = fixture("history");
+    let mut d = Driver::new(&t);
+    // Two chapters of one title and one of another; the first with a page turned.
+    d.press("Open(0)");
+    for (i, row) in [2, 1].into_iter().enumerate() {
+        d.read_row(row);
+        assert!(d.app.is_reading());
+        if i == 0 {
+            d.tap(20.0, 600.0);
+        } else {
+            d.app.key(Key::End);
+            d.settle();
+        }
+        assert!(d.app.back());
+        d.settle();
+    }
+    assert!(d.app.back());
+    d.settle();
+    d.press("Open(1)");
+    d.press("Resume(1)");
+    assert!(d.app.back() && d.app.back());
+    d.settle();
+    d.press("Tab(History)");
+    let rows = |d: &mut Driver| {
+        d.app.render();
+        d.app.targets().iter().filter(|t| t.0.starts_with("ForgetMenu(Some")).count()
+    };
+    assert_eq!(rows(&mut d), 3);
+    d.press_like(|c| c.starts_with("ForgetMenu(Some((0"));
+    assert_eq!(rows(&mut d), 3, "it asks first");
+    d.press_like(|c| c.starts_with("ForgetChapter(0"));
+    assert_eq!(rows(&mut d), 2);
+    let titles = |d: &mut Driver| {
+        let state = d.state(&t);
+        let file = t.0.join("copy.tsv");
+        fs::write(&file, state).unwrap();
+        let library = library::scan(&Root::Storage(t.0.clone())).manga;
+        let stats = rustmanga::stats::Stats::new(&Store::load(Some(file)), &library, 2_000_000_000);
+        (stats.top.iter().map(|t| t.title.clone()).collect::<Vec<_>>(), stats.chapters, stats.pages)
+    };
+    // The most read titles are those of the history, but nothing is uncounted.
+    let (top, chapters, pages) = titles(&mut d);
+    assert!(top.contains(&"Alpha".to_string()), "{top:?}");
+    d.press_like(|c| c.starts_with("ForgetMenu(Some((0"));
+    d.press("ForgetTitle(0)");
+    assert_eq!(rows(&mut d), 1);
+    let after = titles(&mut d);
+    assert!(!after.0.contains(&"Alpha".to_string()));
+    assert_eq!((after.1, after.2), (chapters, pages));
+    assert!(d.state(&t).contains("ch\t1\t12\t0\t0\t"), "the page stays: {}", d.state(&t));
+    d.press("ForgetMenu(None)");
+    d.press("ForgetAll");
+    assert_eq!(rows(&mut d), 0);
+    assert!(!d.app.targets().iter().any(|t| t.0 == "ForgetMenu(None)"), "nothing is left to clear");
 }

@@ -1,5 +1,21 @@
 # Changes
 
+## 0.15.0
+
+- An index of extensions for Mihon can be added as a list of sites. The app
+  shows the sites from it that it can read by itself, and runs no extensions
+- Your own Komga or Kavita server: Browse, "Add sites", "Add a server"
+- A long press or a right click on a page saves it as a picture, shares it on
+  Android, or makes it the title's cover
+- Chapters, titles or everything can be removed from the history. What was
+  read stays marked as read and in the numbers of Statistics, but a title no
+  longer in the history is not among the most read ones either
+- PDF files as chapters, and images in AVIF
+- Android: the phone's own keyboard is used for typing
+- Many more sites can be read, among them those made with MangaBox, Guya,
+  FoolSlide and MMRCMS
+- Sites for adults (18+) are hidden until turned on in Settings, Browse
+
 ## 0.14.0
 
 - "Search all sites" in Browse looks for a title on every added site at once

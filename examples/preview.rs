@@ -104,6 +104,10 @@ fn main() {
     s.tap(60.0, h / 2.0);
     s.tap(60.0, h / 2.0);
     s.shot("3page.png");
+    s.app.secondary(w / 2.0, h * 0.7);
+    s.settle();
+    s.shot("3actions.png");
+    s.press("ClosePopup");
     s.tap(w / 2.0, h / 2.0);
     s.shot("4menu.png");
     s.press("ReaderSettings");
@@ -131,6 +135,20 @@ fn main() {
     s.shot("6browse.png");
     s.press("Extensions");
     s.shot("6sites.png");
+    s.press("AddServer");
+    s.shot("6server.png");
+    s.app.text("192.168.1.10:25600");
+    // With the system's keyboard, of which there is no picture here.
+    s.app.set_keys(Some(900.0));
+    s.app.key(Key::Enter);
+    s.settle();
+    s.shot("6key.png");
+    s.app.keyboard_gone();
+    s.settle();
+    s.shot("6key2.png");
+    s.app.set_keys(None);
+    s.app.back();
+    s.settle();
     s.press("AddRepo");
     s.shot("6list.png");
     s.app.secondary(W as f32 / 2.0, 140.0);

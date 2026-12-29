@@ -10,8 +10,8 @@ and is being extended in stages; it is not a full port.
 ## Features
 
 - Finds existing Mihon storage folders (`local/` and `downloads/<source>/`)
-- Chapters as image folders, CBZ/ZIP, CBR/RAR, CB7/7Z, CBT/TAR or EPUB;
-  JPEG, PNG, WebP, GIF and BMP pages
+- Chapters as image folders, CBZ/ZIP, CBR/RAR, CB7/7Z, CBT/TAR, EPUB or PDF;
+  JPEG, PNG, WebP, AVIF, GIF and BMP pages
 - Right-to-left, left-to-right and long strip reading; zoom by
   pinching on the screen or a touchpad, or with Ctrl and the wheel
 - Light, dark and black (AMOLED) themes, or as the system; English and
@@ -28,14 +28,18 @@ and is being extended in stages; it is not a full port.
   (`.tachibk`); both kinds can be restored. One is made by itself every week
 - Search of every added site at once, and moving a title to another site with
   its progress, bookmarks, categories and time spent
+- Your own Komga or Kavita server as one more site
+- A menu on each page (long press or right click): save it as a picture, share
+  it on Android, or make it the title's cover
 - Auto-scroll, and incognito reading that leaves no progress, history or
   statistics
-- Progress, history and read marks, stored only in the app's private folder
+- Progress, history and read marks, stored only in the app's private folder;
+  chapters, titles or everything can be taken out of the history
 - Reads, searches and downloads from online sites. No site comes with the
   app: sites come from lists of sites, which are not part of this project and
-  are added by their address. Sites made with the WordPress themes Madara and
-  MangaThemesia, or by Iken, Keyoapp, ZeistManga, PizzaReader and a few more,
-  need only a line in such a list
+  are added by their address. A list can also be an index of extensions for
+  Mihon: the app takes the names and addresses from it, runs none of the
+  extensions, and shows the sites it can read by itself
 - An Updates tab with the new chapters of the library, which the app looks
   for by itself (every 24 hours unless changed in Settings), and can download
   as soon as they are found
@@ -54,8 +58,8 @@ and is being extended in stages; it is not a full port.
 - Opens your manga files for reading only. The app writes only to its own
   folders, and only deletes its own downloads
 
-Not supported: Mihon extensions, sites on other engines, trackers,
-PDF and AVIF files, and archives with a password or split into parts. Of an
+Not supported: running Mihon extensions, sites on other engines, trackers,
+MOBI and DjVu files, and archives with a password or split into parts. Of an
 EPUB, only the images are shown.
 
 ## Folder layout
@@ -121,7 +125,16 @@ list no chapters for titles that have an official publisher.
 Below the sites, "Add a list" takes the address of a list of sites, such as a
 file on GitHub. The app reads it, shows its sites with the others and fetches it
 again on Refresh. No list comes with the app. The address can be pasted: a
-long press on the field, or its paste button. A list is a JSON file like this:
+long press on the field, or its paste button.
+
+The address may be that of an index of extensions for Mihon (`index.pb`,
+`index.min.json` or `repo.json`). The extensions are not installed or run. The
+app looks up in their source code what each site is made with, and lists the
+sites that one of its own engines can read; the first time takes a while.
+Sites marked as being for adults are left out unless Settings, "Browse",
+"Sites for adults (18+)" is on.
+
+A list can also be a JSON file like this:
 
     {"sites": [
       {"name": "Some Site", "lang": "en", "url": "https://site.example", "engine": "madara"},
@@ -142,8 +155,18 @@ usual. `lang` is a language code, as Mihon gives
 it, and `name` should be the one Mihon uses, so that backups find the site;
 `id` is the number of its Mihon extension, needed only where it does not follow
 from the name.
-Only descriptions of sites are downloaded, never code. Sites behind Cloudflare's
-check, or with images in AVIF, cannot be read yet.
+No code from a list is ever run. Sites behind Cloudflare's check cannot be read.
+
+## Your own server
+
+Below the sites, "Add a server" takes the address of a Komga or Kavita server,
+such as `http://192.168.1.10:25600`, and then a key, made on the server in the
+settings of your account. For an older Komga, `name:password` does as well. The
+server is then a site like the others: its titles can be searched, read, added to
+the library and downloaded. The key is kept in a file of its own in the app's
+private folder, is sent only to that server and is not part of backups. What is
+read here is not reported to the server. A server with a certificate it has signed
+itself cannot be reached.
 
 ## Backups
 

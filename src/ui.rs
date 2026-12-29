@@ -1,6 +1,7 @@
 //! Android front end: window, touches, the back button and the permission.
 
 use crate::app::{Action, App, Key, Touch};
+use crate::ime::{self, Ime};
 use crate::lang::{fill, message, tr};
 use crate::library::Root;
 use crate::loader::{Loader, Places};
@@ -24,8 +25,12 @@ fn java<T>(app: &AndroidApp, f: impl FnOnce(&mut JNIEnv, &JObject) -> jni::error
     // this call, and the activity reference is only borrowed here.
     let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) }.ok()?;
     let activity = unsafe { JObject::from_raw(app.activity_as_ptr().cast()) };
+    java_with(&vm, |env| f(env, &activity))
+}
+
+pub(crate) fn java_with<T>(vm: &JavaVM, f: impl FnOnce(&mut JNIEnv) -> jni::errors::Result<T>) -> Option<T> {
     let mut env = vm.attach_current_thread_permanently().ok()?;
-    let result = env.with_local_frame(16, |env| f(env, &activity));
+    let result = env.with_local_frame(16, f);
     if env.exception_check().unwrap_or(false) {
         let _ = env.exception_clear();
     }
@@ -233,13 +238,21 @@ fn publish(app: &AndroidApp, file: &std::path::Path) -> Option<String> {
             return Some(uri.clone());
         }
     }
+    let uri = insert(app, "Downloads", "RustManga-update", "apk", APK, file)?;
+    *PUBLISHED.lock().unwrap() = Some((file.to_path_buf(), uri.clone()));
+    Some(uri)
+}
+
+/// Copies a file to where other apps may read it, as `name` in one of
+/// Android's collections, in place of what had this name before. Gives the
+/// content address of the copy.
+fn insert(app: &AndroidApp, collection: &str, name: &str, ending: &str, mime: &str, file: &std::path::Path) -> Option<String> {
     let data = std::fs::read(file).ok()?;
-    let uri = java(app, |env, activity| {
+    java(app, |env, activity| {
         let resolver = env.call_method(activity, "getContentResolver", "()Landroid/content/ContentResolver;", &[])?.l()?;
-        let downloads = env
-            .get_static_field("android/provider/MediaStore$Downloads", "EXTERNAL_CONTENT_URI", "Landroid/net/Uri;")?
-            .l()?;
-        let old = env.new_string("_display_name LIKE 'RustManga-update%'")?;
+        let class = format!("android/provider/MediaStore${collection}");
+        let downloads = env.get_static_field(class, "EXTERNAL_CONTENT_URI", "Landroid/net/Uri;")?.l()?;
+        let old = env.new_string(format!("_display_name LIKE '{name}%'"))?;
         let none = JObject::null();
         let _ = env.call_method(
             &resolver,
@@ -251,7 +264,7 @@ fn publish(app: &AndroidApp, file: &std::path::Path) -> Option<String> {
             env.exception_clear()?;
         }
         let values = env.new_object("android/content/ContentValues", "()V", &[])?;
-        for (k, v) in [("_display_name", "RustManga-update.apk"), ("mime_type", APK)] {
+        for (k, v) in [("_display_name", format!("{name}.{ending}").as_str()), ("mime_type", mime)] {
             let (k, v) = (env.new_string(k)?, env.new_string(v)?);
             env.call_method(&values, "put", "(Ljava/lang/String;Ljava/lang/String;)V", &[JValue::Object(&k), JValue::Object(&v)])?;
         }
@@ -278,9 +291,43 @@ fn publish(app: &AndroidApp, file: &std::path::Path) -> Option<String> {
         let text = env.call_method(&uri, "toString", "()Ljava/lang/String;", &[])?.l()?;
         let text: String = env.get_string(&text.into())?.into();
         Ok(text)
-    })?;
-    *PUBLISHED.lock().unwrap() = Some((file.to_path_buf(), uri.clone()));
-    Some(uri)
+    })
+}
+
+/// Lets the user pick an app to give a picture to.
+fn share(app: &AndroidApp, file: &std::path::Path) -> bool {
+    let ending = file.extension().and_then(|e| e.to_str()).unwrap_or("jpg");
+    let mime = format!("image/{}", if ending == "jpg" { "jpeg" } else { ending });
+    let uri = insert(app, "Images$Media", "RustManga-page", ending, &mime, file);
+    let _ = std::fs::remove_file(file);
+    let Some(uri) = uri else { return false };
+    java(app, |env, activity| {
+        let uri = parse_uri(env, &uri)?;
+        let (action, mime) = (env.new_string("android.intent.action.SEND")?, env.new_string(&mime)?);
+        let intent = env.new_object("android/content/Intent", "(Ljava/lang/String;)V", &[JValue::Object(&action)])?;
+        env.call_method(&intent, "setType", "(Ljava/lang/String;)Landroid/content/Intent;", &[JValue::Object(&mime)])?;
+        let stream = env.new_string("android.intent.extra.STREAM")?;
+        env.call_method(
+            &intent,
+            "putExtra",
+            "(Ljava/lang/String;Landroid/os/Parcelable;)Landroid/content/Intent;",
+            &[JValue::Object(&stream), JValue::Object(&uri)],
+        )?;
+        // FLAG_GRANT_READ_URI_PERMISSION
+        env.call_method(&intent, "addFlags", "(I)Landroid/content/Intent;", &[JValue::Int(1)])?;
+        let none = JObject::null();
+        let chooser = env
+            .call_static_method(
+                "android/content/Intent",
+                "createChooser",
+                "(Landroid/content/Intent;Ljava/lang/CharSequence;)Landroid/content/Intent;",
+                &[JValue::Object(&intent), JValue::Object(&none)],
+            )?
+            .l()?;
+        env.call_method(activity, "startActivity", "(Landroid/content/Intent;)V", &[JValue::Object(&chooser)])?;
+        Ok(())
+    })
+    .is_some()
 }
 
 /// Opens Android's dialog that installs a downloaded package.
@@ -404,6 +451,11 @@ fn perform(android: &AndroidApp, app: &mut App) {
                     app.say(tr("No browser found"));
                 }
             }
+            Action::Share(file) => {
+                if !share(android, &file) {
+                    app.say(tr("Cannot share the page"));
+                }
+            }
             // Android finds the library and the backups by itself; an
             // update installs as a new start.
             Action::ChooseFolder | Action::ChooseBackup | Action::SaveBackup(_) | Action::Restart => {}
@@ -427,7 +479,8 @@ fn dress(android: &AndroidApp, app: &mut App) {
     app.set_system(light, config.language().as_deref().unwrap_or(""));
 }
 
-fn draw(android: &AndroidApp, app: &mut App) {
+/// `keys` is how much the system's keyboard covers.
+fn draw(android: &AndroidApp, app: &mut App, keys: f32) {
     let Some(win) = android.native_window() else { return };
     if win.set_buffers_geometry(0, 0, Some(HardwareBufferFormat::R8G8B8X8_UNORM)).is_err() {
         return;
@@ -441,6 +494,8 @@ fn draw(android: &AndroidApp, app: &mut App) {
     let c = android.content_rect();
     let known = c.right > c.left && c.bottom > c.top;
     let (top, bottom) = if known { (c.top as f32, h as f32 - c.bottom as f32) } else { (0.0, 0.0) };
+    // Some versions of Android count the keyboard in; the app does so itself.
+    let bottom = if keys > 0.0 && bottom >= keys { bottom - keys } else { bottom };
     app.set_view(w as f32, h as f32, dp, top.max(36.0 * dp), bottom.max(20.0 * dp));
     let frame = app.render();
     // SAFETY: the locked buffer holds stride * height pixels of 4 bytes each,
@@ -458,10 +513,12 @@ fn android_main(android: AndroidApp) {
     let waker = android.create_waker();
     // Downloads survive an update or removal of the app there.
     let storage = PathBuf::from("/storage/emulated/0");
-    let places = Places::new(private.as_deref(), Some(storage.join("RustManga")));
+    let pictures = Some(storage.join("Pictures/RustManga"));
+    let places = Places { pictures, ..Places::new(private.as_deref(), Some(storage.join("RustManga"))) };
     let loader = Loader::new(places, Internet::new(), move || waker.wake());
     let mut app = App::new(Some(Root::Storage(storage)), store, loader, has_permission(&android));
     dress(&android, &mut app);
+    let mut ime = Ime::new(&android);
     // SAFETY: only changes how this thread is scheduled: as one that draws.
     unsafe {
         libc::setpriority(libc::PRIO_PROCESS, 0, -8);
@@ -479,11 +536,17 @@ fn android_main(android: AndroidApp) {
         let mut dressed = true;
         // Without a beat for long, as with the screen off, time goes on anyway.
         let wait = if asked.is_some() { Some(Duration::from_millis(100)) } else { app.next_frame() };
+        // The keyboard is listened to in between, which draws nothing.
+        let listen = ime.as_ref().is_some_and(Ime::open) && wait.is_none_or(|w| w > ime::PAUSE);
+        let wait = if listen { Some(ime::PAUSE) } else { wait };
         android.poll_events(wait, |event| {
-            redraw |= matches!(event, PollEvent::Timeout);
+            redraw |= matches!(event, PollEvent::Timeout) && !listen;
             if let PollEvent::Main(e) = event {
                 match e {
-                    MainEvent::Pause | MainEvent::Stop => app.pause(),
+                    MainEvent::Pause | MainEvent::Stop => {
+                        app.pause();
+                        app.keyboard_gone();
+                    }
                     MainEvent::InitWindow { .. } => {
                         new_window = true;
                         dressed = false;
@@ -564,6 +627,13 @@ fn android_main(android: AndroidApp) {
                     }
                     InputStatus::Handled
                 }
+                InputEvent::KeyEvent(k) if k.key_code() == Keycode::Enter && (app.typing() || k.action() == KeyAction::Up) => {
+                    if k.action() == KeyAction::Down {
+                        app.key(Key::Enter);
+                        redraw = true;
+                    }
+                    InputStatus::Handled
+                }
                 InputEvent::KeyEvent(k) if k.key_code() == Keycode::Back => {
                     if k.action() == KeyAction::Up {
                         close |= !app.back();
@@ -573,6 +643,9 @@ fn android_main(android: AndroidApp) {
                 }
                 _ => InputStatus::Unhandled,
             }) {}
+        }
+        if let Some(ime) = &mut ime {
+            redraw |= ime.step(&android, &mut app, now);
         }
         let beat = match (BEAT.swap(0, Ordering::Relaxed), asked) {
             (0, Some(since)) if now - since > 0.09 => Some(now),
@@ -591,7 +664,7 @@ fn android_main(android: AndroidApp) {
         }
         // A new window or shape is drawn at once, all else on the beat.
         if redraw && (beat.is_some() || !dressed) {
-            draw(&android, &mut app);
+            draw(&android, &mut app, ime.as_ref().map_or(0.0, Ime::height));
             redraw = false;
         }
         let moving = app.next_frame().is_some_and(|d| d < Duration::from_millis(10));

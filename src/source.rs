@@ -10,6 +10,8 @@ use std::sync::{LazyLock, RwLock};
 
 mod extra;
 mod more;
+pub mod servers;
+mod sites;
 
 /// A site, by its place among those the app knows of.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -60,6 +62,17 @@ pub enum Engine {
     Faust,
     ComixTopia,
     UaManga,
+    LibGroup,
+    Desu,
+    MangaPill,
+    Tcb,
+    FoolSlide,
+    MangaBox,
+    Mmrcms,
+    Guya,
+    Webtoons,
+    Komga,
+    Kavita,
 }
 
 impl Engine {
@@ -90,10 +103,21 @@ impl Engine {
             Engine::Faust => "faust",
             Engine::ComixTopia => "comixtopia",
             Engine::UaManga => "uamanga",
+            Engine::LibGroup => "libgroup",
+            Engine::Desu => "desu",
+            Engine::MangaPill => "mangapill",
+            Engine::Tcb => "tcbscans",
+            Engine::FoolSlide => "foolslide",
+            Engine::MangaBox => "mangabox",
+            Engine::Mmrcms => "mmrcms",
+            Engine::Guya => "guya",
+            Engine::Webtoons => "webtoons",
+            Engine::Komga => "komga",
+            Engine::Kavita => "kavita",
         }
     }
 
-    const ALL: [Engine; 24] = [
+    const ALL: [Engine; 35] = [
         Engine::MangaInUa,
         Engine::HoneyManga,
         Engine::Zenko,
@@ -118,9 +142,20 @@ impl Engine {
         Engine::Faust,
         Engine::ComixTopia,
         Engine::UaManga,
+        Engine::LibGroup,
+        Engine::Desu,
+        Engine::MangaPill,
+        Engine::Tcb,
+        Engine::FoolSlide,
+        Engine::MangaBox,
+        Engine::Mmrcms,
+        Engine::Guya,
+        Engine::Webtoons,
+        Engine::Komga,
+        Engine::Kavita,
     ];
 
-    fn parse(code: &str) -> Option<Engine> {
+    pub(crate) fn parse(code: &str) -> Option<Engine> {
         Engine::ALL.into_iter().find(|e| e.code() == code)
     }
 
@@ -130,10 +165,26 @@ impl Engine {
         matches!(self, MangaInUa | HoneyManga | Zenko | MangaKatana | Mangatown | WeebCentral)
     }
 
+    /// Whether this reads one site, not all that are made with something.
+    pub(crate) fn alone(self) -> bool {
+        use Engine::*;
+        self.single() || matches!(self, MangaDex | Komiku | TruyenQQ | DgManga | Faust | ComixTopia | UaManga | Desu | MangaPill | Tcb | Webtoons)
+    }
+
     /// The folder titles are in, where the site does not say otherwise; for
     /// blogs, the label of chapters.
     fn path(self) -> &'static str {
-        if self == Engine::Zeist { "Chapter" } else { "manga" }
+        match self {
+            Engine::Zeist => "Chapter",
+            // These have none, unless the list gives it.
+            Engine::FoolSlide | Engine::Mmrcms | Engine::LibGroup => "",
+            _ => "manga",
+        }
+    }
+
+    /// Whether one address has a site for each language.
+    pub(crate) fn by_language(self) -> bool {
+        matches!(self, Engine::MangaDex | Engine::Webtoons)
     }
 }
 
@@ -159,6 +210,8 @@ pub struct Info {
     pub pause: u64,
     /// Number of the site's Mihon extension, where the name does not give it.
     pub mihon: Option<u64>,
+    /// Only for adults.
+    pub adult: bool,
 }
 
 /// Every site known, in the order they became known. Entries are never
@@ -167,7 +220,8 @@ pub struct Info {
 static SITES: LazyLock<RwLock<Vec<&'static Info>>> = LazyLock::new(RwLock::default);
 
 /// Reads a list of sites:
-/// `{"sites": [{"name", "lang", "url", "engine", "path"?, "urls"?, "pause"?, "id"?}]}`.
+/// `{"sites": [{"name", "lang", "url", "engine", "path"?, "urls"?, "pause"?, "id"?, "adult"?, "key"?}]}`,
+/// where `key` is the domain the site had before it moved.
 /// Sites this app cannot read are left out.
 pub fn parse_list(text: &str, repo: &str) -> Result<Vec<Info>, String> {
     let wrong = || "This is not a list of sites for this app".to_string();
@@ -187,7 +241,9 @@ pub fn parse_list(text: &str, repo: &str) -> Result<Vec<Info>, String> {
         let (lang, repo) = (lang.to_lowercase(), repo.to_string());
         // Addresses within the site start at its root.
         let scheme = if home.starts_with("http://") { "http" } else { "https" };
-        let home = format!("{scheme}://{}", host(home));
+        // A server of one's own may be in a folder.
+        let own = matches!(engine, Engine::Komga | Engine::Kavita);
+        let home = if own { home.to_string() } else { format!("{scheme}://{}", host(home)) };
         let mut urls = BTreeMap::new();
         for (key, url) in s["urls"].as_object().into_iter().flatten() {
             let url = text_of(url).trim_end_matches('/');
@@ -198,8 +254,9 @@ pub fn parse_list(text: &str, repo: &str) -> Result<Vec<Info>, String> {
             }
         }
         let pause = s["pause"].as_u64().unwrap_or(0).min(10);
-        let id = if engine == Engine::MangaDex { format!("{}-{lang}", host(&home)) } else { host(&home).to_string() };
-        out.push(Info { id, name, lang, home, engine, path: path.to_string(), repo, urls, pause, mihon: s["id"].as_u64() });
+        let id = if engine.by_language() { format!("{}-{lang}", host(&home)) } else { host(&home).to_string() };
+        let id = Some(text_of(&s["key"])).filter(|k| plain(k) && !k.contains(['/', ' '])).map_or(id, str::to_string);
+        out.push(Info { adult: s["adult"] == true, id, name, lang, home, engine, path: path.to_string(), repo, urls, pause, mihon: s["id"].as_u64() });
     }
     Ok(out)
 }
@@ -450,6 +507,17 @@ impl Site {
             Engine::Faust => self.faust_search(web, query, latest, page),
             Engine::ComixTopia => self.comix_search(web, query, latest, page),
             Engine::UaManga => self.uam_search(web, query, latest, page),
+            Engine::LibGroup => self.lib_search(web, query, latest, page),
+            Engine::Desu => self.desu_search(web, query, latest, page),
+            Engine::MangaPill => self.pill_search(web, query, latest, page),
+            Engine::Tcb => self.tcb_search(web, query, latest, page),
+            Engine::FoolSlide => self.slide_search(web, query, latest, page),
+            Engine::MangaBox => self.box_search(web, query, latest, page),
+            Engine::Mmrcms => self.mmr_search(web, query, latest, page),
+            Engine::Guya => self.guya_search(web, query, latest, page),
+            Engine::Webtoons => self.toons_search(web, query, latest, page),
+            Engine::Komga => self.komga_search(web, query, latest, page),
+            Engine::Kavita => self.kavita_search(web, query, latest, page),
             Engine::MangaInUa => {
                 let url = format!("{home}/engine/ajax/mgsearch.php?mode=catalog&sort={}&page={page}&per=36&q={q}", if latest { "new" } else { "pop" });
                 let d = json(web, &url, Send::Nothing)?;
@@ -577,6 +645,17 @@ impl Site {
             Engine::Faust => self.faust_title(web, url)?,
             Engine::ComixTopia => self.comix_title(web, url)?,
             Engine::UaManga => self.uam_title(web, url)?,
+            Engine::LibGroup => self.lib_title(web, url)?,
+            Engine::Desu => self.desu_title(web, url)?,
+            Engine::MangaPill => self.pill_title(web, url)?,
+            Engine::Tcb => self.tcb_title(web, url)?,
+            Engine::FoolSlide => self.slide_title(web, url)?,
+            Engine::MangaBox => self.box_title(web, url)?,
+            Engine::Mmrcms => self.mmr_title(web, url)?,
+            Engine::Guya => self.guya_title(web, url)?,
+            Engine::Webtoons => self.toons_title(web, url)?,
+            Engine::Komga => self.komga_title(web, url)?,
+            Engine::Kavita => self.kavita_title(web, url)?,
             Engine::MangaInUa => {
                 let d = html(web, &self.absolute(url))?;
                 let root = d.root_element();
@@ -722,6 +801,16 @@ impl Site {
             Engine::Faust => self.faust_pages(web, chapter)?,
             Engine::ComixTopia => self.comix_pages(web, chapter)?,
             Engine::UaManga => self.uam_pages(web, chapter)?,
+            Engine::LibGroup => self.lib_pages(web, chapter)?,
+            Engine::Desu => self.desu_pages(web, chapter)?,
+            Engine::FoolSlide => self.slide_pages(web, chapter)?,
+            Engine::MangaBox => self.box_pages(web, chapter)?,
+            Engine::Mmrcms => self.mmr_pages(web, chapter)?,
+            Engine::Guya => self.guya_pages(web, chapter)?,
+            Engine::Webtoons => self.toons_pages(web, chapter)?,
+            Engine::Komga => self.komga_pages(web, chapter)?,
+            Engine::Kavita => self.kavita_pages(web, chapter)?,
+            Engine::MangaPill | Engine::Tcb => self.picture_pages(web, chapter)?,
             Engine::Keyoapp => {
                 let d = html(web, &self.absolute(chapter))?;
                 select(d.root_element(), "#strip-reader img.reader-page").into_iter().map(image).collect()
@@ -1327,6 +1416,43 @@ fn language(code: &str) -> &'static str {
         "ka" => "Georgian",
         "bg" => "Bulgarian",
         "be" => "Belarusian",
+        "hi" => "Hindi",
+        "af" => "Afrikaans",
+        "sq" => "Albanian",
+        "az" => "Azerbaijani",
+        "eu" => "Basque",
+        "bn" => "Bengali",
+        "my" => "Burmese",
+        "ca" => "Catalan",
+        "cv" => "Chuvash",
+        "hr" => "Croatian",
+        "cs" => "Czech",
+        "da" => "Danish",
+        "nl" => "Dutch",
+        "eo" => "Esperanto",
+        "et" => "Estonian",
+        "fil" => "Filipino",
+        "fi" => "Finnish",
+        "el" => "Greek",
+        "hu" => "Hungarian",
+        "ga" => "Irish",
+        "jv" => "Javanese",
+        "kk" => "Kazakh",
+        "la" => "Latin",
+        "lt" => "Lithuanian",
+        "ms" => "Malay",
+        "mn" => "Mongolian",
+        "ne" => "Nepali",
+        "no" => "Norwegian",
+        "fa" => "Persian",
+        "sr" => "Serbian",
+        "sk" => "Slovak",
+        "sv" => "Swedish",
+        "ta" => "Tamil",
+        "te" => "Telugu",
+        "ur" => "Urdu",
+        "uz" => "Uzbek",
+        servers::OWN => "Your servers",
         _ => "Other",
     }
 }

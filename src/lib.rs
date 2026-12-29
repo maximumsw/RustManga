@@ -2,9 +2,12 @@ pub mod app;
 pub mod archive;
 pub mod backup;
 pub mod bitmap;
+pub mod catalog;
 #[cfg(not(target_os = "android"))]
 pub mod desktop;
 pub mod icon;
+#[cfg(target_os = "android")]
+mod ime;
 pub mod lang;
 pub mod library;
 pub mod loader;

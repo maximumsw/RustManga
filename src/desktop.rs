@@ -147,9 +147,11 @@ pub fn run() {
             tidy();
         });
     }
+    let pictures = dirs::picture_dir().or_else(dirs::home_dir).map(|d| d.join("RustManga"));
+    let places = Places { pictures, ..Places::new(data.as_deref(), data.clone()) };
     let waker = events.create_proxy();
     let wake = move || drop(waker.send_event(Wake::Loaded));
-    let loader = Loader::new(Places::new(data.as_deref(), data.clone()), Internet::new(), wake);
+    let loader = Loader::new(places, Internet::new(), wake);
     let mut desktop = Desktop {
         wayland: None,
         pinches: None,
@@ -309,7 +311,8 @@ impl Desktop {
                 }
                 Action::Open(url) => open(&url),
                 Action::Paste => self.paste(),
-                Action::AskPermission
+                Action::Share(_)
+                | Action::AskPermission
                 | Action::KeepScreenOn(_)
                 | Action::Downloaded(..)
                 | Action::Downloading(_)

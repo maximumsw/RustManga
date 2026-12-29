@@ -167,7 +167,9 @@ impl Stats {
         for m in library {
             let read = m.chapters.iter().filter(|c| store.progress(&key(&c.path)).read).count();
             let secs = store.spent.get(&key(&m.path)).map_or(0, |t| t.secs + t.brought);
-            if read > 0 || secs >= 60 {
+            // What was taken out of the history is not to be seen here either.
+            let known = m.chapters.iter().any(|c| store.progress(&key(&c.path)).time > 0);
+            if known && (read > 0 || secs >= 60) {
                 s.top.push(Top { path: m.path.clone(), title: m.title.clone(), secs, chapters: read });
             }
             if m.online.as_ref().is_some_and(|o| !o.kept) {
@@ -177,10 +179,7 @@ impl Stats {
             s.all += m.chapters.len();
             s.read += read;
             s.saved += m.chapters.iter().filter(|c| c.file.is_some()).count();
-            let open = |c: &crate::library::Chapter| {
-                let p = store.progress(&key(&c.path));
-                p.read || p.time > 0
-            };
+            let open = |c: &crate::library::Chapter| store.progress(&key(&c.path)).started();
             if read > 0 && read == m.chapters.len() {
                 s.finished += 1;
             } else if m.chapters.iter().any(open) {

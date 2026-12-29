@@ -13,8 +13,30 @@ pub fn rgb(r: u8, g: u8, b: u8) -> u32 {
     r as u32 | (g as u32) << 8 | (b as u32) << 16 | 0xff00_0000
 }
 
+fn decode_avif(bytes: &[u8]) -> Result<Bitmap, String> {
+    use avif_decode::{Decoder, Image};
+    macro_rules! all {
+        ($i:expr, $colour:expr) => {
+            Bitmap { w: $i.width(), h: $i.height(), px: $i.pixels().map($colour).collect() }
+        };
+    }
+    let high = |r: u16, g: u16, b: u16| rgb((r >> 8) as u8, (g >> 8) as u8, (b >> 8) as u8);
+    let image = Decoder::from_avif(bytes).and_then(|d| d.to_image()).map_err(|e| e.to_string())?;
+    Ok(match image {
+        Image::Rgb8(i) => all!(i, |p| rgb(p.r, p.g, p.b)),
+        Image::Rgba8(i) => all!(i, |p| rgb(p.r, p.g, p.b)),
+        Image::Gray8(i) => all!(i, |p| rgb(p.value(), p.value(), p.value())),
+        Image::Rgb16(i) => all!(i, |p| high(p.r, p.g, p.b)),
+        Image::Rgba16(i) => all!(i, |p| high(p.r, p.g, p.b)),
+        Image::Gray16(i) => all!(i, |p| high(p.value(), p.value(), p.value())),
+    })
+}
+
 impl Bitmap {
     pub fn decode(bytes: &[u8]) -> Result<Bitmap, String> {
+        if matches!(image::guess_format(bytes), Ok(image::ImageFormat::Avif)) {
+            return decode_avif(bytes);
+        }
         let img = image::load_from_memory(bytes).map_err(|e| e.to_string())?.to_rgb8();
         let (w, h) = (img.width() as usize, img.height() as usize);
         if w == 0 || h == 0 {
@@ -139,6 +161,15 @@ impl Bitmap {
         let (x0, y0) = ((self.w - cw) / 2, if self.h > self.w * 3 { 0 } else { (self.h - ch) / 2 });
         let px = (y0..y0 + ch).flat_map(|y| &self.px[y * self.w + x0..][..cw]).copied().collect();
         Bitmap { w: cw, h: ch, px }.shrink(w, h)
+    }
+
+    pub fn to_png(&self) -> Option<Vec<u8>> {
+        use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+        let bytes: Vec<u8> = self.px.iter().flat_map(|p| [*p as u8, (p >> 8) as u8, (p >> 16) as u8]).collect();
+        let mut out = Vec::new();
+        let png = PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Adaptive);
+        image::ImageEncoder::write_image(png, &bytes, self.w as u32, self.h as u32, image::ExtendedColorType::Rgb8).ok()?;
+        Some(out)
     }
 
     pub fn to_jpeg(&self) -> Option<Vec<u8>> {

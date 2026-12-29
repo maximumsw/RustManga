@@ -264,6 +264,23 @@ impl Reader {
         i
     }
 
+    /// The page at a point of the screen.
+    pub fn page_at(&self, x: f32, y: f32) -> Option<usize> {
+        let mut i = self.page;
+        if self.strip() {
+            let mut bottom = self.height(i) - self.offset;
+            while bottom <= y && i < self.pages.len() {
+                i += 1;
+                bottom += self.height(i);
+            }
+        } else {
+            let (a, b) = self.together(i);
+            let middle = self.view.0 / 2.0 + self.pan.0 + (self.page_size(a).0 - self.page_size(b).0) / 2.0 * self.dir() * self.zoom;
+            i = if (x > middle) == (self.dir() > 0.0) { b } else { a };
+        }
+        Some(i).filter(|i| *i < self.pages.len())
+    }
+
     /// Whether the end of the last page has been reached.
     pub fn finished(&self) -> bool {
         let n = self.pages.len();

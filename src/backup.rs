@@ -56,7 +56,7 @@ struct Chapter {
 
 // ---- Protobuf ----------------------------------------------------------
 
-enum Value<'a> {
+pub(crate) enum Value<'a> {
     Number(u64),
     Float(f32),
     Bytes(&'a [u8]),
@@ -90,7 +90,7 @@ fn varint(b: &mut &[u8]) -> Option<u64> {
 }
 
 /// Calls `f` with every field of a message; `None` if the data is damaged.
-fn fields<'a>(mut b: &'a [u8], mut f: impl FnMut(u64, Value<'a>) -> Option<()>) -> Option<()> {
+pub(crate) fn fields<'a>(mut b: &'a [u8], mut f: impl FnMut(u64, Value<'a>) -> Option<()>) -> Option<()> {
     while !b.is_empty() {
         let tag = varint(&mut b)?;
         let mut take = |n: usize| {

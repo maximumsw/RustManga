@@ -1,16 +1,15 @@
-//! Asks every online source for a title, its chapters and its first page:
 //! Asks every site of a list for a title, its chapters and its first page:
-//! cargo run --release --example check_sources -- <list address or file> [search text] [site]
+//! cargo run --release --example check_sources -- <address of a list or an index, or file> [search text] [site]
 use rustmanga::bitmap::Bitmap;
 use rustmanga::source::{parse_list, Site};
-use rustmanga::web::{self, Internet, Web};
+use rustmanga::web::Internet;
 
 fn main() {
     let list = std::env::args().nth(1).expect("the address or path of a list of sites");
     let query = std::env::args().nth(2).unwrap_or_default();
     let only = std::env::args().nth(3);
     let web = Internet::new();
-    let text = if list.starts_with("http") { web.text(&list, web::Send::Nothing) } else { std::fs::read_to_string(&list).map_err(|e| e.to_string()) };
+    let text = if list.starts_with("http") { rustmanga::catalog::read(&web, &list, None, false, &|_| None, &|n, all| eprintln!("{n} of {all}")) } else { std::fs::read_to_string(&list).map_err(|e| e.to_string()) };
     for info in parse_list(&text.expect("the list"), &list).expect("a list of sites") {
         Site::add(info);
     }

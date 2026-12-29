@@ -2,6 +2,7 @@
 //! joins them with titles from online sources.
 
 use crate::archive::{self, MAX_PAGE_BYTES};
+use crate::bitmap::Bitmap;
 use crate::names::{chapter_number, download_hash, natural_cmp, strip_download_hash};
 use crate::source::{Remote, Site, Title};
 use crate::store::{Progress, Store};
@@ -13,8 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-const IMAGES: [&str; 6] = ["jpg", "jpeg", "png", "webp", "gif", "bmp"];
-const UNSUPPORTED: [&str; 3] = ["pdf", "mobi", "avif"];
+const IMAGES: [&str; 7] = ["jpg", "jpeg", "png", "webp", "gif", "bmp", "avif"];
+const UNSUPPORTED: [&str; 3] = ["mobi", "azw3", "djvu"];
 
 #[derive(Default, Clone, Debug)]
 pub struct Chapter {
@@ -63,6 +64,8 @@ pub enum Page {
     Part(PathBuf, u64, u64),
     /// In a RAR or 7Z file, by its position there.
     Packed(PathBuf, usize),
+    /// Of a PDF file, by its number from 0.
+    Pdf(PathBuf, usize),
     Online(Remote),
 }
 
@@ -418,6 +421,13 @@ impl Page {
         }
     }
 
+    pub fn decode(&self, stale: &dyn Fn() -> bool) -> Result<Bitmap, String> {
+        match self {
+            Page::Pdf(p, i) => archive::draw_pdf(p, *i),
+            _ => Bitmap::decode(&self.read(stale)?),
+        }
+    }
+
     /// Reads one page without preparing for the others.
     pub fn read_alone(&self) -> Result<Vec<u8>, String> {
         match self {
@@ -430,6 +440,7 @@ impl Page {
             Page::Zip(p, i) => archive::read_zip(p, *i),
             Page::Part(p, start, len) => archive::read_part(p, *start, *len),
             Page::Packed(p, i) => archive::read_packed_once(p, *i),
+            Page::Pdf(p, i) => archive::draw_pdf(p, *i)?.to_png().ok_or_else(|| "Damaged data".into()),
             // The loader fetches these.
             Page::Online(_) => Err("Not downloaded".into()),
         }

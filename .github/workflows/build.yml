@@ -17,6 +17,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal
+      # The decoder of AVIF images has parts written in assembly.
+      - name: Install NASM
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            choco install nasm -y --no-progress
+            echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
+          else
+            sudo apt-get update && sudo apt-get install -y nasm
+          fi
       - run: cargo test --locked
       - run: cargo build --release --locked --bin rustmanga
       - name: Make and try the installer

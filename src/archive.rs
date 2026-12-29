@@ -1,11 +1,13 @@
-//! Pages inside archives: ZIP, RAR, 7Z, TAR and EPUB, all only ever read.
+//! Pages inside archives: ZIP, RAR, 7Z, TAR, EPUB and PDF, all only ever read.
 //!
 //! ZIP and TAR pages can be read one by one. RAR and 7Z often compress all
 //! files as one stream, so the open chapter is unpacked into memory once, in
 //! the background, and every page is shown as soon as it is there.
 
+use crate::bitmap::{rgb, Bitmap};
 use crate::library::{is_image, Page};
 use crate::names::natural_cmp;
+use hayro::hayro_syntax::{LoadPdfError, Pdf};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
@@ -15,10 +17,16 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 pub const MAX_PAGE_BYTES: u64 = 200 << 20;
-/// Most that one RAR or 7Z chapter may take up in memory.
+/// Most that one RAR, 7Z or PDF chapter may take up in memory.
 const MAX_CHAPTER_BYTES: usize = 1 << 30;
 
-const EXTENSIONS: [&str; 9] = ["cbz", "zip", "cbr", "rar", "cb7", "7z", "cbt", "tar", "epub"];
+/// How large pages of PDF files are drawn: this wide, if that is not more
+/// pixels than this, nor a side longer than this.
+const PDF_WIDTH: f32 = 1800.0;
+const PDF_PIXELS: f32 = 12e6;
+const PDF_MOST: f32 = 30000.0;
+
+const EXTENSIONS: [&str; 10] = ["cbz", "zip", "cbr", "rar", "cb7", "7z", "cbt", "tar", "epub", "pdf"];
 
 /// The name without its archive extension; `None` if it is not an archive's.
 pub fn stem(file: &str) -> Option<&str> {
@@ -32,6 +40,7 @@ enum Kind {
     Rar,
     SevenZ,
     Tar,
+    Pdf,
 }
 
 /// Goes by the content: a ".cbr" that is really a ZIP is quite common.
@@ -42,6 +51,7 @@ fn kind(path: &Path) -> Result<Kind, String> {
         [b'P', b'K', ..] => Ok(Kind::Zip),
         [b'R', b'a', b'r', b'!', ..] | [b'R', b'E', b'~', b'^', ..] => Ok(Kind::Rar),
         [b'7', b'z', 0xbc, 0xaf, 0x27, 0x1c, ..] => Ok(Kind::SevenZ),
+        h if h.windows(5).any(|w| w == b"%PDF-") => Ok(Kind::Pdf),
         h if h.get(257..262) == Some(b"ustar") => Ok(Kind::Tar),
         // The rest are ZIPs with something in front, and old TARs.
         _ if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("tar") || e.eq_ignore_ascii_case("cbt")) => {
@@ -82,6 +92,7 @@ pub fn pages(path: &Path) -> Result<Vec<Page>, String> {
             }
             found
         }
+        Kind::Pdf => return Ok((0..open_pdf(path)?.pages().len()).map(|i| Page::Pdf(path.into(), i)).collect()),
         kind => members(path, kind)?.into_iter().map(|(i, n)| (n, Page::Packed(path.into(), i))).collect(),
     };
     found.retain(|(name, _)| is_image(name));
@@ -107,6 +118,51 @@ pub fn read_part(path: &Path, start: u64, len: u64) -> Result<Vec<u8>, String> {
     let mut f = open(path)?;
     f.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
     read_all(f.take(len))
+}
+
+// ---- PDF ---------------------------------------------------------------
+
+/// The PDF that was read last, as its pages are asked for one by one.
+/// shortcut: it stays in memory after the chapter is closed; let go of it
+/// then if phones run short.
+static PDF: Mutex<Option<(PathBuf, Arc<Pdf>)>> = Mutex::new(None);
+
+fn open_pdf(path: &Path) -> Result<Arc<Pdf>, String> {
+    let mut last = PDF.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, pdf)) = last.as_ref().filter(|l| l.0 == path) {
+        return Ok(pdf.clone());
+    }
+    let file = open(path)?;
+    if file.metadata().map_err(|e| e.to_string())?.len() > MAX_CHAPTER_BYTES as u64 {
+        return Err("The file is too large".into());
+    }
+    // Two of these may be more than a phone can hold.
+    *last = None;
+    let mut data = Vec::new();
+    file.take(MAX_CHAPTER_BYTES as u64).read_to_end(&mut data).map_err(|e| e.to_string())?;
+    let pdf = Pdf::new(data).map_err(|e| match e {
+        LoadPdfError::Decryption(_) => "Password-protected archive",
+        _ => "Damaged data",
+    })?;
+    let pdf = Arc::new(pdf);
+    *last = Some((path.into(), pdf.clone()));
+    Ok(pdf)
+}
+
+pub fn draw_pdf(path: &Path, index: usize) -> Result<Bitmap, String> {
+    use hayro::{vello_cpu::color::palette::css::WHITE, *};
+    let pdf = open_pdf(path)?;
+    let page = pdf.pages().get(index).ok_or("Damaged data")?;
+    let (w, h) = page.render_dimensions();
+    // Wide enough to zoom into, but no more pixels than a large scan has.
+    let scale = (PDF_WIDTH / w).min((PDF_PIXELS / (w * h)).sqrt()).min(PDF_MOST / w.max(h));
+    if !scale.is_finite() || w * scale < 1.0 || h * scale < 1.0 {
+        return Err("Damaged data".into());
+    }
+    let size = PixmapSettings { x_scale: scale, y_scale: scale, bg_color: WHITE };
+    let drawn = render(page, &RenderCache::new(), &Default::default(), &Default::default(), &size);
+    let px = drawn.data().iter().map(|p| rgb(p.r, p.g, p.b)).collect();
+    Ok(Bitmap { w: drawn.width().into(), h: drawn.height().into(), px })
 }
 
 // ---- RAR and 7Z --------------------------------------------------------

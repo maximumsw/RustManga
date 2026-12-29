@@ -9,7 +9,7 @@ KEY=android/debug.keystore
 export CC_aarch64_linux_android=${CC_aarch64_linux_android:-/data/data/com.termux/files/usr/bin/clang}
 export AR_aarch64_linux_android=${AR_aarch64_linux_android:-/data/data/com.termux/files/usr/bin/llvm-ar}
 export CFLAGS_aarch64_linux_android=${CFLAGS_aarch64_linux_android:---target=aarch64-linux-android26}
-cargo build -j2 --release --lib --target $T
+cargo rustc -j2 --release --lib --crate-type cdylib --target $T
 OUT=$(mktemp -d target/apk.XXXXXX)
 trap 'rm -rf "$OUT"' EXIT
 mkdir -p "$OUT/stage/lib/arm64-v8a"

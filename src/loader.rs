@@ -52,6 +52,17 @@ pub struct Download {
     pub name: String,
 }
 
+/// What to do with a page.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Keep {
+    /// Save it as a picture of this name, without an extension.
+    Save(String),
+    /// Put it where another app can be given it.
+    Share(String),
+    /// Make it the cover of the title at this path.
+    Cover(PathBuf),
+}
+
 pub enum Job {
     Scan(Option<Root>),
     Cover(Box<Manga>),
@@ -62,9 +73,12 @@ pub enum Job {
     /// and page of results.
     Search(u64, Site, String, bool, usize),
     Title(Site, String),
+    /// Does something with the file of one page.
+    Keep(Page, Keep),
     Download(Download),
-    /// A list of sites, by its address.
-    Repo(String),
+    /// A list of sites or an index of Mihon extensions, by its address; what it
+    /// said the last time, and whether sites for adults are wanted.
+    Repo(String, Option<String>, bool),
     /// Looks for a newer version; true when the user asked.
     CheckUpdate(bool),
     /// Fetches a new version from this address and puts it in place.
@@ -90,7 +104,10 @@ pub enum Done {
     /// How many pages of a download are there, and of how many.
     Progress(PathBuf, usize, usize),
     Download(PathBuf, Result<PathBuf, String>),
+    /// How much of an index has been read, and how much there is.
+    Reading(String, usize, usize),
     Repo(String, Result<String, String>),
+    Kept(Keep, Result<PathBuf, String>),
     Update(bool, Result<Option<Release>, String>),
     /// The new version is in place, or, on Android, the package to install.
     Updated(Result<Option<PathBuf>, String>),
@@ -109,8 +126,9 @@ impl Job {
         match self {
             Job::Page(PageJob { page: Page::Online(_), .. }) => Kind::Net,
             Job::Cover(m) if library::remote_cover(m).is_some() => Kind::Net,
-            Job::Scan(_) | Job::Cover(_) | Job::Page(_) => Kind::Disk,
-            Job::Pages(..) | Job::Search(..) | Job::Title(..) | Job::Repo(_) | Job::CheckUpdate(_) | Job::GetUpdate(_) => Kind::Net,
+            Job::Keep(Page::Online(_), _) => Kind::Net,
+            Job::Scan(_) | Job::Cover(_) | Job::Page(_) | Job::Keep(..) => Kind::Disk,
+            Job::Pages(..) | Job::Search(..) | Job::Title(..) | Job::Repo(..) | Job::CheckUpdate(_) | Job::GetUpdate(_) => Kind::Net,
             Job::Download(_) => Kind::Download,
         }
     }
@@ -121,9 +139,9 @@ impl Job {
         match self {
             Job::Page(j) if j.index >= current => (0, (j.index - current) * 2),
             Job::Page(j) => (0, (current - j.index) * 2 + 1),
-            Job::Pages(..) => (1, 0),
+            Job::Pages(..) | Job::Keep(..) => (1, 0),
             Job::Search(..) => (2, 0),
-            Job::Title(..) | Job::Repo(_) => (3, 0),
+            Job::Title(..) | Job::Repo(..) => (3, 0),
             _ => (4, 0),
         }
     }
@@ -133,6 +151,10 @@ impl Job {
 #[derive(Default, Clone)]
 pub struct Places {
     pub covers: Option<PathBuf>,
+    /// Covers the user has chosen.
+    pub chosen: Option<PathBuf>,
+    /// Where pages are saved as pictures.
+    pub pictures: Option<PathBuf>,
     pub pages: Option<PathBuf>,
     /// Laid out like Mihon's folder, with `downloads` in it.
     pub library: Option<PathBuf>,
@@ -143,7 +165,8 @@ pub struct Places {
 impl Places {
     pub fn new(private: Option<&Path>, library: Option<PathBuf>) -> Places {
         let updates = private.map(|p| p.join("update"));
-        Places { covers: private.map(|p| p.join("covers")), pages: private.map(|p| p.join("pages")), library, updates }
+        let chosen = private.map(|p| p.join("chosen-covers"));
+        Places { covers: private.map(|p| p.join("covers")), chosen, pictures: None, pages: private.map(|p| p.join("pages")), library, updates }
     }
 }
 
@@ -231,6 +254,16 @@ impl Loader {
         Loader { shared, done }
     }
 
+    /// Where pages can be saved.
+    pub fn pictures(&self) -> Option<&Path> {
+        self.shared.places.pictures.as_deref()
+    }
+
+    /// The file of the cover the user has chosen for a title, if any.
+    pub fn chosen_cover(&self, manga: &Path) -> Option<PathBuf> {
+        chosen_cover(&self.shared.places, manga).filter(|f| f.is_file())
+    }
+
     /// Where the app keeps its downloads.
     pub fn library(&self) -> Option<&Path> {
         self.shared.places.library.as_deref()
@@ -270,7 +303,7 @@ impl Loader {
     }
 }
 
-fn work(kind: Kind, shared: &Shared, tx: &Sender<Done>, wake: &dyn Fn()) {
+fn work(kind: Kind, shared: &Shared, tx: &Sender<Done>, wake: &(dyn Fn() + Sync)) {
     if let (Kind::Download, Some(dir)) = (kind, &shared.places.library) {
         remove_parts(&dir.join("downloads"));
     }
@@ -309,7 +342,7 @@ fn work(kind: Kind, shared: &Shared, tx: &Sender<Done>, wake: &dyn Fn()) {
     }
 }
 
-fn run(job: Job, shared: &Shared, tx: &Sender<Done>, wake: &dyn Fn()) -> Option<Done> {
+fn run(job: Job, shared: &Shared, tx: &Sender<Done>, wake: &(dyn Fn() + Sync)) -> Option<Done> {
     let web = &*shared.web;
     Some(match job {
         Job::Scan(root) => Done::Scan(library::scan_all(root.as_ref(), shared.places.library.as_deref())),
@@ -335,8 +368,17 @@ fn run(job: Job, shared: &Shared, tx: &Sender<Done>, wake: &dyn Fn()) -> Option<
             let pages = guarded(|| site.pages(web, &url));
             Done::Pages(id, pages.map(|p| p.into_iter().map(Page::Online).collect()))
         }
-        Job::Repo(url) => {
-            let text = web.text(&url, web::Send::Nothing);
+        Job::Keep(page, keep) => {
+            let result = guarded(|| keep_page(shared, &page, &keep));
+            Done::Kept(keep, result)
+        }
+        Job::Repo(url, old, adult) => {
+            let tell = |n, all| {
+                let _ = tx.send(Done::Reading(url.clone(), n, all));
+                wake();
+            };
+            let known = |id| Site::by_mihon_id(id).map(|s| s.domain().to_string());
+            let text = guarded(|| crate::catalog::read(web, &url, old.as_deref(), adult, &known, &tell));
             Done::Repo(url, text)
         }
         Job::CheckUpdate(asked) => {
@@ -429,7 +471,7 @@ const ENLARGED: usize = 8_000_000;
 fn load_page(shared: &Shared, j: &PageJob, stale: &dyn Fn() -> bool) -> Result<PageImage, String> {
     let full = match &j.page {
         Page::Online(r) => Bitmap::decode(&fetch(shared, r, stale)?)?,
-        page => Bitmap::decode(&page.read(stale)?)?,
+        page => page.decode(stale)?,
     };
     let full = if j.crop { full.crop_borders().unwrap_or(full) } else { full };
     let (w, h) = (full.w, full.h);
@@ -452,7 +494,38 @@ fn load_page(shared: &Shared, j: &PageJob, stale: &dyn Fn() -> bool) -> Result<P
     Ok(PageImage { w, h, fit, full: keep.then_some(full) })
 }
 
+fn chosen_cover(places: &Places, manga: &Path) -> Option<PathBuf> {
+    Some(places.chosen.as_ref()?.join(format!("{:x}.jpg", md5::compute(manga.to_string_lossy().as_bytes()))))
+}
+
+fn keep_page(shared: &Shared, page: &Page, keep: &Keep) -> Result<PathBuf, String> {
+    let data = match page {
+        Page::Online(r) => Arc::new(fetch(shared, r, &|| false)?),
+        page => page.read(&|| false)?,
+    };
+    let write = |file: PathBuf, data: &[u8]| {
+        let dir = file.parent().ok_or("Nowhere to save the page")?;
+        fs::create_dir_all(dir).and_then(|_| fs::write(&file, data)).map_err(|e| e.to_string())?;
+        Ok(file)
+    };
+    let (dir, name) = match keep {
+        Keep::Cover(manga) => {
+            let thumb = Bitmap::decode(&data)?.thumbnail(THUMB.0, THUMB.1).to_jpeg().ok_or("Damaged data")?;
+            return write(chosen_cover(&shared.places, manga).ok_or("Nowhere to save the page")?, &thumb);
+        }
+        Keep::Save(name) => (&shared.places.pictures, name),
+        Keep::Share(name) => (&shared.places.updates, name),
+    };
+    let kind = image::guess_format(&data).map_err(|_| "Damaged data")?;
+    let file = format!("{}.{}", library::file_name(name), kind.extensions_str()[0]);
+    write(dir.as_ref().ok_or("Nowhere to save the page")?.join(file), &data)
+}
+
 fn cover(shared: &Shared, m: &Manga, stale: &dyn Fn() -> bool) -> Result<Bitmap, String> {
+    let chosen = chosen_cover(&shared.places, &m.path).and_then(|f| fs::read(f).ok());
+    if let Some(b) = chosen.and_then(|b| Bitmap::decode(&b).ok()) {
+        return Ok(b);
+    }
     let file = shared.places.covers.as_ref().map(|d| d.join(library::cover_stamp(m) + ".jpg"));
     if let Some(b) = file.as_ref().and_then(|f| fs::read(f).ok()).and_then(|b| Bitmap::decode(&b).ok()) {
         return Ok(b);

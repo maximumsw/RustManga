@@ -5,8 +5,10 @@ use crate::loader::Download;
 use crate::shelf::Shelf;
 use crate::source::{self, Site};
 use crate::stats::local;
+use crate::web;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Mode {
@@ -222,6 +224,13 @@ pub struct Progress {
     pub time: u64,
 }
 
+impl Progress {
+    /// Whether any of the chapter was read, though it may be out of the history.
+    pub fn started(&self) -> bool {
+        self.read || self.page > 0 || self.time > 0
+    }
+}
+
 /// What was read on one day.
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub struct Day {
@@ -285,6 +294,10 @@ pub struct Store {
     pub repos: Vec<String>,
     /// Lists of sites added but not read yet.
     pub unread_lists: Vec<String>,
+    /// Unix seconds of when the lists of sites were last looked at.
+    pub lists_read: u64,
+    /// Whether sites only for adults are listed.
+    pub adult: bool,
     /// Downloads of sites not known now, as they were written.
     held: Vec<String>,
     pub look: Look,
@@ -331,6 +344,9 @@ impl Store {
                 Site::add(info);
             }
         }
+        for (home, key) in keys(file.as_deref()) {
+            web::set_key(&home, Some(&key));
+        }
         let shelf = Shelf::load(file.as_ref().map(|f| f.with_file_name("online.json")));
         let mut s = Store::empty(file, shelf);
         let text = s.file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
@@ -365,6 +381,8 @@ impl Store {
             installed: None,
             repos: Vec::new(),
             unread_lists: Vec::new(),
+            lists_read: 0,
+            adult: false,
             held: Vec::new(),
             look: Look::default(),
             delete_after: 0,
@@ -406,6 +424,7 @@ impl Store {
                 ["paused", v] => s.paused = v == "1",
                 ["seen", v] => s.seen = v.parse().unwrap_or(0),
                 ["version", v] => s.version = v.into(),
+                ["lists", at, adult] => (s.lists_read, s.adult) = (at.parse().unwrap_or(0), adult == "1"),
                 ["theme", v] => s.theme = v.parse().unwrap_or(0),
                 ["language", v] => s.language = v.parse().unwrap_or(0),
                 ["motion", v] => s.motion = v == "1",
@@ -556,6 +575,15 @@ impl Store {
         }
     }
 
+    /// Takes a chapter, or all with `None`, out of the history. What was read
+    /// of it stays.
+    pub fn forget(&mut self, key: Option<&str>) {
+        for (_, p) in self.chapters.iter_mut().filter(|(k, _)| key.is_none_or(|key| *k == key)) {
+            p.time = 0;
+        }
+        self.dirty = true;
+    }
+
     /// Counts time spent reading a title, up to `now` in Unix seconds.
     pub fn spend(&mut self, manga: &str, secs: u64, now: u64) {
         self.spent.entry(manga.into()).or_default().secs += secs;
@@ -655,6 +683,20 @@ impl Store {
         let _ = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &file));
     }
 
+    /// Keeps the key of a server, apart from all that goes into backups.
+    pub fn keep_key(&self, home: &str, key: Option<&str>) {
+        web::set_key(home, key);
+        let Some(file) = self.file.as_ref().map(|f| f.with_file_name("keys.json")) else { return };
+        let mut all = keys(self.file.as_deref());
+        match key {
+            Some(k) => all.insert(home.to_string(), k.to_string()),
+            None => all.remove(home),
+        };
+        let tmp = file.with_extension("tmp");
+        let text = serde_json::to_string(&all).unwrap_or_default();
+        let _ = private(&tmp).and_then(|mut f| f.write_all(text.as_bytes())).and_then(|_| std::fs::rename(&tmp, &file));
+    }
+
     pub fn touch(&mut self) {
         self.dirty = true;
     }
@@ -687,6 +729,7 @@ impl Store {
         if let Some(name) = &self.shown {
             out += &format!("shown\t{name}\n");
         }
+        out += &format!("lists\t{}\t{}\n", self.lists_read, self.adult as u8);
         out += &format!("check\t{}\nfetchnew\t{}\n", self.check_hours, self.fetch_new as u8);
         out += &format!("paused\t{}\nseen\t{}\n", self.paused as u8, self.seen);
         if !self.version.is_empty() && !self.version.contains(['\t', '\n']) {
@@ -809,9 +852,26 @@ impl Store {
         self.backup_hours = other.backup_hours;
         (self.theme, self.language, self.motion) = (other.theme, other.language, other.motion);
         self.site_languages = other.site_languages;
+        self.adult = other.adult;
         self.dirty = true;
         m
     }
+}
+
+/// Keys of the user's servers, by address, from beside the store's `file`.
+fn keys(file: Option<&Path>) -> HashMap<String, String> {
+    let text = file.and_then(|f| std::fs::read_to_string(f.with_file_name("keys.json")).ok()).unwrap_or_default();
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+/// A new file that other users of the computer cannot read.
+fn private(path: &Path) -> std::io::Result<std::fs::File> {
+    let _ = std::fs::remove_file(path);
+    let mut how = std::fs::OpenOptions::new();
+    how.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut how, 0o600);
+    how.open(path)
 }
 
 /// The sites shown until the user picks, see `Store::installed`.
